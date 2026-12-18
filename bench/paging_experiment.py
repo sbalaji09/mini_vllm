@@ -7,9 +7,13 @@ BlockTable from kv_cache.py, so it also validates them under load.
 
 Honest framing (Phase 2 spec): this is the MEMORY / CONCURRENCY metric, NOT
 throughput. Paging in pure PyTorch does not make generation faster.
+
+This is an accounting simulation: no model runs, and each sequence is admitted at its FINAL
+length (no time dimension, no growth). Writes bench/results/paging_experiment_<ts>.json.
 """
 import sys, os, random
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kv_cache import BlockAllocator, BlockTable, BLOCK_SIZE  # noqa: E402
 
 
@@ -66,13 +70,23 @@ def run(lengths, n_blocks, label):
     print(f"    contiguous (pad-to-max): {c_fit:>4} concurrent | utilization {util(c_used, c_res)}")
     print(f"    paged (16-tok blocks)  : {p_fit:>4} concurrent | utilization {util(p_used, p_res)}")
     print(f"    --> concurrency ratio (paged / contiguous) = {p_fit / c_fit:.2f}x\n")
+    return {"label": label, "n_blocks": n_blocks, "block_size": BLOCK_SIZE,
+            "n_sequences_offered": len(lengths),
+            "lengths": {"min": min(lengths), "max": max(lengths), "mean": sum(lengths) / len(lengths)},
+            "contiguous": {"concurrent": c_fit, "used_slots": c_used, "reserved_slots": c_res,
+                           "utilization": c_used / c_res},
+            "paged": {"concurrent": p_fit, "used_slots": p_used, "reserved_slots": p_res,
+                      "utilization": p_used / p_res},
+            "concurrency_ratio": p_fit / c_fit}
 
 
 if __name__ == "__main__":
+    from results_io import write_result
     N_BLOCKS = 512   # fixed KV budget = 512 blocks * 16 = 8192 token-slots
-    base = make_workload(1000, long_frac=0.3)
-    run(base, N_BLOCKS, "realistic mix (30% long)")
-
-    # sensitivity: the ratio tracks length variance (Q2). Show it, don't hide it.
-    run(make_workload(1000, long_frac=0.5), N_BLOCKS, "higher variance (50% long)")
-    run(make_workload(1000, long_frac=0.1), N_BLOCKS, "lower variance (10% long)")
+    # the ratio tracks length variance, so all three mixes are reported
+    mixes = [(0.1, "10% long"), (0.3, "30% long"), (0.5, "50% long")]
+    rows = [run(make_workload(1000, long_frac=f, seed=0), N_BLOCKS, label) for f, label in mixes]
+    config = {"n_sequences": 1000, "seed": 0, "short_len": [20, 80], "long_len": [300, 512],
+              "n_blocks": N_BLOCKS, "admission": "FIFO until the first sequence that does not fit",
+              "kind": "accounting simulation: no model, final lengths only"}
+    print("wrote", write_result("paging_experiment", {"config": config, "mixes": rows}))
