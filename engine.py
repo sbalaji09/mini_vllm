@@ -20,6 +20,20 @@ model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=DTYPE).to(DEVICE)
 # puts the model in inference mode
 model.eval()
 
+def left_padded_batch(seqs, device=DEVICE):
+    """Token-id lists -> (input_ids, attention_mask, position_ids), left-padded so every row's
+    last token sits in the last column. Positions count real tokens only (0..len-1); pad
+    positions get a harmless 1 and are masked out."""
+    L = max(len(s) for s in seqs)
+    ids = torch.zeros(len(seqs), L, dtype=torch.long)
+    mask = torch.zeros(len(seqs), L, dtype=torch.long)
+    for i, s in enumerate(seqs):
+        ids[i, L - len(s):] = torch.tensor(s)
+        mask[i, L - len(s):] = 1
+    positions = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 1)
+    return ids.to(device), mask.to(device), positions.to(device)
+
+
 @torch.no_grad()
 def generate(prompt: str, max_new_tokens: int = 64):
     # wraps the prompt in a specific format so that Qwen can actually run it.

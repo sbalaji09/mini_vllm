@@ -281,19 +281,20 @@ def test_batched_prefill_matches_serial(measure):
     pairs = [(a, b) for rs, rb in zip(serial, batched) for layer in (0, 13, 27)
              for a, b in zip(_request_kv(engs[0], rs, layer), _request_kv(engs[1], rb, layer))]
     kv_err = max((a - b).abs().max().item() for a, b in pairs)
-    # Error in bf16 ulps of the serial value: K has outliers in the hundreds, where one ulp is 2.
-    ulps = max(((a - b).abs() / torch.exp2(torch.floor(torch.log2(a.abs().clamp_min(1e-30))) - 7)).max().item()
-               for a, b in pairs)
     kv_rel = max(((a - b).norm() / a.norm()).item() for a, b in pairs)
     firsts = [(rs.output_ids[0], rb.output_ids[0]) for rs, rb in zip(serial, batched)]
     report = _divergence_report(prompts, [[a] for a, _ in firsts], [[b] for _, b in firsts])
-    measure.update(kv_max_abs_diff_layers_0_13_27=kv_err, kv_max_ulps=ulps, kv_max_rel_norm_err=kv_rel,
+    measure.update(kv_max_abs_diff_layers_0_13_27=kv_err, kv_max_rel_norm_err=kv_rel,
                    first_tokens_identical=sum(a == b for a, b in firsts), n=len(firsts))
     _summarize_divergence(measure, report, n_prompts=8)
     assert kv_rel <= BATCHED_PREFILL_KV_MAX_REL
 
 
-BATCHED_PREFILL_KV_MAX_REL = float("inf")   # set from the first measured run
+# bench/results/bench_tests_20261218T070816Z.json measured 4.2% (relative norm error, worst of
+# 8 prompts x layers 0/13/27 x K/V). That is bf16 accumulation, not a padding bug: in fp32 the same
+# comparison agrees to 1e-5 (tests/test_cpu_equivalence.py), and in bf16 the gap is 0 at layer 0
+# and grows with depth. 8% is twice the measured value; correctness is guarded by the fp32 test.
+BATCHED_PREFILL_KV_MAX_REL = 0.08
 
 
 def test_batched_prefill_engine_vs_serial(measure):

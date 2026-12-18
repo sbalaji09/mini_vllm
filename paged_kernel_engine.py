@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 import torch
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
-from engine import model, tok, DEVICE
+from engine import model, tok, DEVICE, left_padded_batch
 from kv_cache import BLOCK_SIZE, PagedKVCache, last_token_slots
 
 cfg = model.config
@@ -258,17 +258,10 @@ class PagedKernelEngine:
     def _prefill(self, group):
         """One HF forward for the whole group, left-padded, then one batched K/V write."""
         lens = [len(r.prompt_ids) for r in group]
-        L = max(lens)
-        ids = torch.zeros(len(group), L, dtype=torch.long)
-        mask = torch.zeros(len(group), L, dtype=torch.long)
-        for i, r in enumerate(group):
-            ids[i, L - lens[i]:] = torch.tensor(r.prompt_ids)
-            mask[i, L - lens[i]:] = 1
-        ids, mask = ids.to(DEVICE), mask.to(DEVICE)
+        ids, mask, positions = left_padded_batch([r.prompt_ids for r in group])
         kwargs = {}
         if len(group) > 1:
-            positions = mask.cumsum(-1) - 1
-            kwargs = {"attention_mask": mask, "position_ids": positions.masked_fill(mask == 0, 1)}
+            kwargs = {"attention_mask": mask, "position_ids": positions}
         # logits_to_keep=1: only the last position's logits; a full [B, L, vocab] tensor for a
         # batch of long prompts would be gigabytes.
         out = model(input_ids=ids, use_cache=True, logits_to_keep=1, **kwargs)

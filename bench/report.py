@@ -13,7 +13,8 @@ RES = os.path.join(ROOT, "bench", "results")
 
 
 def latest(prefix):
-    files = sorted(glob.glob(os.path.join(RES, f"{prefix}_*.json")))
+    # the digit keeps "bench_open" from also matching "bench_open_kernel_..."
+    files = sorted(glob.glob(os.path.join(RES, f"{prefix}_[0-9]*.json")))
     return (files[-1], json.load(open(files[-1]))) if files else (None, None)
 
 
@@ -191,6 +192,7 @@ def main():
         ("Legacy configuration", "bench_legacy", bench_table),
         ("Closed loop, N=1000", "bench_closed", bench_table),
         ("Open loop", "bench_open", bench_table),
+        ("Open loop, kernel engine admission policy", "bench_open_kernel", bench_table),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("GPU tests", "bench_tests", tests_section),

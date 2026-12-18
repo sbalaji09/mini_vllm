@@ -27,8 +27,10 @@ image = (
 )
 hf_cache = modal.Volume.from_name("mini-vllm-hf-cache", create_if_missing=True)
 
+# paged_kernel_graphs_bp_min8 lost to min4 in bench_smoke_prefill_20261218T070826Z.json
+# (fewer, bigger prefills, but more decode steps with idle slots), so full runs use min4.
 ALL = ("static", "continuous", "paged_gather", "paged_kernel", "paged_kernel_graphs",
-       "paged_kernel_graphs_bp", "paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min8")
+       "paged_kernel_graphs_bp", "paged_kernel_graphs_bp_min4")
 PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
                     "paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min8")
 # Sizes come from the smoke run's measured speeds, to stay inside a ~2 GPU-hour budget.
@@ -37,7 +39,13 @@ PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
 JOBS = {
     "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL, reps=3)],
     "closed": [dict(workload="dolly15k", n=1000, B=32, cap=128,
-                    engines=("static", "continuous", "paged_kernel", "paged_kernel_graphs"), reps=3)],
+                    engines=("static", "continuous", "paged_kernel_graphs", "paged_kernel_graphs_bp",
+                             "paged_kernel_graphs_bp_min4"), reps=3)],
+    # Does waiting for free slots (min_admit) cost TTFT under load? Rates straddle the graph
+    # engine's closed-loop capacity (about 10 req/s).
+    "open_kernel": [dict(workload="dolly15k", n=200, B=32, cap=128,
+                         engines=("paged_kernel_graphs", "paged_kernel_graphs_bp_min4"),
+                         reps=3, rates=(3.0, 6.0, 9.0, 12.0))],
     # Rates straddle capacity (closed loop, B=32, bench_closed_20261218T013937Z.json): static
     # 3.53 req/s, continuous 4.52 req/s.
     # N=200 per rate x 3 reps keeps the sweep near 34 GPU-min; above capacity the queue grows
