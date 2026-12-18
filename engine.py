@@ -186,6 +186,7 @@ def static_batch_generate(prompts: list[str], max_new_tokens: int = 64):
     total_out = sum(len(o) for o in outputs)
     return {
         "texts": texts_out,
+        "output_ids": outputs,
         "ttft_s": ttft,
         "total_s": dt,
         "batch_size": B,

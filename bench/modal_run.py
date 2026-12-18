@@ -1,83 +1,67 @@
 """
-Run the Phase 1 HEADLINE benchmark (bench/ab_benchmark.py) on a Modal L4 GPU.
+Run the benchmark on a Modal L4 and write bench/results/<job>_<timestamp>.json locally.
 
-This is the experiment the whole project is built to run: does continuous
-batching actually sustain higher throughput than static batching? On CPU it
-LOST (~0.8x) because CPU is compute-bound. The L4 is the memory-bound regime
-where decode reloads the weights from HBM every step regardless of batch size,
-so batching amortizes that load -- and the thesis should finally hold.
+    modal run bench/modal_run.py --job smoke     # small; estimates per-engine cost
+    modal run bench/modal_run.py --job legacy    # the README's old config: n=100, B=16, cap=128
+    modal run bench/modal_run.py --job closed    # N=1000 real prompts, all at t=0
+    modal run bench/modal_run.py --job open      # N per rate, Poisson arrivals, rate sweep
+    modal run bench/modal_run.py --job profile   # torch.profiler breakdown of paged_kernel
 
-Prereqs (local, one-time):
-    pip install modal
-    modal token new
-
-Run (from the repo root):
-    modal run bench/modal_run.py
-    modal run bench/modal_run.py --n 200 --b 32 --cap 128
+Non-smoke jobs refuse to run from a dirty tree, so every committed JSON maps to one commit.
 """
+import os, sys, time
+
 import modal
 
-app = modal.App("mini-vllm-bench")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bench"))
 
-# Image: CUDA torch (default PyPI wheel) + transformers pinned to match local,
-# since the engine depends on the 5.x DynamicCache API (cache.layers[i].keys).
-# The three add_local_* lines ship your source into the container at /root.
+app = modal.App("mini-vllm-bench")
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .pip_install("torch", "transformers==5.10.2")
-    .add_local_file("engine.py", "/root/engine.py")
-    .add_local_file("scheduler.py", "/root/scheduler.py")
-    .add_local_file("kv_cache.py", "/root/kv_cache.py")
-    .add_local_file("paged_engine.py", "/root/paged_engine.py")
-    .add_local_dir("bench", "/root/bench")
+    .pip_install_from_pyproject(os.path.join(ROOT, "pyproject.toml"), optional_dependencies=["test"])
+    .add_local_dir(ROOT, "/root/mini_vllm",
+                   ignore=[".venv", ".git", "**/__pycache__", "bench/results", ".pytest_cache"])
 )
-
-# Persist the HF model download (~3GB) across runs so we fetch it only once.
 hf_cache = modal.Volume.from_name("mini-vllm-hf-cache", create_if_missing=True)
 
+# Filled in after the smoke run measures each engine's speed; see the job's GPU-minute estimate.
+JOBS = {
+    "smoke": [
+        dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),
+        dict(workload="dolly15k", n=64, B=32, cap=256, engines=("continuous",), reps=1),
+        dict(workload="dolly15k", n=32, B=16, cap=128,
+             engines=("static", "continuous", "paged_gather", "paged_kernel"), reps=1),
+        dict(workload="dolly15k", n=64, B=32, cap=128,
+             engines=("static", "continuous", "paged_gather", "paged_kernel"), reps=1),
+    ],
+}
 
-@app.function(
-    gpu="L4",
-    image=image,
-    volumes={"/root/.cache/huggingface": hf_cache},
-    timeout=1800,
-)
-def run_bench(n: int, b: int, cap: int):
-    import sys, torch
-    sys.path.insert(0, "/root/bench")   # ab_benchmark self-adds /root for engine/scheduler
-    import ab_benchmark as ab
 
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "n/a"
-    print(f"device={dev}  gpu={gpu}")
-
-    prompts = [ab.WORKLOAD[i % len(ab.WORKLOAD)] for i in range(n)]
-
-    # warmup: run one small batch so CUDA init / kernel autotune isn't charged
-    # to the first measured run.
-    ab.bench_continuous(prompts[:b], b, 8)
-
-    stat = ab.bench_chunked_static(prompts, b, cap)
-    cont = ab.bench_continuous(prompts, b, cap)
-    paged = ab.bench_paged(prompts, b, cap, num_blocks=max(512, b * 16))
-
-    print(f"\nworkload={n} reqs, capacity B={b}, max_new_tokens={cap}\n")
-    ab.print_row(stat)
-    ab.print_row(cont)
-    ab.print_row(paged)
-    ab.print_breakdown(cont)
-    if cont["throughput_tok_s"] and stat["throughput_tok_s"]:
-        print(f"\ncontinuous / static throughput = "
-              f"{cont['throughput_tok_s'] / stat['throughput_tok_s']:.2f}x")
-    if cont["throughput_tok_s"] and paged["throughput_tok_s"]:
-        print(f"paged per-op cost: continuous / paged = "
-              f"{cont['throughput_tok_s'] / paged['throughput_tok_s']:.2f}x slower "
-              f"(the per-step gather; a CUDA kernel would remove it)")
-
-    hf_cache.commit()   # persist the downloaded weights for next run
-    return {"static": stat, "continuous": cont, "paged": paged}
+@app.function(gpu="L4", image=image, volumes={"/root/.cache/huggingface": hf_cache}, timeout=4 * 3600)
+def run_job(job: str, specs: list):
+    t_start = time.time()
+    sys.path.insert(0, "/root/mini_vllm")
+    sys.path.insert(0, "/root/mini_vllm/bench")
+    from results_io import env_info
+    if job == "profile":
+        import profile_kernel_engine
+        payload = {"profile": profile_kernel_engine.run()}
+    else:
+        import ab_benchmark as ab
+        payload = {"benches": [ab.bench(**spec) for spec in specs]}
+    hf_cache.commit()
+    return {"job": job, "env": env_info(), "container_s": time.time() - t_start, **payload}
 
 
 @app.local_entrypoint()
-def main(n: int = 100, b: int = 16, cap: int = 128):
-    run_bench.remote(n, b, cap)
+def main(job: str = "smoke"):
+    from results_io import git_info, write_result
+    git = git_info()
+    if job != "smoke" and git["dirty"]:
+        raise SystemExit(f"refusing a non-smoke run from a dirty tree: {git['dirty_files']}")
+    t = time.time()
+    out = run_job.remote(job, JOBS.get(job, []))
+    out["local_wall_s"] = time.time() - t
+    path = write_result(f"bench_{job}", out, git=git)
+    print(f"wrote {path} (container {out['container_s'] / 60:.1f} GPU-min)")
