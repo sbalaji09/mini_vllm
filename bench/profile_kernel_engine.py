@@ -199,13 +199,17 @@ def run(B=32, workload="dolly15k"):
     from scheduler import ContinuousBatchingEngine
     _wrap(pke)
     prompts = ab.load_prompts(workload, 200)[:B]
-    big = 10_000  # max_new_tokens high enough that no row finishes by the cap while profiling
+    # max_new_tokens high enough that no row finishes by the cap while profiling (under 100
+    # decode steps run), and low enough that admission, which reserves prompt + max_new_tokens
+    # per row, fits all B rows in B * 200 blocks: ceil((273 + 1999) / 16) = 142 for the longest
+    big = 2000
 
     # decode: B rows in flight and no retire, so every timed step sees the same R
     eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * 200)
     for p in prompts:
         eng.submit(p, max_new_tokens=big)
     eng._admit()
+    assert len(eng.running) == B, f"admitted {len(eng.running)} of {B} rows"
     for _ in range(5):
         eng._decode_step()
     step = lambda _: eng._decode_step()
@@ -218,6 +222,7 @@ def run(B=32, workload="dolly15k"):
     for p in prompts:
         g_eng.submit(p, max_new_tokens=big)
     g_eng._admit()
+    assert len(g_eng.running) == B, f"admitted {len(g_eng.running)} of {B} rows"
     for _ in range(5):
         g_eng._decode_step()
     graph_step = _timed(lambda _: g_eng._decode_step(), 30)
