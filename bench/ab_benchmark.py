@@ -15,7 +15,7 @@ ends when its batch returns (non-streaming), its first token when the batch's pr
 Local smoke run (CPU, tiny):  python bench/ab_benchmark.py
 GPU runs go through:          modal run bench/modal_run.py --help
 """
-import json, math, os, random, sys, time
+import gc, json, math, os, random, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -178,6 +178,12 @@ def summarize(recs):
 def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks):
     """One measured run of one engine. Returns raw records plus summary."""
     if torch.cuda.is_available():
+        # Start every run from an empty allocator cache. Engines run interleaved, and memory
+        # the previous one freed (CUDA-graph pools in particular) can sit in the cache in
+        # fragments, so static's ~9 GB prefill-logits allocation hit OOM at 9 GB "reserved but
+        # unallocated" (bench_closed run on 2026-12-18 05:5x UTC, not committed).
+        gc.collect()
+        torch.cuda.empty_cache()
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
     extra = {}
