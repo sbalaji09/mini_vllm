@@ -75,12 +75,12 @@ def evaluate(engine, problems, max_new_tokens=512):
         records.append({"id": p.get("id", i), "output": text, "gold": gold,
                         "strict": reward(text, gold), "lenient": float(lenient_answer(text) == gold),
                         "formatted": strict_answer(text) is not None,
-                        "tokens": len(r.output_ids), "truncated": r.truncated})
+                        "tokens": len(r.output_ids), "hit_cap": len(r.output_ids) >= max_new_tokens})
     n = len(records)
     return {"n": n,
             "strict_acc": sum(r["strict"] for r in records) / n,
             "lenient_acc": sum(r["lenient"] for r in records) / n,
             "format_rate": sum(r["formatted"] for r in records) / n,
             "mean_output_tokens": sum(r["tokens"] for r in records) / n,
-            "truncated": sum(r["truncated"] for r in records),
+            "hit_cap": sum(r["hit_cap"] for r in records),
             "records": records}

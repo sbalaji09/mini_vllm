@@ -13,7 +13,7 @@ see how much batch composition alone moves the engine's logprobs.
     modal run bench/modal_run.py --job smoke_mismatch
     modal run bench/modal_run.py --job mismatch
 """
-import gc, json, os, time
+import gc, os, time
 
 import torch
 
@@ -43,8 +43,8 @@ def _blocks_needed(prompt_ids, cap, batch):
 
 def _prompt_ids(prompts):
     from engine import tok
-    return [tok(tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True,
-                                        tokenize=False))["input_ids"] for p in prompts]
+    return [tok(tok.apply_chat_template(p, add_generation_prompt=True, tokenize=False))["input_ids"]
+            for p in prompts]
 
 
 def _rollout(prompts, group_size, B, cap, temperature, top_p, seed):
@@ -61,7 +61,6 @@ def _rollout(prompts, group_size, B, cap, temperature, top_p, seed):
         torch.cuda.synchronize()
     dt = time.perf_counter() - t
     reqs = [r for g in groups for r in g]
-    assert not any(r.truncated for r in reqs), "KV pool truncated a sequence; the pool is mis-sized"
     assert all(len(r.logprobs) == len(r.output_ids) > 0 for r in reqs)
     del eng
     _free()
@@ -70,32 +69,15 @@ def _rollout(prompts, group_size, B, cap, temperature, top_p, seed):
 
 @torch.no_grad()
 def teacher_forced_logprobs(m, seqs, micro_batch):
-    """seqs: [(prompt_ids, output_ids)]. Returns one fp32 CPU tensor per sequence: log p(output
-    token | prefix) under model m, from one forward over prompt+output.
-
-    Sequences go through in micro-batches (right-padded, length-sorted). Only the hidden states
-    at output positions reach lm_head, so no [batch, L, vocab] tensor exists."""
-    dev = next(m.parameters()).device
+    """seqs: [(prompt_ids, output_ids)]. Returns one fp32 CPU tensor per sequence: the trainer's
+    logprob of each output token (grpo.token_logprobs, the function the GRPO loss uses), in
+    length-sorted micro-batches of micro_batch sequences."""
+    import grpo
     order = sorted(range(len(seqs)), key=lambda i: len(seqs[i][0]) + len(seqs[i][1]))
     out = [None] * len(seqs)
     for s in range(0, len(order), micro_batch):
         idx = order[s:s + micro_batch]
-        L = max(len(seqs[i][0]) + len(seqs[i][1]) for i in idx)
-        ids = torch.zeros(len(idx), L, dtype=torch.long)
-        mask = torch.zeros(len(idx), L, dtype=torch.long)
-        rows, cols, tgt = [], [], []
-        for r, i in enumerate(idx):
-            p, o = seqs[i]
-            n = len(p) + len(o)
-            ids[r, :n] = torch.tensor(p + o)
-            mask[r, :n] = 1
-            rows += [r] * len(o)
-            cols += range(len(p) - 1, n - 1)   # the hidden state at position t predicts token t+1
-            tgt += o
-        h = m.model(input_ids=ids.to(dev), attention_mask=mask.to(dev)).last_hidden_state
-        h = h[torch.tensor(rows, device=dev), torch.tensor(cols, device=dev)]
-        lp = torch.log_softmax(m.lm_head(h).float(), dim=-1)
-        lp = lp.gather(1, torch.tensor(tgt, device=dev)[:, None]).squeeze(1).cpu()
+        lp = grpo.token_logprobs(m, [seqs[i] for i in idx]).cpu()
         for chunk, i in zip(lp.split([len(seqs[i][1]) for i in idx]), idx):
             out[i] = chunk
     return out
@@ -156,14 +138,15 @@ def batch_composition(reqs, small):
             "p99_abs": torch.quantile(d, 0.99).item() if d.numel() else None}
 
 
-def run(n_prompts=64, group_size=8, B=128, cap=256, micro_batch=8, rerun_sequences=16, workload="gsm8k_test",
+def run(n_prompts=64, group_size=8, B=128, cap=256, micro_batch=8, rerun_sequences=16,
         temperature=1.0, top_p=1.0, seed=0):
     import engine as E
     from transformers import AutoModelForCausalLM
     assert group_size <= B and micro_batch >= 1
-    with open(os.path.join(ROOT, "bench", "prompts", f"{workload}.jsonl")) as f:
-        prompts = [json.loads(line)["prompt"] for line in f][:n_prompts]
-    assert len(prompts) == n_prompts, f"{workload} has fewer than {n_prompts} prompts"
+    import gsm8k
+    # the GRPO run's prompts: GSM8K questions under the strict-format system prompt
+    prompts = [gsm8k.messages(p["question"]) for p in gsm8k.load("test")[:n_prompts]]
+    workload = "gsm8k test + system prompt"
     config = dict(workload=workload, n_prompts=n_prompts, group_size=group_size, max_batch_size=B, max_new_tokens=cap,
                   temperature=temperature, top_p=top_p, seed=seed, micro_batch=micro_batch,
                   rerun_sequences=rerun_sequences, model=E.MODEL, device=E.DEVICE, engine_dtype=str(E.DTYPE))

@@ -95,7 +95,7 @@ def test_evaluate_smoke():
     for r in out["records"]:
         assert 1 <= r["tokens"] <= 8 and r["gold"] and isinstance(r["output"], str)
     assert out["mean_output_tokens"] == sum(r["tokens"] for r in out["records"]) / 2
-    assert out["truncated"] == 0
+    assert out["hit_cap"] == sum(r["tokens"] == 8 for r in out["records"])
     assert out["strict_acc"] == 0.0 and out["format_rate"] == 0.0   # 8 tokens can't reach "####"
 
 
@@ -108,15 +108,16 @@ def test_evaluate_scores_outputs():
 
         def submit(self, msgs, max_new_tokens, temperature):
             assert temperature == 0.0
-            return SimpleNamespace(output_ids=tok.encode(self.outs.pop(0)), truncated=len(self.outs) == 0)
+            return SimpleNamespace(output_ids=tok.encode(self.outs.pop(0)))
 
         def run(self):
             pass
 
     problems = [{"question": "a", "answer": "18"}, {"question": "b", "answer": "7"},
                 {"question": "c", "answer": "5"}]
-    out = gsm8k.evaluate(Stub(), problems)
+    out = gsm8k.evaluate(Stub(), problems, max_new_tokens=5)   # outputs are 6, 4, 5 tokens
     assert [r["strict"] for r in out["records"]] == [1.0, 0.0, 0.0]
     assert [r["lenient"] for r in out["records"]] == [1.0, 1.0, 1.0]
     assert out["strict_acc"] == 1 / 3 and out["lenient_acc"] == 1.0
-    assert out["format_rate"] == 1 / 3 and out["truncated"] == 1
+    assert out["format_rate"] == 1 / 3
+    assert [r["hit_cap"] for r in out["records"]] == [True, False, True]
