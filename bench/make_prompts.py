@@ -23,6 +23,29 @@ SOURCES = {
                 "bdd27f4d94b9c1f951818a7da7fd7aeea5dbff1a/databricks-dolly-15k.jsonl",
 }
 
+# RL data: question + gold final number from the same pinned commit (train for GRPO, test for eval).
+_GSM8K = "https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/"
+GSM8K_GOLD = {"gsm8k_train": _GSM8K + "train.jsonl", "gsm8k_test_gold": _GSM8K + "test.jsonl"}
+
+
+def fetch(url):
+    import certifi
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    return urllib.request.urlopen(url, timeout=120, context=ctx).read()
+
+
+def build_gsm8k_gold():
+    for name, url in GSM8K_GOLD.items():
+        raw = fetch(url)
+        rows = [json.loads(line) for line in raw.decode().splitlines() if line.strip()]
+        with open(os.path.join(OUT, f"{name}.jsonl"), "w") as f:
+            for r in rows:
+                gold = r["answer"].split("####")[-1].strip().replace(",", "")
+                f.write(json.dumps({"question": r["question"], "answer": gold}) + "\n")
+        with open(os.path.join(OUT, f"{name}.meta.json"), "w") as f:
+            json.dump({"source_url": url, "source_sha256": hashlib.sha256(raw).hexdigest(),
+                       "source_rows": len(rows), "answer": "text after '####', commas removed"}, f, indent=2)
+
 
 def to_prompt(name, row):
     if name == "gsm8k_test":
@@ -35,6 +58,7 @@ def main():
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-1.5B-Instruct")
     os.makedirs(OUT, exist_ok=True)
+    build_gsm8k_gold()
     for name, url in SOURCES.items():
         # certifi's CA bundle: python.org builds on macOS ship without system certs.
         import certifi
