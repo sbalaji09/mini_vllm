@@ -103,8 +103,9 @@ def make_engine(name, B, num_blocks):
         from paged_engine import PagedContinuousBatchingEngine
         return PagedContinuousBatchingEngine(max_batch_size=B, num_blocks=num_blocks)
     if name in KERNEL_VARIANTS:
-        from paged_kernel_engine import PagedKernelEngine
-        kw = {k: v for k, v in KERNEL_VARIANTS[name].items() if k != "share"}
+        from paged_kernel_engine import PagedKernelEngine, SERIAL_EAGER
+        # Variants are deltas from the configuration the earlier results were measured with.
+        kw = {**SERIAL_EAGER, **{k: v for k, v in KERNEL_VARIANTS[name].items() if k != "share"}}
         return PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks, **kw)
     raise ValueError(name)
 

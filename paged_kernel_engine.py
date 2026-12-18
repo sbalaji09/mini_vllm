@@ -23,8 +23,10 @@ N_Q = cfg.num_attention_heads
 N_KV = cfg.num_key_value_heads
 HEAD_DIM = getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads)
 SCALE = HEAD_DIM ** -0.5
-# tok.eos_token_id goes through a tokenizer lookup on every access in transformers 5.x
-EOS = tok.eos_token_id
+# The model ends a turn with <|im_end|> (151645) but also emits <|endoftext|> (151643); both
+# stop. Ints read once: tok.eos_token_id is a tokenizer lookup on every access in transformers 5.x.
+_eos = model.generation_config.eos_token_id
+EOS_IDS = frozenset(int(t) for t in (_eos if isinstance(_eos, list) else [_eos]))
 
 # the model's own submodules — we reuse these, only attention is replaced
 _m = model.model
@@ -210,7 +212,7 @@ def test_decode_step():
 @dataclass
 class Req:
     id: int
-    prompt: str
+    prompt: object                # str (one user turn) | list of chat messages | list of token ids
     max_new_tokens: int = 64
     table: object = None
     prompt_ids: list = None       # tokenized once, kept if admission is deferred
@@ -220,10 +222,16 @@ class Req:
     finished: bool = False
 
 
+# The configuration every result before batched prefill was measured with: eager decode,
+# one prefill forward per request, admit as soon as a slot frees.
+SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1)
+
+
 class PagedKernelEngine:
-    def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=False, max_seq_len=2048,
-                 prefill_batch_tokens=None, min_admit=1):
-        """prefill_batch_tokens: padded-token budget for one batched prefill forward; None
+    def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=DEVICE == "cuda",
+                 max_seq_len=2048, prefill_batch_tokens=8192, min_admit=4):
+        """Defaults are the fastest measured configuration; SERIAL_EAGER gives the old one.
+        prefill_batch_tokens: padded-token budget for one batched prefill forward; None
         prefills each request alone. min_admit: while rows are running, wait until this many
         slots are free (or the queue is shorter) before admitting, so admissions share a
         prefill forward instead of paying one each. 1 admits as soon as any slot frees."""
@@ -257,9 +265,14 @@ class PagedKernelEngine:
 
     def _prompt_ids(self, r):
         if r.prompt_ids is None:
-            text = tok.apply_chat_template([{"role": "user", "content": r.prompt}],
-                                           add_generation_prompt=True, tokenize=False)
-            r.prompt_ids = tok(text)["input_ids"]
+            p = r.prompt
+            if isinstance(p, str):
+                p = [{"role": "user", "content": p}]
+            if p and all(isinstance(t, int) for t in p):
+                r.prompt_ids = list(p)
+            else:
+                text = tok.apply_chat_template(p, add_generation_prompt=True, tokenize=False)
+                r.prompt_ids = tok(text)["input_ids"]
         return r.prompt_ids
 
     @torch.no_grad()
@@ -328,9 +341,9 @@ class PagedKernelEngine:
                 raise RuntimeError("KV pool short for a group after the admission check")
             for seq, table in zip([r, *r.siblings], [r.table, *children]):
                 # Greedy decoding: every sample of a prompt starts from the same first token.
-                seq.table, seq.last_token = table, first[i:i + 1]
+                seq.table, seq.last_token, seq.prompt_ids = table, first[i:i + 1], r.prompt_ids
                 seq.output_ids.append(tid)
-                if tid == EOS or seq.max_new_tokens <= 1:
+                if tid in EOS_IDS or seq.max_new_tokens <= 1:
                     seq.finished = True
                     seq.table.free_all()
                     self.completed.append(seq)
@@ -357,7 +370,7 @@ class PagedKernelEngine:
         for i, (r, tid) in enumerate(zip(live, nxt.squeeze(1).tolist())):
             r.output_ids.append(tid)
             r.last_token = nxt[i:i+1]
-            if tid == EOS or len(r.output_ids) >= r.max_new_tokens:
+            if tid in EOS_IDS or len(r.output_ids) >= r.max_new_tokens:
                 r.finished = True
 
     @torch.no_grad()
@@ -375,9 +388,11 @@ class PagedKernelEngine:
         self._admit(); self._decode_step(); self._retire()
 
     def run(self):
+        """Runs until idle and returns the requests completed since the last run()."""
         while self.waiting or self.running:
             self.step()
-        return self.completed
+        done, self.completed = self.completed, []
+        return done
 
 
 def test_generate_matches():

@@ -16,6 +16,13 @@ pytestmark = pytest.mark.gpu
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _engine(**kw):
+    """The kernel engine, starting from the configuration these tests were written against;
+    each test names what it turns on."""
+    from paged_kernel_engine import PagedKernelEngine, SERIAL_EAGER
+    return PagedKernelEngine(**{**SERIAL_EAGER, **kw})
+
+
 def _dolly(n):
     with open(os.path.join(ROOT, "bench", "prompts", "dolly15k.jsonl")) as f:
         return [json.loads(line)["prompt"] for _, line in zip(range(n), f)]
@@ -162,10 +169,9 @@ def _summarize_divergence(measure, report, **config):
 
 def test_t2b_kernel_engine_vs_scheduler(measure):
     """a = scheduler.py, b = kernel engine."""
-    from paged_kernel_engine import PagedKernelEngine
     from scheduler import ContinuousBatchingEngine
     prompts = _dolly(T2B_PROMPTS)
-    kern_eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048)
+    kern_eng = _engine(max_batch_size=T2B_BATCH, num_blocks=2048)
     kern = _greedy(kern_eng, prompts)
     assert kern_eng.kv.allocator.num_free() == 2048, "KV blocks leaked"
     sched = _greedy(ContinuousBatchingEngine(max_batch_size=T2B_BATCH), prompts)
@@ -175,10 +181,9 @@ def test_t2b_kernel_engine_vs_scheduler(measure):
 
 def test_cuda_graph_engine_vs_eager(measure):
     """a = kernel engine eager, b = kernel engine replaying CUDA graphs."""
-    from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(T2B_PROMPTS)
-    eager = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048), prompts)
-    g_eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, cuda_graphs=True)
+    eager = _greedy(_engine(max_batch_size=T2B_BATCH, num_blocks=2048), prompts)
+    g_eng = _engine(max_batch_size=T2B_BATCH, num_blocks=2048, cuda_graphs=True)
     free0 = g_eng.kv.allocator.num_free()
     graphed = _greedy(g_eng, prompts)
     assert g_eng.kv.allocator.num_free() == free0, "KV blocks leaked"
@@ -235,19 +240,18 @@ GRAPH_PADDED_MAX_ABS = 0.875
 def test_small_pool_defers_admission_and_never_leaks(measure):
     """A pool too small for every request at once: admission reserves each request's whole
     growth, so requests wait for blocks, no row is ever cut short, and every block comes back."""
-    from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(12)
     # Requests need 7-8 blocks each to reach +64 tokens, the longest (273-token prompt) 21:
     # 24 blocks fit that one alone and about three of the others at once.
     num_blocks = 24
-    eng = PagedKernelEngine(max_batch_size=8, num_blocks=num_blocks)
+    eng = _engine(max_batch_size=8, num_blocks=num_blocks)
     reqs = [eng.submit(p, max_new_tokens=64) for p in prompts]
     peak_running = 0
     while eng.waiting or eng.running:
         eng.step()
         peak_running = max(peak_running, len(eng.running))
-    from engine import tok
-    truncated = [r.id for r in reqs if len(r.output_ids) < 64 and r.output_ids[-1] != tok.eos_token_id]
+    from paged_kernel_engine import EOS_IDS
+    truncated = [r.id for r in reqs if len(r.output_ids) < 64 and r.output_ids[-1] not in EOS_IDS]
     measure.update(peak_running=peak_running, truncated=truncated, tokens=[len(r.output_ids) for r in reqs])
     assert peak_running < 8, "pool never limited admission; the test exercised nothing"
     assert not truncated, "a row was cut short; admission must have reserved its blocks"
@@ -270,10 +274,9 @@ N_KV_HEADS = 2
 
 def test_batched_prefill_matches_serial(measure):
     """The same 8 prompts admitted one forward each vs one left-padded forward together."""
-    from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(8)
-    engs = [PagedKernelEngine(max_batch_size=8, num_blocks=512),
-            PagedKernelEngine(max_batch_size=8, num_blocks=512, prefill_batch_tokens=8192)]
+    engs = [_engine(max_batch_size=8, num_blocks=512),
+            _engine(max_batch_size=8, num_blocks=512, prefill_batch_tokens=8192)]
     reqs = [[e.submit(p, max_new_tokens=8) for p in prompts] for e in engs]
     for e in engs:
         e._admit()
@@ -299,10 +302,9 @@ BATCHED_PREFILL_KV_MAX_REL = 0.08
 
 def test_batched_prefill_engine_vs_serial(measure):
     """a = graphs + serial prefill, b = graphs + batched prefill with min_admit=4."""
-    from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(T2B_PROMPTS)
-    serial = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, cuda_graphs=True), prompts)
-    b_eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, cuda_graphs=True,
+    serial = _greedy(_engine(max_batch_size=T2B_BATCH, num_blocks=2048, cuda_graphs=True), prompts)
+    b_eng = _engine(max_batch_size=T2B_BATCH, num_blocks=2048, cuda_graphs=True,
                               prefill_batch_tokens=8192, min_admit=4)
     free0 = b_eng.kv.allocator.num_free()
     batched = _greedy(b_eng, prompts)
@@ -329,10 +331,9 @@ def _prompts_with_tail_and_without(n_scan=300):
 
 def test_prompt_sharing_layout_and_block_count(measure):
     from kv_cache import BLOCK_SIZE
-    from paged_kernel_engine import PagedKernelEngine
     prompts, G = _prompts_with_tail_and_without(), 4
-    shared = PagedKernelEngine(max_batch_size=8, num_blocks=512)
-    separate = PagedKernelEngine(max_batch_size=8, num_blocks=512)
+    shared = _engine(max_batch_size=8, num_blocks=512)
+    separate = _engine(max_batch_size=8, num_blocks=512)
     groups = [shared.submit_group(p, G, max_new_tokens=8) for p in prompts]
     for p in prompts:
         for _ in range(G):
@@ -356,13 +357,12 @@ def test_prompt_sharing_layout_and_block_count(measure):
 
 def test_prompt_sharing_matches_separate_requests(measure):
     """a = 4 separate submissions per prompt, b = submit_group(prompt, 4)."""
-    from paged_kernel_engine import PagedKernelEngine
     prompts, G = _prompts_with_tail_and_without() + _dolly(2), 4
-    sep_eng = PagedKernelEngine(max_batch_size=16, num_blocks=1024, cuda_graphs=True,
+    sep_eng = _engine(max_batch_size=16, num_blocks=1024, cuda_graphs=True,
                                 prefill_batch_tokens=8192, min_admit=4)
     sep_reqs = [[sep_eng.submit(p, max_new_tokens=T2B_CAP) for _ in range(G)] for p in prompts]
     sep_eng.run()
-    sh_eng = PagedKernelEngine(max_batch_size=16, num_blocks=1024, cuda_graphs=True,
+    sh_eng = _engine(max_batch_size=16, num_blocks=1024, cuda_graphs=True,
                                prefill_batch_tokens=8192, min_admit=4)
     free0 = sh_eng.kv.allocator.num_free()
     sh_reqs = [sh_eng.submit_group(p, G, max_new_tokens=T2B_CAP) for p in prompts]
