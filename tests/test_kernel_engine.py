@@ -169,14 +169,20 @@ def test_small_pool_defers_admission_and_never_leaks(measure):
     truncating prompts, rows that run out mid-decode stop, and every block comes back."""
     from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(12)
-    num_blocks = 40   # ~4 dolly-sized sequences, while max_batch_size allows 8
+    # 20 blocks = 320 token slots for up to 8 rows of ~45-token prompts growing to +64 tokens:
+    # admission has to wait, and some rows run out mid-decode.
+    num_blocks = 20
     eng = PagedKernelEngine(max_batch_size=8, num_blocks=num_blocks)
     reqs = [eng.submit(p, max_new_tokens=64) for p in prompts]
     peak_running = 0
     while eng.waiting or eng.running:
         eng.step()
         peak_running = max(peak_running, len(eng.running))
-    measure.update(peak_running=peak_running, tokens=[len(r.output_ids) for r in reqs])
+    from engine import tok
+    truncated = [r.id for r in reqs if len(r.output_ids) < 64 and r.output_ids[-1] != tok.eos_token_id]
+    measure.update(peak_running=peak_running, truncated=truncated, tokens=[len(r.output_ids) for r in reqs])
+    assert peak_running < 8, "pool never limited admission; the test exercised nothing"
+    assert truncated, "no row ran out of blocks; the test exercised nothing"
     assert {r.id for r in eng.completed} == {r.id for r in reqs}
     assert all(len(r.output_ids) >= 1 for r in reqs)
     assert eng.kv.allocator.num_free() == num_blocks
