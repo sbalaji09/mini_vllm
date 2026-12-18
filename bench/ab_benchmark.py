@@ -189,7 +189,7 @@ def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks):
             free = eng.kv.allocator.num_free()
             assert free == num_blocks, f"{engine} leaked {num_blocks - free} KV blocks"
             extra["kv_blocks_free_after"] = free
-        if hasattr(eng, "t_prefill"):
+        if getattr(eng, "timers", False):
             extra["engine_timers_s"] = {"prefill": eng.t_prefill, "decode_fwd": eng.t_decode_fwd,
                                         "cache_mgmt": eng.t_cache_mgmt}
     for r, p in zip(recs, prompt_tokens):

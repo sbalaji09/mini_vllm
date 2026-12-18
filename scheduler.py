@@ -25,23 +25,25 @@ class Request:
     t_done: float = None
 
 class ContinuousBatchingEngine:
-    def __init__(self, max_batch_size: int = 8):
+    def __init__(self, max_batch_size: int = 8, timers: bool = False):
         self.max_batch_size = max_batch_size
+        self.timers = timers
         self.waiting = [] # FIFO queue of the requests that are waiting to run
         self.running = [] # list of the actively running processes
         self.completed = []
         self._ids = itertools.count()
         self.cache = None
-        # timing instrumentation (seconds): where does wall-clock actually go?
+        # timing instrumentation (seconds), only meaningful with timers=True
         self.t_prefill = 0.0      # per-request prefill forwards in _admit
         self.t_decode_fwd = 0.0   # the batched decode model() forward
         self.t_cache_mgmt = 0.0   # pad/cat/extract churn around the forward
 
     def _sync(self):
         # GPU kernels are async, so a bare timer around model() would measure
-        # only kernel-launch time. Sync so timers reflect real execution.
-        # No-op on CPU.
-        if torch.cuda.is_available():
+        # only kernel-launch time; timers=True syncs so they reflect real execution.
+        # Off by default: each sync stops the host from queueing the next kernels while
+        # the GPU works, and this engine is host-bound.
+        if self.timers and torch.cuda.is_available():
             torch.cuda.synchronize()
 
     # submit function takes in a prompt and max_new_tokens, turns it into

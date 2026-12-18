@@ -52,6 +52,17 @@ class BlockTable:
         self.length += 1
         return True
 
+    # accounts for n new tokens at once. All-or-nothing: if the pool can't supply every
+    # block needed, nothing is allocated and the table is unchanged.
+    def reserve(self, n: int) -> bool:
+        needed = -(-(self.length + n) // BLOCK_SIZE) - len(self.block_ids)
+        if needed > self.allocator.num_free():
+            return False
+        for _ in range(needed):
+            self.block_ids.append(self.allocator.allocate())
+        self.length += n
+        return True
+
     # translates a logical token position to its physical storage in the cache
     def physical(self, logical_pos: int):
         block_id = self.block_ids[logical_pos // BLOCK_SIZE]
@@ -67,6 +78,14 @@ class BlockTable:
         self.allocator.free(self.block_ids)
         self.block_ids = []
         self.length = 0
+
+# (block, offset) of each row's last token, computed on the block tables' device with no
+# per-row Python. block_tables: [R, max_blocks] int, seq_lens: [R] int (lengths include
+# the token being written).
+def last_token_slots(block_tables, seq_lens):
+    pos = seq_lens.long() - 1
+    rows = torch.arange(pos.shape[0], device=pos.device)
+    return block_tables[rows, pos // BLOCK_SIZE].long(), pos % BLOCK_SIZE
 
 # physical KV storage as fixed blocks
 class PagedKVCache:
@@ -101,6 +120,24 @@ class PagedKVCache:
         for l in range(self.n_layers):
             self.k_pool[l][block_id, :, offset, :] = k[l]
             self.v_pool[l][block_id, :, offset, :] = v[l]
+        return True
+
+    # writes a whole prompt's K/V (every layer) into the pool with one indexed write per
+    # layer, instead of one copy per token per layer. Returns False, touching nothing,
+    # if the pool can't hold the prompt.
+    def write_prompt(self, table, prompt_cache) -> bool:
+        p = prompt_cache.layers[0].keys.shape[-2]
+        start = table.length
+        if not table.reserve(p):
+            return False
+        pos = torch.arange(start, start + p)
+        blk = torch.tensor(table.block_ids)[pos // BLOCK_SIZE].to(self.k_pool[0].device)
+        off = (pos % BLOCK_SIZE).to(self.k_pool[0].device)
+        for l in range(self.n_layers):
+            # Two index tensors around a slice put the indexed dim first: the target is
+            # [p, H, D], so the cache's [1, H, p, D] becomes [p, H, D].
+            self.k_pool[l][blk, :, off, :] = prompt_cache.layers[l].keys[0].transpose(0, 1)
+            self.v_pool[l][blk, :, off, :] = prompt_cache.layers[l].values[0].transpose(0, 1)
         return True
 
     # rebuilds contiguous left-padded KV tensors from paged storage

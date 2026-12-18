@@ -162,3 +162,21 @@ def test_t2b_kernel_engine_vs_scheduler(measure):
                        else min(r["sched_len"], r["kernel_len"]) for r in report))
     bad = [r for r in diverged if r.get("ref_logit_gap", 0.0) > r.get("tie_bound", 0.0)]
     assert not bad, f"divergences that are not near-ties: {bad}"
+
+
+def test_small_pool_defers_admission_and_never_leaks(measure):
+    """A pool too small for every request at once: admission must wait for blocks instead of
+    truncating prompts, rows that run out mid-decode stop, and every block comes back."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts = _dolly(12)
+    num_blocks = 40   # ~4 dolly-sized sequences, while max_batch_size allows 8
+    eng = PagedKernelEngine(max_batch_size=8, num_blocks=num_blocks)
+    reqs = [eng.submit(p, max_new_tokens=64) for p in prompts]
+    peak_running = 0
+    while eng.waiting or eng.running:
+        eng.step()
+        peak_running = max(peak_running, len(eng.running))
+    measure.update(peak_running=peak_running, tokens=[len(r.output_ids) for r in reqs])
+    assert {r.id for r in eng.completed} == {r.id for r in reqs}
+    assert all(len(r.output_ids) >= 1 for r in reqs)
+    assert eng.kv.allocator.num_free() == num_blocks

@@ -88,6 +88,9 @@ def main(job: str = "smoke"):
     out = run_job.remote(job, JOBS.get(job, []))
     out["local_wall_s"] = time.time() - t
     traces = out.get("profile", {}).pop("traces_gz_b64", {})
+    if traces:
+        from profile_kernel_engine import attach_attribution
+        attach_attribution(out["profile"], traces)
     path = write_result(f"bench_{job}", out, git=git)
     import base64
     for label, b64 in traces.items():

@@ -15,7 +15,7 @@ import torch
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
 from engine import model, tok, DEVICE
-from kv_cache import PagedKVCache
+from kv_cache import BLOCK_SIZE, PagedKVCache, last_token_slots
 
 cfg = model.config
 N_LAYERS = cfg.num_hidden_layers
@@ -23,6 +23,8 @@ N_Q = cfg.num_attention_heads
 N_KV = cfg.num_key_value_heads
 HEAD_DIM = getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads)
 SCALE = HEAD_DIM ** -0.5
+# tok.eos_token_id goes through a tokenizer lookup on every access in transformers 5.x
+EOS = tok.eos_token_id
 
 # the model's own submodules — we reuse these, only attention is replaced
 _m = model.model
@@ -46,9 +48,11 @@ def decode_logits(kv: PagedKVCache, last_tokens, tables):
     # new token's slot (t.length includes the token we're generating; its block is
     # allocated, so t.physical(t.length-1) is valid).
     R = last_tokens.shape[0]
-    positions = torch.tensor([[t.length - 1] for t in tables], device=DEVICE)   # [R,1]
     seq_lens = torch.tensor([t.length for t in tables], dtype=torch.int32, device=DEVICE)
+    positions = (seq_lens.long() - 1)[:, None]                                  # [R,1]
     bt = _block_tables_tensor(tables)
+    # where each row's new K/V goes: one index pair per row, reused by every layer
+    blk, off = last_token_slots(bt, seq_lens)
 
     h = embed(last_tokens)                 # [R, 1, hidden]
     cos, sin = rotary(h, positions)        # each [R, 1, head_dim]
@@ -62,11 +66,9 @@ def decode_logits(kv: PagedKVCache, last_tokens, tables):
         v = layer.self_attn.v_proj(x).view(shp).transpose(1, 2)
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
-        for r, t in enumerate(tables):
-            blk, off = t.physical(t.length-1)
-            kv.k_pool[i][blk, :, off, :] = k[r, :, 0, :]
-            kv.v_pool[i][blk, :, off, :] = v[r, :, 0, :]
-        
+        kv.k_pool[i][blk, :, off, :] = k[:, :, 0, :]   # [R, H_kv, D] into R slots
+        kv.v_pool[i][blk, :, off, :] = v[:, :, 0, :]
+
         attn = paged_decode_batched(q[:, :, 0, :].contiguous(),
                                     kv.k_pool[i], kv.v_pool[i], bt, seq_lens, N_KV, SCALE)
         attn = attn.reshape(R, 1, -1).to(h.dtype)
@@ -82,11 +84,8 @@ def decode_logits(kv: PagedKVCache, last_tokens, tables):
 
 def scatter_prompt(kv: PagedKVCache, prompt_cache):
     table = kv.new_table()
-    p = prompt_cache.layers[0].keys.shape[2]          # prompt length
-    for t_pos in range(p):
-        k = torch.stack([prompt_cache.layers[l].keys[0, :, t_pos, :] for l in range(N_LAYERS)])
-        v = torch.stack([prompt_cache.layers[l].values[0, :, t_pos, :] for l in range(N_LAYERS)])
-        kv.scatter_token(table, k, v)
+    if not kv.write_prompt(table, prompt_cache):
+        raise RuntimeError("KV pool too small for this prompt")
     return table
 
 
@@ -158,11 +157,18 @@ class PagedKernelEngine:
             text = tok.apply_chat_template([{"role": "user", "content": r.prompt}],
                                            add_generation_prompt=True, tokenize=False)
             ids = tok(text, return_tensors="pt")["input_ids"].to(DEVICE)
+            # Not enough free blocks for the prompt: put it back and admit nothing more this
+            # step. Retiring rows free blocks; a later step admits it.
+            if -(-ids.shape[-1] // BLOCK_SIZE) > self.kv.allocator.num_free():
+                if not self.running:
+                    raise RuntimeError(f"prompt of {ids.shape[-1]} tokens can never fit the KV pool")
+                self.waiting.insert(0, r)
+                break
             out = model(input_ids=ids, use_cache=True)
             r.table = scatter_prompt(self.kv, out.past_key_values)     # prompt -> pool
             r.last_token = out.logits[:, -1, :].argmax(-1, keepdim=True)
             r.output_ids.append(r.last_token[0].item())
-            if r.last_token[0].item() == tok.eos_token_id:
+            if r.output_ids[-1] == EOS:
                 r.finished = True
                 r.table.free_all()
                 self.completed.append(r)
@@ -174,18 +180,22 @@ class PagedKernelEngine:
         if not self.running:
             return
         
+        # A row that can't get a block for its next token stops here (truncated) rather than
+        # running decode with a slot it doesn't own. There is no preemption.
         for r in self.running:
             if not r.table.append_token():
                 r.finished = True
-        
-        last = torch.cat([r.last_token for r in self.running], dim=0)
-        logits = decode_logits(self.kv, last, [r.table for r in self.running])
+        live = [r for r in self.running if not r.finished]
+        if not live:
+            return
+
+        last = torch.cat([r.last_token for r in live], dim=0)
+        logits = decode_logits(self.kv, last, [r.table for r in live])
         nxt = logits.argmax(-1, keepdim=True)
-        for i, r in enumerate(self.running):
-            tid = nxt[i].item()
+        for i, (r, tid) in enumerate(zip(live, nxt.squeeze(1).tolist())):
             r.output_ids.append(tid)
             r.last_token = nxt[i:i+1]
-            if tid == tok.eos_token_id or len(r.output_ids) >= r.max_new_tokens:
+            if tid == EOS or len(r.output_ids) >= r.max_new_tokens:
                 r.finished = True
 
     @torch.no_grad()

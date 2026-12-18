@@ -147,8 +147,23 @@ def _export(prof):
         path = f.name
     prof.export_chrome_trace(path)
     with open(path, "rb") as f:
-        raw = f.read()
-    return json.loads(raw)["traceEvents"], base64.b64encode(gzip.compress(raw)).decode()
+        return base64.b64encode(gzip.compress(f.read())).decode()
+
+
+ROOTS = {"decode_step": ": _decode_step", "prefill_median_prompt": ": _admit",
+         "prefill_longest_prompt": ": _admit"}
+
+
+def attach_attribution(profile, traces):
+    """Fill in the call-tree attribution from the traces. Runs locally after the GPU job, so
+    the L4 isn't billed while Python walks the trace."""
+    blocks = {"decode_step": profile["decode_step"], **{f"prefill_{k}": v for k, v in profile["prefill"].items()}}
+    for label, block in blocks.items():
+        events = json.loads(gzip.decompress(base64.b64decode(traces[label])))["traceEvents"]
+        attr = attribute(events, ROOTS[label])
+        unprofiled = block.get("unprofiled_step", block.get("unprofiled_admit"))["median_ms"]
+        block["profiled"] = attr
+        block["host_ms_scaled_to_unprofiled"] = _scaled(attr, unprofiled)
 
 
 def _scaled(attr, unprofiled_ms):
@@ -171,12 +186,11 @@ def _timed(fn, iters, setup=lambda: None):
             "min_ms": round(min(ts) * 1e3, 3), "max_ms": round(max(ts) * 1e3, 3), "iters": iters}
 
 
-def _profiled(fn, arg, root_suffix):
+def _profiled(fn, arg):
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], with_stack=True) as prof:
         fn(arg)
         torch.cuda.synchronize()
-    events, trace = _export(prof)
-    return attribute(events, root_suffix), trace
+    return _export(prof)
 
 
 def run(B=32, workload="dolly15k"):
@@ -196,9 +210,8 @@ def run(B=32, workload="dolly15k"):
         eng._decode_step()
     step = lambda _: eng._decode_step()
     clean = _timed(step, 30)
-    attr, decode_trace = _profiled(step, None, ": _decode_step")
-    decode = {"rows": len(eng.running), "unprofiled_step": clean, "profiled": attr,
-              "host_ms_scaled_to_unprofiled": _scaled(attr, clean["median_ms"])}
+    decode_trace = _profiled(step, None)
+    decode = {"rows": len(eng.running), "unprofiled_step": clean}
 
     # same batch through scheduler.py (HF SDPA, contiguous cache): context for the step time
     ref = ContinuousBatchingEngine(max_batch_size=B)
@@ -222,9 +235,8 @@ def run(B=32, workload="dolly15k"):
         admit = lambda e: e._admit()
         admit(fresh())
         clean_p = _timed(admit, 10, setup=fresh)
-        attr_p, traces[f"prefill_{label}"] = _profiled(admit, fresh(), ": _admit")
-        prefill[label] = {"prompt_tokens": ptoks[i], "unprofiled_admit": clean_p, "profiled": attr_p,
-                          "host_ms_scaled_to_unprofiled": _scaled(attr_p, clean_p["median_ms"])}
+        traces[f"prefill_{label}"] = _profiled(admit, fresh())
+        prefill[label] = {"prompt_tokens": ptoks[i], "unprofiled_admit": clean_p}
     return {"config": {"B": B, "workload": workload, "dtype": "bfloat16"},
             "method": "host ms = exclusive Python-frame time per category from the profiler call tree; "
                       "scaled column = each category's share applied to the unprofiled median",
