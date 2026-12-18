@@ -124,8 +124,11 @@ Flat modules at the repo root (no package, no HTTP API yet):
 - paged_kernel_engine.py is the fastest engine (vectorized slot-mapping K/V writes, and
   decode replayed from CUDA graphs with `cuda_graphs=True`) and the planned base for the
   GRPO rollout engine.
-- **Next:** batched prefill (now about half of a closed-loop run), then GRPO rollout work
-  (sampling + per-token logprobs, n samples per prompt, prompt-block sharing).
+- Batched prefill + admission policy (`prefill_batch_tokens=8192, min_admit=4`) is the
+  fastest configuration measured; it is opt-in, the default still prefills one at a time.
+- **Next:** GRPO rollout work (sampling + per-token logprobs, n samples per prompt,
+  prompt-block sharing). Decode at B=32 is now near GPU-bound, so larger B is the next
+  throughput lever.
 
 ## Hard "do NOT" list
 - Do not put a number in the README without a committed raw result behind it.

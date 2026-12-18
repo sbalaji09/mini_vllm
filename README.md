@@ -16,12 +16,13 @@ triton 3.7.0, transformers 5.10.2.
 
 | What | Result | Source |
 |---|---|---|
-| Continuous vs static batching, 1000 Dolly prompts, all arriving at once, B=32 | 384.9 ± 1.0 vs 297.8 ± 0.4 output tok/s, **1.29×**. P99 latency 218 s vs 277 s, 1.27× lower | [closed](bench/results/bench_closed_20261218T065144Z.json) |
-| Same comparison on the original 16-prompt workload, N=100, B=16 | 259.9 vs 161.9 tok/s, **1.61 ± 0.08×**. P99 latency 1.58× lower | [legacy](bench/results/bench_legacy_20261218T055025Z.json) |
+| Continuous vs static batching, 1000 Dolly prompts, all arriving at once, B=32 | 387.6 ± 1.7 vs 298.1 ± 1.3 output tok/s, **1.30×**. P99 latency 216 s vs 277 s, 1.28× lower | [closed](bench/results/bench_closed_20261218T075054Z.json) |
+| Same comparison on the original 16-prompt workload, N=100, B=16 | 255.6 vs 158.6 tok/s, **1.61 ± 0.02×**. P99 latency 1.58× lower | [legacy](bench/results/bench_legacy_20261218T072021Z.json) |
 | Continuous vs static under Poisson arrivals, 4 rates | P99 latency 1.8× to 2.0× lower at every rate. Throughput 1.25× and 1.29× once load exceeds static's capacity | [open](bench/results/bench_open_20261218T013632Z.json) |
 | Paged vs pad-to-max KV allocation (accounting simulation, no model) | 2.0×, 3.0× and 5.4× more concurrent sequences for 50%, 30% and 10% long sequences. Utilization 46.3%, 39.3%, 16.5% becomes 96.8%, 95.5%, 92.1% | [paging](bench/results/paging_experiment_20261218T010032Z.json) |
 | Triton paged decode kernel vs the per-sequence gather it replaces (microbenchmark) | 0.159 vs 15.9 ms, **100×** (fp32). Against SDPA on an already-contiguous cache in bf16, 3.6× | [microbench](bench/results/bench_microbench_20261218T010752Z.json) |
-| Full generation through the kernel (`paged_kernel_engine.py`), same 1000 prompts | 570.1 ± 2.6 tok/s eager. **866.9 ± 4.8 tok/s with the decode step replayed from CUDA graphs: 2.25× the contiguous engine, 2.91× static**, P99 latency 96 s. The engine started at 212.7 tok/s before its K/V writes were vectorized | [closed](bench/results/bench_closed_20261218T065144Z.json), [profile](bench/results/bench_profile_20261218T054219Z.json) |
+| Full generation through the kernel (`paged_kernel_engine.py`), same 1000 prompts | 570.1 ± 2.6 tok/s eager. 866.9 ± 4.8 tok/s with the decode step replayed from CUDA graphs. The engine started at 212.7 tok/s before its K/V writes were vectorized | [closed](bench/results/bench_closed_20261218T065144Z.json), [profile](bench/results/bench_profile_20261218T054219Z.json) |
+| Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× static**, P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Kernel numerics | fp32 max error ≤ 3.6e-7. bf16 within one bf16 ulp of fp32 math. Over 192 decode steps, the kernel engine's logit error vs fp32 equals HF bf16's own (max 1.09, top-1 99.48% for both) | [tests](bench/results/bench_tests_20261218T054417Z.json) |
 
 What changed from the previous version of this README: the 1.50× throughput claim holds on
@@ -184,6 +185,41 @@ each admission is still a batch-1 HuggingFace forward (about 49 ms for a median 
 roughly 1000 such admissions in a 97 s run, prefill is about half the time now (estimated
 from the profile medians, not measured end to end). Batched prefill is the next lever.
 
+**Batched prefill.** The harness now times each engine's admit and decode phases. Without
+graphs but serial prefill, admission took 42.2 s of a 97 s run on 1000 Dolly prompts, so the estimate
+above held ([closed](bench/results/bench_closed_20261218T075054Z.json)). Batching the prefills alone helped little, because in steady state
+rows retire one at a time: 1000 admissions spread over about 2,650 steps meant 1.3 requests
+per admitting step, so most batches had one request. So batching needs a scheduling policy too. With `min_admit=4`, while rows
+are running the engine waits until 4 slots are free (or the queue is shorter than 4) and then
+prefills them together. vLLM's `scheduler_delay_factor` makes the same trade.
+
+Admitted requests are sorted by length and prefilled in left-padded groups under a padded-token
+budget (8192), one HuggingFace forward per group with `logits_to_keep=1` so a batch of long
+prompts doesn't produce a multi-gigabyte logits tensor. One indexed write per layer moves the
+whole group's K/V into the pool (`PagedKVCache.write_prompts`).
+
+| per closed-loop run, 1000 Dolly prompts, means of 3 | serial prefill | batched | batched + `min_admit=4` |
+|---|---|---|---|
+| output tok/s | 868.0 | 915.1 | 1,034.1 |
+| time in admission (prefill) | 42.2 s | 36.9 s | 22.9 s |
+| time in decode | 54.6 s | 54.6 s | 58.2 s |
+| requests admitted per admitting step | 1.3 | 1.3 | 4.7 |
+
+Waiting for free slots costs decode time (about 100 more steps, with slots idle), and admitting
+in groups of 8 lost to groups of 4 in a smoke run for that reason ([smoke](bench/results/bench_smoke_prefill_20261218T070826Z.json)). On the legacy
+workload the policy gives 510.9 to 650.7 tok/s ([legacy](bench/results/bench_legacy_20261218T072021Z.json)).
+
+The open-loop run checks whether waiting costs time to first token. It doesn't: at low load the
+queue is shorter than 4, so admission is immediate. At 9 and 12 req/s P99 TTFT drops from 0.69 to
+0.36 s and from 2.62 to 1.46 s, because fewer single-request prefills stall the shared decode
+step ([open](bench/results/bench_open_kernel_20261218T072724Z.json)).
+
+Correctness: in fp32 on CPU, a left-padded batched prefill gives each prompt the same K/V as
+prefilling it alone to within 8e-6, and a seeded position bug shows up as a 68% error. On GPU in
+bf16 the gap is 4.2% at the deepest layer, accumulated rounding that starts at 0 in layer 0. All
+8 batched first tokens match serial ones, and in greedy generation over 24 prompts every
+divergence from the serial engine is a bf16 tie ([tests](bench/results/bench_tests_20261218T071316Z.json)).
+
 ## Honest limitations
 
 - Greedy decoding only. No sampling, no logprobs.
@@ -198,7 +234,8 @@ from the profile medians, not measured end to end). Batched prefill is the next 
 - In bf16 the kernel engine and `scheduler.py` produce different greedy text for some prompts.
   On 24 prompts, 16 were identical and every divergence happened at a bf16 tie: the two tokens'
   logits differed by 0 or 0.125.
-- Per-request prefill (batch size 1), one GPU. Prefill is now about half of a closed-loop run.
+- Batched prefill is opt-in (`prefill_batch_tokens`, `min_admit`); the default engine
+  still prefills one request per forward. One GPU.
 - CUDA graphs cover decode only, up to 2048 tokens per sequence (the graphs' fixed block-table
   width). Longer sequences fall back to eager decode.
 
@@ -208,36 +245,42 @@ Generated by `python bench/report.py` from the newest committed file of each kin
 
 ### Legacy configuration
 
-Source: [`bench/results/bench_legacy_20261218T055025Z.json`](bench/results/bench_legacy_20261218T055025Z.json) · workload `legacy`, N=100, B=16, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `960b580`
+Source: [`bench/results/bench_legacy_20261218T072021Z.json`](bench/results/bench_legacy_20261218T072021Z.json) · workload `legacy`, N=100, B=16, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `5369d90`
 
 | engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
 |---|---|---|---|---|---|---|---|---|---|
-| static | 161.9 ± 7.1 | 3.16 ± 0.14 | 21.01 ± 1.55 | 31.34 ± 1.44 | 31.73 ± 1.41 | 31.73 ± 1.41 | 15.90 ± 1.53 | 31.39 ± 1.44 | 3433 ± 43 |
-| continuous | 259.9 ± 4.9 | 4.90 ± 0.09 | 9.07 ± 0.11 | 16.95 ± 0.19 | 20.10 ± 0.37 | 20.40 ± 0.38 | 7.46 ± 0.14 | 15.38 ± 0.12 | 3420 ± 43 |
-| paged_gather | 84.4 ± 2.4 | 1.59 ± 0.04 | 29.25 ± 0.32 | 56.22 ± 1.71 | 62.44 ± 1.74 | 62.83 ± 1.74 | 24.35 ± 0.26 | 51.57 ± 1.70 | 3485 ± 43 |
-| paged_kernel | 299.1 ± 2.7 | 5.67 ± 0.05 | 7.88 ± 0.13 | 14.84 ± 0.09 | 17.05 ± 0.15 | 17.63 ± 0.16 | 6.57 ± 0.14 | 13.52 ± 0.07 | 3317 ± 43 |
-| paged_kernel_graphs | 504.0 ± 19.0 | 9.57 ± 0.36 | 5.12 ± 0.22 | 9.13 ± 0.38 | 10.21 ± 0.39 | 10.46 ± 0.39 | 4.19 ± 0.18 | 8.53 ± 0.38 | 3378 ± 43 |
+| static | 158.6 ± 1.9 | 3.09 ± 0.04 | 21.53 ± 0.34 | 31.97 ± 0.40 | 32.33 ± 0.39 | 32.33 ± 0.39 | 16.30 ± 0.29 | 32.01 ± 0.40 | 3564 ± 76 |
+| continuous | 255.6 ± 2.6 | 4.82 ± 0.05 | 9.19 ± 0.20 | 17.25 ± 0.22 | 20.43 ± 0.22 | 20.75 ± 0.21 | 7.60 ± 0.20 | 15.65 ± 0.22 | 3551 ± 76 |
+| paged_gather | 85.5 ± 0.4 | 1.61 ± 0.01 | 28.98 ± 0.04 | 55.25 ± 0.13 | 61.61 ± 0.25 | 62.00 ± 0.26 | 24.16 ± 0.04 | 50.43 ± 0.03 | 3615 ± 76 |
+| paged_kernel | 290.9 ± 4.8 | 5.52 ± 0.09 | 8.13 ± 0.11 | 15.27 ± 0.25 | 17.54 ± 0.29 | 18.12 ± 0.30 | 6.76 ± 0.09 | 13.92 ± 0.23 | 3421 ± 76 |
+| paged_kernel_graphs | 510.9 ± 2.3 | 9.70 ± 0.04 | 5.06 ± 0.03 | 8.98 ± 0.05 | 10.06 ± 0.05 | 10.31 ± 0.05 | 4.15 ± 0.02 | 8.39 ± 0.05 | 3455 ± 54 |
+| paged_kernel_graphs_bp | 594.0 ± 1.5 | 11.20 ± 0.03 | 3.87 ± 0.02 | 7.61 ± 0.02 | 8.72 ± 0.02 | 8.93 ± 0.02 | 3.07 ± 0.01 | 6.98 ± 0.01 | 3535 ± 30 |
+| paged_kernel_graphs_bp_min4 | 650.7 ± 4.0 | 12.52 ± 0.08 | 3.53 ± 0.03 | 6.60 ± 0.06 | 7.99 ± 0.05 | 7.99 ± 0.05 | 2.55 ± 0.02 | 5.88 ± 0.05 | 3549 ± 5 |
 
-continuous ÷ static throughput: 1.61 ± 0.08× · static ÷ continuous P99 latency: 1.58 ± 0.08× (above 1 means continuous is better)  
-paged_gather ÷ static throughput: 0.52 ± 0.01× · static ÷ paged_gather P99 latency: 0.51 ± 0.01× (above 1 means paged_gather is better)  
-paged_kernel ÷ static throughput: 1.85 ± 0.07× · static ÷ paged_kernel P99 latency: 1.86 ± 0.07× (above 1 means paged_kernel is better)  
-paged_kernel_graphs ÷ static throughput: 3.12 ± 0.25× · static ÷ paged_kernel_graphs P99 latency: 3.12 ± 0.25× (above 1 means paged_kernel_graphs is better)
+continuous ÷ static throughput: 1.61 ± 0.02× · static ÷ continuous P99 latency: 1.58 ± 0.03× (above 1 means continuous is better)  
+paged_gather ÷ static throughput: 0.54 ± 0.01× · static ÷ paged_gather P99 latency: 0.52 ± 0.01× (above 1 means paged_gather is better)  
+paged_kernel ÷ static throughput: 1.83 ± 0.05× · static ÷ paged_kernel P99 latency: 1.84 ± 0.05× (above 1 means paged_kernel is better)  
+paged_kernel_graphs ÷ static throughput: 3.22 ± 0.04× · static ÷ paged_kernel_graphs P99 latency: 3.22 ± 0.04× (above 1 means paged_kernel_graphs is better)  
+paged_kernel_graphs_bp ÷ static throughput: 3.74 ± 0.04× · static ÷ paged_kernel_graphs_bp P99 latency: 3.71 ± 0.04× (above 1 means paged_kernel_graphs_bp is better)  
+paged_kernel_graphs_bp_min4 ÷ static throughput: 4.10 ± 0.06× · static ÷ paged_kernel_graphs_bp_min4 P99 latency: 4.05 ± 0.06× (above 1 means paged_kernel_graphs_bp_min4 is better)
 
 
 ### Closed loop, N=1000
 
-Source: [`bench/results/bench_closed_20261218T065144Z.json`](bench/results/bench_closed_20261218T065144Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `9e103cc`
+Source: [`bench/results/bench_closed_20261218T075054Z.json`](bench/results/bench_closed_20261218T075054Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `5369d90`
 
 | engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
 |---|---|---|---|---|---|---|---|---|---|
-| static | 297.8 ± 0.4 | 3.54 ± 0.01 | 136.40 ± 0.36 | 255.31 ± 0.38 | 277.16 ± 0.42 | 282.75 ± 0.42 | 128.91 ± 0.36 | 268.84 ± 0.43 | 13916 ± 60 |
-| continuous | 384.9 ± 1.0 | 4.56 ± 0.01 | 105.80 ± 0.09 | 196.37 ± 0.37 | 217.56 ± 0.52 | 219.25 ± 0.56 | 100.10 ± 0.09 | 211.84 ± 0.46 | 6232 ± 60 |
-| paged_kernel | 570.1 ± 2.6 | 6.79 ± 0.03 | 73.42 ± 0.40 | 132.82 ± 0.67 | 146.15 ± 0.68 | 147.31 ± 0.67 | 69.38 ± 0.34 | 141.38 ± 0.68 | 4862 ± 60 |
-| paged_kernel_graphs | 866.9 ± 4.8 | 10.32 ± 0.06 | 48.61 ± 0.31 | 87.85 ± 0.55 | 96.34 ± 0.53 | 96.89 ± 0.54 | 45.92 ± 0.29 | 93.71 ± 0.54 | 4957 ± 60 |
+| static | 298.1 ± 1.3 | 3.54 ± 0.02 | 135.97 ± 0.77 | 254.82 ± 1.11 | 276.83 ± 1.13 | 282.45 ± 1.24 | 128.44 ± 0.76 | 268.52 ± 1.11 | 14032 ± 49 |
+| continuous | 387.6 ± 1.7 | 4.59 ± 0.02 | 104.96 ± 0.58 | 195.09 ± 0.83 | 216.10 ± 0.96 | 217.74 ± 0.96 | 99.31 ± 0.57 | 210.48 ± 0.89 | 6348 ± 49 |
+| paged_kernel_graphs | 868.0 ± 6.6 | 10.33 ± 0.08 | 48.58 ± 0.51 | 87.80 ± 0.73 | 96.22 ± 0.74 | 96.77 ± 0.73 | 45.90 ± 0.49 | 93.62 ± 0.75 | 4539 ± 15 |
+| paged_kernel_graphs_bp | 915.1 ± 6.5 | 10.93 ± 0.08 | 45.48 ± 0.31 | 82.92 ± 0.64 | 90.92 ± 0.65 | 91.53 ± 0.65 | 42.94 ± 0.33 | 88.35 ± 0.64 | 5215 ± 0 |
+| paged_kernel_graphs_bp_min4 | 1034.1 ± 0.9 | 12.34 ± 0.01 | 40.08 ± 0.08 | 73.15 ± 0.05 | 80.50 ± 0.07 | 81.04 ± 0.07 | 37.95 ± 0.08 | 78.22 ± 0.06 | 5215 ± 0 |
 
-continuous ÷ static throughput: 1.29 ± 0.01× · static ÷ continuous P99 latency: 1.27 ± 0.00× (above 1 means continuous is better)  
-paged_kernel ÷ static throughput: 1.91 ± 0.01× · static ÷ paged_kernel P99 latency: 1.90 ± 0.01× (above 1 means paged_kernel is better)  
-paged_kernel_graphs ÷ static throughput: 2.91 ± 0.02× · static ÷ paged_kernel_graphs P99 latency: 2.88 ± 0.02× (above 1 means paged_kernel_graphs is better)
+continuous ÷ static throughput: 1.30 ± 0.00× · static ÷ continuous P99 latency: 1.28 ± 0.00× (above 1 means continuous is better)  
+paged_kernel_graphs ÷ static throughput: 2.91 ± 0.01× · static ÷ paged_kernel_graphs P99 latency: 2.88 ± 0.01× (above 1 means paged_kernel_graphs is better)  
+paged_kernel_graphs_bp ÷ static throughput: 3.07 ± 0.02× · static ÷ paged_kernel_graphs_bp P99 latency: 3.04 ± 0.02× (above 1 means paged_kernel_graphs_bp is better)  
+paged_kernel_graphs_bp_min4 ÷ static throughput: 3.47 ± 0.01× · static ÷ paged_kernel_graphs_bp_min4 P99 latency: 3.44 ± 0.01× (above 1 means paged_kernel_graphs_bp_min4 is better)
 
 
 ### Open loop
@@ -280,6 +323,40 @@ continuous ÷ static throughput: 1.25 ± 0.03× · static ÷ continuous P99 late
 | continuous | 341.0 ± 2.8 | 4.03 ± 0.04 | 11.67 ± 1.37 | 17.25 ± 1.78 | 18.36 ± 2.31 | 18.82 ± 2.21 | 2.68 ± 0.88 | 10.95 ± 1.31 | 5167 ± 213 |
 
 continuous ÷ static throughput: 1.29 ± 0.02× · static ÷ continuous P99 latency: 1.83 ± 0.13× (above 1 means continuous is better)
+
+
+### Open loop, kernel engine admission policy
+
+Source: [`bench/results/bench_open_kernel_20261218T072724Z.json`](bench/results/bench_open_kernel_20261218T072724Z.json) · workload `dolly15k`, N=200, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `5369d90`
+
+
+**Offered load 3.0 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs | 251.3 ± 13.5 | 2.97 ± 0.15 | 1.91 ± 0.03 | 2.59 ± 0.04 | 2.93 ± 0.23 | 2.99 ± 0.20 | 0.05 ± 0.00 | 0.13 ± 0.01 | 4300 ± 49 |
+| paged_kernel_graphs_bp_min4 | 250.1 ± 12.7 | 2.97 ± 0.15 | 1.82 ± 0.01 | 2.58 ± 0.04 | 2.86 ± 0.13 | 2.93 ± 0.15 | 0.05 ± 0.00 | 0.10 ± 0.00 | 4332 ± 32 |
+
+**Offered load 6.0 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs | 483.8 ± 22.8 | 5.75 ± 0.28 | 2.28 ± 0.09 | 3.41 ± 0.15 | 3.71 ± 0.32 | 3.82 ± 0.30 | 0.05 ± 0.00 | 0.15 ± 0.02 | 4328 ± 0 |
+| paged_kernel_graphs_bp_min4 | 482.1 ± 23.0 | 5.75 ± 0.28 | 2.17 ± 0.07 | 3.27 ± 0.10 | 3.52 ± 0.24 | 3.59 ± 0.28 | 0.05 ± 0.00 | 0.11 ± 0.00 | 4366 ± 0 |
+
+**Offered load 9.0 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs | 693.6 ± 36.8 | 8.24 ± 0.42 | 2.91 ± 0.02 | 4.44 ± 0.12 | 4.87 ± 0.47 | 5.04 ± 0.45 | 0.07 ± 0.01 | 0.69 ± 0.40 | 4328 ± 0 |
+| paged_kernel_graphs_bp_min4 | 697.1 ± 36.5 | 8.30 ± 0.42 | 2.60 ± 0.04 | 3.88 ± 0.06 | 4.16 ± 0.05 | 4.21 ± 0.03 | 0.06 ± 0.00 | 0.36 ± 0.37 | 4383 ± 12 |
+
+**Offered load 12.0 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs | 795.6 ± 22.2 | 9.42 ± 0.27 | 4.19 ± 0.38 | 5.52 ± 0.61 | 6.38 ± 0.66 | 6.50 ± 0.63 | 0.40 ± 0.31 | 2.62 ± 0.42 | 4328 ± 0 |
+| paged_kernel_graphs_bp_min4 | 851.5 ± 39.2 | 10.09 ± 0.44 | 3.29 ± 0.35 | 4.39 ± 0.13 | 4.90 ± 0.43 | 5.17 ± 0.45 | 0.19 ± 0.09 | 1.46 ± 0.45 | 4568 ± 102 |
 
 
 ### Kernel engine profile
@@ -328,27 +405,29 @@ Source: [`bench/results/bench_microbench_20261218T010752Z.json`](bench/results/b
 
 ### GPU tests
 
-Source: [`bench/results/bench_tests_20261218T054417Z.json`](bench/results/bench_tests_20261218T054417Z.json)
+Source: [`bench/results/bench_tests_20261218T071316Z.json`](bench/results/bench_tests_20261218T071316Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 13.055 |
+| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 14.239 |
 | `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.002 |
-| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.072 |
-| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.737 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.763 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.657 |
-| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 7.372 |
-| `tests/test_kernels.py::test_k0_softmax` | passed | 0.118 |
-| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.362 |
-| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.26 |
-| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.608 |
-| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.026 |
-| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.009 |
+| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.357 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.751 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.846 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.75 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 7.294 |
+| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.528 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.095 |
+| `tests/test_kernels.py::test_k0_softmax` | passed | 0.129 |
+| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.349 |
+| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.248 |
+| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.247 |
+| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.017 |
+| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.008 |
 
 ### Numerical checks (GPU)
 
-Source: [`bench/results/bench_tests_20261218T054417Z.json`](bench/results/bench_tests_20261218T054417Z.json)
+Source: [`bench/results/bench_tests_20261218T071316Z.json`](bench/results/bench_tests_20261218T071316Z.json)
 
 | check | measured | tolerance |
 |---|---|---|
