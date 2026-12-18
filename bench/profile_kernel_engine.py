@@ -3,8 +3,8 @@ Where does a PagedKernelEngine decode step (and a prefill) spend its time?
 
 Run on GPU via:  modal run bench/modal_run.py --job profile
 
-Engine code is not edited. Three functions the engine looks up as module globals at call
-time (paged_decode_batched, _block_tables_tensor, scatter_prompt) are rebound here to the
+Engine code is not edited. Two functions the engine looks up as module globals at call
+time (paged_decode_batched, _block_tables_tensor) are rebound here to the
 same functions wrapped in torch.profiler.record_function, so they show up as their own frames.
 Time is attributed from the profiler's Python call tree (see attribute()). Profiling slows the
 host about 2x, so the absolute step time comes from separate unprofiled runs and each
