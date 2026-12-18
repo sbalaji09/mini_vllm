@@ -72,3 +72,84 @@ def test_system_message_changes_the_prompt():
     plain = eng.submit(PROMPT, max_new_tokens=1)
     eng.run()
     assert r.prompt_ids != plain.prompt_ids
+
+
+# ---- sampling and logprobs ----
+
+def _fake_reqs(n, temperature, top_p, seed=0):
+    from types import SimpleNamespace
+    from paged_kernel_engine import _generator
+    return [SimpleNamespace(temperature=temperature, top_p=top_p, generator=_generator(seed + i))
+            for i in range(n)]
+
+
+def test_sampler_draws_the_truncated_tempered_distribution():
+    """20k independent draws from fixed logits: frequencies match softmax(logits/T) restricted
+    to the top-p nucleus and renormalized; tokens outside it never appear; the returned
+    logprob is log_softmax(logits/T) at the drawn token."""
+    from paged_kernel_engine import sample
+    logits = torch.tensor([2.0, 1.0, 0.5, 0.0, -1.0, -3.0])
+    T, top_p, n = 0.7, 0.8, 20_000
+    p = torch.softmax(logits / T, -1)
+    nucleus = (p.cumsum(-1) - p) < top_p            # logits are sorted, so this is the nucleus
+    want = torch.where(nucleus, p, 0) / p[nucleus].sum()
+    ids, lp = sample(logits.expand(n, -1), _fake_reqs(n, T, top_p))
+    freq = torch.bincount(ids, minlength=6).float() / n
+    # binomial std at n=20k is <= 0.0036; 0.012 is > 3 sigma
+    assert (freq - want).abs().max() < 0.012, (freq, want)
+    assert freq[~nucleus].sum() == 0
+    assert torch.allclose(lp, torch.log_softmax(logits / T, -1)[ids])
+
+
+def test_sampler_greedy_rows_take_argmax_in_a_mixed_batch():
+    from paged_kernel_engine import sample
+    logits = torch.randn(4, 50, generator=torch.Generator().manual_seed(1))
+    reqs = _fake_reqs(4, 1.0, 1.0)
+    reqs[1].temperature = reqs[3].temperature = 0.0
+    ids, lp = sample(logits, reqs)
+    assert ids[1] == logits[1].argmax() and ids[3] == logits[3].argmax()
+    assert torch.allclose(lp, torch.log_softmax(logits, -1).gather(1, ids[:, None]).squeeze(1))
+
+
+STORY = "Tell me a very short story about a cat."
+
+
+def _sampled(seed, extra=(), n=4, cap=12):
+    eng = _engine(max_batch_size=8)
+    group = eng.submit_group(STORY, n, max_new_tokens=cap, temperature=1.0, seed=seed)
+    for p in extra:
+        eng.submit(p, max_new_tokens=cap, temperature=1.0, seed=7)
+    eng.run()
+    return [(r.output_ids, r.logprobs) for r in group]
+
+
+def test_fixed_seed_reproduces_samples_and_is_batch_independent():
+    a = _sampled(seed=123)
+    assert _sampled(seed=123) == a
+    # same seeds with unrelated requests sharing the batch: same samples (fp32 CPU)
+    assert [ids for ids, _ in _sampled(seed=123, extra=["Hi.", "What is 2+2?"])] == [ids for ids, _ in a]
+    assert [ids for ids, _ in _sampled(seed=124)] != [ids for ids, _ in a]
+
+
+def test_group_samples_differ_and_draw_their_own_first_token():
+    outs = [ids for ids, _ in _sampled(seed=5, n=8)]
+    assert len({tuple(o) for o in outs}) >= 6
+    assert len({o[0] for o in outs}) > 1, "siblings reused one first-token draw"
+
+
+def test_logprobs_match_teacher_forced_recompute():
+    """Engine logprobs vs log_softmax(HF logits / T) over prompt+output in one forward, fp32 CPU."""
+    from engine import model
+    T = 0.8
+    eng = _engine()
+    reqs = eng.submit_group(STORY, 3, max_new_tokens=10, temperature=T, top_p=0.95, seed=9)
+    eng.run()
+    worst = 0.0
+    for r in reqs:
+        ids = torch.tensor([r.prompt_ids + r.output_ids])
+        with torch.no_grad():
+            logits = model(input_ids=ids).logits[0, len(r.prompt_ids) - 1:-1].float()
+        ref = torch.log_softmax(logits / T, -1).gather(1, torch.tensor(r.output_ids)[:, None]).squeeze(1)
+        worst = max(worst, (ref - torch.tensor(r.logprobs)).abs().max().item())
+    # measured 2.4e-5 (fp32 paged decode vs one dense forward); a wrong T or token shift is O(0.1+)
+    assert worst < 2e-4, worst
