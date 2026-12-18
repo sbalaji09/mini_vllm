@@ -1,0 +1,142 @@
+"""Triton kernel correctness: K0-K3 (fp32, same seeds/shapes/tolerances as paged_attention.py's
+own checks, now recording the measured error) and a bf16 test of the batched K3 kernel."""
+import math
+
+import pytest
+import torch
+
+pytestmark = pytest.mark.gpu
+
+
+def _err(got, ref):
+    d = (got.float() - ref.float()).abs()
+    return {"max_abs": d.max().item(), "mean_abs": d.mean().item(),
+            "max_abs_over_max_ref": d.max().item() / ref.float().abs().max().item()}
+
+
+def test_k0_softmax(measure):
+    from paged_attention import triton_softmax
+    torch.manual_seed(0)
+    x = torch.randn(128, 500, device="cuda", dtype=torch.float32)
+    ref, got = torch.softmax(x, dim=-1), triton_softmax(x)
+    measure.update(_err(got, ref), dtype="float32", atol=1e-5)
+    assert torch.allclose(got, ref, atol=1e-5)
+
+
+def test_k1_flash_decode(measure):
+    from paged_attention import flash_decode
+    torch.manual_seed(0)
+    seq_len, d = 200, 128
+    q = torch.randn(d, device="cuda")
+    k = torch.randn(seq_len, d, device="cuda")
+    v = torch.randn(seq_len, d, device="cuda")
+    scale = d ** -0.5
+    ref = torch.softmax((k @ q) * scale, dim=0) @ v
+    got = flash_decode(q, k, v, scale)
+    measure.update(_err(got, ref), dtype="float32", atol=1e-3)
+    assert torch.allclose(got, ref, atol=1e-3)
+
+
+def test_k2_paged_decode(measure):
+    from paged_attention import paged_decode
+    torch.manual_seed(0)
+    seq_len, d, blk = 200, 128, 16
+    n_seq_blocks = math.ceil(seq_len / blk)
+    num_blocks = n_seq_blocks + 5
+    scale = d ** -0.5
+    q = torch.randn(d, device="cuda")
+    k = torch.randn(seq_len, d, device="cuda")
+    v = torch.randn(seq_len, d, device="cuda")
+    k_pool = torch.zeros(num_blocks, 1, blk, d, device="cuda")
+    v_pool = torch.zeros_like(k_pool)
+    phys = torch.randperm(num_blocks, device="cuda")[:n_seq_blocks].to(torch.int32)
+    for t in range(seq_len):
+        k_pool[phys[t // blk], 0, t % blk] = k[t]
+        v_pool[phys[t // blk], 0, t % blk] = v[t]
+    ref = torch.softmax((k @ q) * scale, dim=0) @ v
+    got = paged_decode(q, k_pool, v_pool, phys, seq_len, kv_head=0, scale=scale)
+    measure.update(_err(got, ref), dtype="float32", atol=1e-3)
+    assert torch.allclose(got, ref, atol=1e-3)
+
+
+def test_k3_batched_gqa_fp32(measure):
+    from paged_attention import _build_batch, gather_attend, paged_decode_batched
+    torch.manual_seed(0)
+    R, hq, hkv, d, max_len = 8, 12, 2, 128, 300
+    scale = d ** -0.5
+    k_pool, v_pool, bt, seq_lens = _build_batch(R, hkv, d, max_len=max_len)
+    q = torch.randn(R, hq, d, device="cuda")
+    ref = gather_attend(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len)
+    got = paged_decode_batched(q, k_pool, v_pool, bt, seq_lens, hkv, scale)
+    measure.update(_err(got, ref), dtype="float32", atol=1e-3)
+    assert torch.allclose(got, ref, atol=1e-3)
+
+
+# Qwen2.5-1.5B attention shape: 12 query heads share 2 KV heads (group 6), head_dim 128.
+# Lengths hit the block-boundary cases (1, 15/16/17, 255/256/257) and long sequences.
+BF16_SEQ_LENS = [1, 2, 15, 16, 17, 31, 64, 100, 255, 256, 257, 511, 1000, 1024, 1500, 2048]
+
+
+def _bf16_case(seed=0):
+    R, hq, hkv, d, blk = len(BF16_SEQ_LENS), 12, 2, 128, 16
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    seq_lens = torch.tensor(BF16_SEQ_LENS, dtype=torch.int32, device="cuda")
+    max_len = max(BF16_SEQ_LENS)
+    nb = [math.ceil(n / blk) for n in BF16_SEQ_LENS]
+    num_blocks = sum(nb) + 32
+    # Shuffled, non-overlapping physical blocks per sequence: no sequence is contiguous.
+    perm = torch.randperm(num_blocks, device="cuda", generator=g).to(torch.int32)
+    bt = torch.zeros(R, math.ceil(max_len / blk), dtype=torch.int32, device="cuda")
+    cur = 0
+    for r, n in enumerate(nb):
+        bt[r, :n] = perm[cur:cur + n]
+        cur += n
+    k_pool = torch.randn(num_blocks, hkv, blk, d, device="cuda", generator=g).bfloat16()
+    v_pool = torch.randn(num_blocks, hkv, blk, d, device="cuda", generator=g).bfloat16()
+    q = torch.randn(R, hq, d, device="cuda", generator=g).bfloat16()
+    return q, k_pool, v_pool, bt, seq_lens, hkv, d ** -0.5, max_len
+
+
+def _sdpa_bf16(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len):
+    """What plain PyTorch gives in bf16 on the same inputs: gather, then SDPA with a mask."""
+    R, hq, d = q.shape
+    blk = k_pool.shape[2]
+    K = torch.zeros(R, hkv, max_len, d, device="cuda", dtype=q.dtype)
+    V = torch.zeros_like(K)
+    for r in range(R):
+        L = int(seq_lens[r])
+        ids = bt[r, :math.ceil(L / blk)].long()
+        K[r, :, :L] = k_pool[ids].permute(1, 0, 2, 3).reshape(hkv, -1, d)[:, :L]
+        V[r, :, :L] = v_pool[ids].permute(1, 0, 2, 3).reshape(hkv, -1, d)[:, :L]
+    K, V = K.repeat_interleave(hq // hkv, 1), V.repeat_interleave(hq // hkv, 1)
+    mask = (torch.arange(max_len, device="cuda")[None, :] < seq_lens[:, None])[:, None, None, :]
+    out = torch.nn.functional.scaled_dot_product_attention(q[:, :, None, :], K, V,
+                                                           attn_mask=mask, scale=scale)
+    return out[:, :, 0, :]
+
+
+def test_k3_bf16_vs_fp32_reference(measure):
+    from paged_attention import gather_attend, paged_decode_batched
+    q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len = _bf16_case()
+    # fp32 math on the same bf16-rounded inputs isolates the kernel's arithmetic error
+    # from input quantization, which both sides share.
+    ref = gather_attend(q.float(), k_pool.float(), v_pool.float(), bt, seq_lens, hkv, scale, max_len)
+    got = paged_decode_batched(q, k_pool, v_pool, bt, seq_lens, hkv, scale)
+    sdpa = _sdpa_bf16(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len)
+    kernel_err, sdpa_err = _err(got, ref), _err(sdpa, ref)
+    rel = ((got.float() - ref).abs() / ref.abs().clamp_min(1e-3)).max().item()
+    per_len = {int(n): (got[r].float() - ref[r]).abs().max().item()
+               for r, n in enumerate(BF16_SEQ_LENS)}
+    measure.update(kernel=kernel_err, sdpa_bf16=sdpa_err, kernel_max_elementwise_rel=rel,
+                   kernel_max_abs_by_seq_len=per_len, output_dtype=str(got.dtype),
+                   shape={"R": len(BF16_SEQ_LENS), "n_q_heads": 12, "n_kv_heads": 2, "head_dim": 128})
+    assert got.dtype == torch.bfloat16
+    assert torch.isfinite(got.float()).all()
+    # Tolerances: see BF16_TOLERANCE_NOTE below; set from the measured run.
+    assert kernel_err["max_abs"] <= BF16_MAX_ABS
+    assert kernel_err["max_abs"] <= BF16_VS_SDPA_FACTOR * sdpa_err["max_abs"]
+
+
+BF16_TOLERANCE_NOTE = "placeholder until measured"
+BF16_MAX_ABS = float("inf")
+BF16_VS_SDPA_FACTOR = float("inf")

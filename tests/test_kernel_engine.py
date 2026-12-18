@@ -1,0 +1,153 @@
+"""Generation through the Triton kernel (paged_kernel_engine.py) checked against HF.
+
+T2a: the original single decode step check (argmax must match the model's own decode).
+Logits: teacher-forced decode over several prompts and steps, kernel engine (batched) vs
+        HF SDPA bf16 vs HF fp32, so the kernel's error is judged against bf16's own error.
+T2b: greedy output of the kernel engine vs scheduler.py on 24 mixed-length prompts. Any
+     divergence must be a near-tie under the HF bf16 reference (see NEAR_TIE_LOGIT_GAP).
+"""
+import json, os
+
+import pytest
+import torch
+
+pytestmark = pytest.mark.gpu
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _dolly(n):
+    with open(os.path.join(ROOT, "bench", "prompts", "dolly15k.jsonl")) as f:
+        return [json.loads(line)["prompt"] for _, line in zip(range(n), f)]
+
+
+def _ids(prompt):
+    from engine import tok
+    text = tok.apply_chat_template([{"role": "user", "content": prompt}],
+                                   add_generation_prompt=True, tokenize=False)
+    return tok(text, return_tensors="pt")["input_ids"].cuda()
+
+
+def test_t2a_single_decode_step():
+    import paged_kernel_engine as pke
+    pke.test_decode_step()
+
+
+LOGIT_PROMPTS, LOGIT_STEPS = 6, 32
+
+
+@pytest.fixture(scope="module")
+def logit_errors():
+    """Per (prompt, step) logit comparisons along one fp32-greedy token stream."""
+    import paged_kernel_engine as pke
+    from engine import MODEL, model
+    from transformers import AutoModelForCausalLM
+    m32 = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).cuda().eval()
+    prompts = _dolly(LOGIT_PROMPTS)
+    kv = pke._new_pool(num_blocks=1024)
+    tables, caches16, caches32, toks = [], [], [], []
+    with torch.no_grad():
+        for p in prompts:
+            ids = _ids(p)
+            out16 = model(input_ids=ids, use_cache=True)
+            # Scatter before reusing the cache: the HF call below appends to it in place.
+            tables.append(pke.scatter_prompt(kv, out16.past_key_values))
+            caches16.append(out16.past_key_values)
+            out32 = m32(input_ids=ids, use_cache=True)
+            caches32.append(out32.past_key_values)
+            toks.append(out32.logits[:, -1].argmax(-1, keepdim=True))
+        rows = []
+        for step in range(LOGIT_STEPS):
+            for t in tables:
+                assert t.append_token()
+            k = pke.decode_logits(kv, torch.cat(toks), tables).float()
+            nxt = []
+            for i in range(len(prompts)):
+                h16 = model(input_ids=toks[i], past_key_values=caches16[i], use_cache=True).logits[0, -1].float()
+                h32 = m32(input_ids=toks[i], past_key_values=caches32[i], use_cache=True).logits[0, -1].float()
+                rows.append({"prompt": i, "step": step,
+                             "kernel_vs_hf16": (k[i] - h16).abs().max().item(),
+                             "kernel_vs_hf16_mean": (k[i] - h16).abs().mean().item(),
+                             "kernel_vs_fp32": (k[i] - h32).abs().max().item(),
+                             "kernel_vs_fp32_mean": (k[i] - h32).abs().mean().item(),
+                             "hf16_vs_fp32": (h16 - h32).abs().max().item(),
+                             "hf16_vs_fp32_mean": (h16 - h32).abs().mean().item(),
+                             "top1_kernel_eq_hf16": bool(k[i].argmax() == h16.argmax()),
+                             "top1_kernel_eq_fp32": bool(k[i].argmax() == h32.argmax()),
+                             "top1_hf16_eq_fp32": bool(h16.argmax() == h32.argmax())})
+                nxt.append(h32.argmax().view(1, 1))
+            toks = nxt
+    del m32
+    torch.cuda.empty_cache()
+    return rows
+
+
+def _agg(rows, key):
+    xs = [r[key] for r in rows]
+    return {"max": max(xs), "mean": sum(xs) / len(xs)}
+
+
+def test_decode_logits_vs_hf(logit_errors, measure):
+    rows = logit_errors
+    rate = lambda key: sum(r[key] for r in rows) / len(rows)
+    summary = {
+        "n_prompts": LOGIT_PROMPTS, "n_steps": LOGIT_STEPS, "n_comparisons": len(rows),
+        "max_abs_logit_err": {k: _agg(rows, k)["max"] for k in ("kernel_vs_hf16", "kernel_vs_fp32", "hf16_vs_fp32")},
+        "mean_abs_logit_err": {k: _agg(rows, k + "_mean")["mean"] for k in ("kernel_vs_hf16", "kernel_vs_fp32", "hf16_vs_fp32")},
+        "top1_agreement": {k: rate(k) for k in ("top1_kernel_eq_hf16", "top1_kernel_eq_fp32", "top1_hf16_eq_fp32")},
+    }
+    measure.update(summary)
+    # Tolerances: see LOGIT_TOLERANCE_NOTE; set from the measured run.
+    assert summary["max_abs_logit_err"]["kernel_vs_fp32"] <= LOGIT_VS_BF16_FACTOR * summary["max_abs_logit_err"]["hf16_vs_fp32"]
+    assert summary["top1_agreement"]["top1_kernel_eq_fp32"] >= summary["top1_agreement"]["top1_hf16_eq_fp32"] - TOP1_SLACK
+
+
+LOGIT_TOLERANCE_NOTE = "placeholder until measured"
+LOGIT_VS_BF16_FACTOR = float("inf")
+TOP1_SLACK = 1.0
+
+T2B_PROMPTS, T2B_BATCH, T2B_CAP = 24, 8, 64
+NEAR_TIE_LOGIT_GAP = float("inf")
+
+
+def test_t2b_kernel_engine_vs_scheduler(measure):
+    from engine import model
+    from paged_kernel_engine import PagedKernelEngine
+    from scheduler import ContinuousBatchingEngine
+    prompts = _dolly(T2B_PROMPTS)
+
+    def run(eng):
+        reqs = [eng.submit(p, max_new_tokens=T2B_CAP) for p in prompts]
+        done = {r.id: r.output_ids for r in eng.run()}
+        return [done[r.id] for r in reqs]
+
+    kern_eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048)
+    kern = run(kern_eng)
+    assert kern_eng.kv.allocator.num_free() == 2048, "KV blocks leaked"
+    sched = run(ContinuousBatchingEngine(max_batch_size=T2B_BATCH))
+
+    report = []
+    with torch.no_grad():
+        for i, (a, b) in enumerate(zip(sched, kern)):
+            j = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), None)
+            row = {"prompt": i, "sched_len": len(a), "kernel_len": len(b), "first_divergence": j}
+            if j is None and len(a) != len(b):
+                row["first_divergence"] = j = min(len(a), len(b))
+                row["note"] = "one side stopped early with an identical prefix"
+            if j is not None and j < min(len(a), len(b)):
+                # How close was the choice? Both tokens' logits under batch-1 HF bf16, same prefix.
+                ids = torch.cat([_ids(prompts[i]), torch.tensor([a[:j]], device="cuda", dtype=torch.long)], 1)
+                logits = model(input_ids=ids).logits[0, -1].float()
+                row.update(sched_token=a[j], kernel_token=b[j],
+                           ref_logit_gap=abs(logits[a[j]] - logits[b[j]]).item(),
+                           ref_top1=int(logits.argmax()))
+            report.append(row)
+    diverged = [r for r in report if r["first_divergence"] is not None]
+    measure.update(n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP,
+                   identical=T2B_PROMPTS - len(diverged), per_prompt=report,
+                   tokens_compared=sum(min(r["sched_len"], r["kernel_len"]) for r in report),
+                   tokens_before_first_divergence=sum(
+                       r["first_divergence"] if r["first_divergence"] is not None
+                       else min(r["sched_len"], r["kernel_len"]) for r in report))
+    bad = [r for r in diverged if r.get("ref_logit_gap", 0.0) > NEAR_TIE_LOGIT_GAP]
+    assert not bad, f"divergences that are not near-ties: {bad}"

@@ -6,6 +6,7 @@ Run the benchmark on a Modal L4 and write bench/results/<job>_<timestamp>.json l
     modal run bench/modal_run.py --job closed    # N=1000 real prompts, all at t=0
     modal run bench/modal_run.py --job open      # N per rate, Poisson arrivals, rate sweep
     modal run bench/modal_run.py --job profile   # torch.profiler breakdown of paged_kernel
+    modal run bench/modal_run.py --job tests     # pytest -m gpu (kernels, kernel engine)
 
 Non-smoke jobs refuse to run from a dirty tree, so every committed JSON maps to one commit.
 """
@@ -53,6 +54,13 @@ def run_job(job: str, specs: list):
     if job == "profile":
         import profile_kernel_engine
         payload = {"profile": profile_kernel_engine.run()}
+    elif job == "tests":
+        import json, subprocess
+        proc = subprocess.run(["python", "-m", "pytest", "-m", "gpu", "-rA", "-p", "no:cacheprovider"],
+                              cwd="/root/mini_vllm", capture_output=True, text=True,
+                              env={**os.environ, "MINIVLLM_TEST_JSON": "/tmp/tests.json"})
+        with open("/tmp/tests.json") as f:
+            payload = {"pytest": json.load(f), "pytest_output_tail": proc.stdout[-8000:] + proc.stderr[-4000:]}
     else:
         import ab_benchmark as ab
         payload = {"benches": [ab.bench(**spec) for spec in specs]}
@@ -69,5 +77,10 @@ def main(job: str = "smoke"):
     t = time.time()
     out = run_job.remote(job, JOBS.get(job, []))
     out["local_wall_s"] = time.time() - t
+    trace = out.get("profile", {}).pop("decode_trace_gz_b64", None)
     path = write_result(f"bench_{job}", out, git=git)
+    if trace:
+        import base64
+        with open(path.replace(".json", ".decode_step.trace.json.gz"), "wb") as f:
+            f.write(base64.b64decode(trace))
     print(f"wrote {path} (container {out['container_s'] / 60:.1f} GPU-min)")
