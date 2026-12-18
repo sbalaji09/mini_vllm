@@ -126,9 +126,10 @@ Flat modules at the repo root (no package, no HTTP API yet):
   GRPO rollout engine.
 - Batched prefill + admission policy (`prefill_batch_tokens=8192, min_admit=4`) is the
   fastest configuration measured; it is opt-in, the default still prefills one at a time.
+- Batch size: the kernel engine scales to 2,018 tok/s at B=128 (1.88x its B=32 rate);
+  scheduler.py gets slower as B grows. At B=128 prefill is half the run again.
 - **Next:** GRPO rollout work (sampling + per-token logprobs, n samples per prompt,
-  prompt-block sharing). Decode at B=32 is now near GPU-bound, so larger B is the next
-  throughput lever.
+  prompt-block sharing). Prompt-block sharing also cuts prefill, now half the run at B=128.
 
 ## Hard "do NOT" list
 - Do not put a number in the README without a committed raw result behind it.

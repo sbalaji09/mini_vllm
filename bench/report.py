@@ -193,6 +193,7 @@ def main():
         ("Closed loop, N=1000", "bench_closed", bench_table),
         ("Open loop", "bench_open", bench_table),
         ("Open loop, kernel engine admission policy", "bench_open_kernel", bench_table),
+        ("Batch-size sweep", "bench_batch_sweep", bench_table),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("GPU tests", "bench_tests", tests_section),

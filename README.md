@@ -23,6 +23,7 @@ triton 3.7.0, transformers 5.10.2.
 | Triton paged decode kernel vs the per-sequence gather it replaces (microbenchmark) | 0.159 vs 15.9 ms, **100×** (fp32). Against SDPA on an already-contiguous cache in bf16, 3.6× | [microbench](bench/results/bench_microbench_20261218T010752Z.json) |
 | Full generation through the kernel (`paged_kernel_engine.py`), same 1000 prompts | 570.1 ± 2.6 tok/s eager. 866.9 ± 4.8 tok/s with the decode step replayed from CUDA graphs. The engine started at 212.7 tok/s before its K/V writes were vectorized | [closed](bench/results/bench_closed_20261218T065144Z.json), [profile](bench/results/bench_profile_20261218T054219Z.json) |
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× static**, P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
+| Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | Kernel numerics | fp32 max error ≤ 3.6e-7. bf16 within one bf16 ulp of fp32 math. Over 192 decode steps, the kernel engine's logit error vs fp32 equals HF bf16's own (max 1.09, top-1 99.48% for both) | [tests](bench/results/bench_tests_20261218T054417Z.json) |
 
 What changed from the previous version of this README: the 1.50× throughput claim holds on
@@ -220,6 +221,28 @@ bf16 the gap is 4.2% at the deepest layer, accumulated rounding that starts at 0
 8 batched first tokens match serial ones, and in greedy generation over 24 prompts every
 divergence from the serial engine is a bf16 tie ([tests](bench/results/bench_tests_20261218T071316Z.json)).
 
+**Batch size.** With host overhead gone, a decode step at 32 rows took about the GPU's own
+time, so more rows per step is the next lever: decode rereads all the weights every step
+however many rows it serves. Same 1000 Dolly prompts, one host, 3 runs each ([sweep](bench/results/bench_batch_sweep_20261218T201545Z.json)):
+
+| B | kernel engine tok/s | P99 latency | decode step | peak memory | `scheduler.py` tok/s | its step |
+|---|---|---|---|---|---|---|
+| 32 | 1,075.6 ± 2.9 | 77.4 s | 20.7 ms | 5.1 GB | 426.6 ± 1.3 | 62.6 ms |
+| 64 | 1,513.5 ± 0.8 | 55.3 s | 24.8 ms | 6.3 GB | 389.9 ± 0.4 | 130.2 ms |
+| 128 | 2,018.1 ± 0.5 | 41.5 s | 30.5 ms | 8.5 GB | 324.9 ± 0.1 | 279.3 ms |
+
+Four times the rows costs the kernel engine 1.5× the step time. `scheduler.py` goes the other
+way: its contiguous cache is re-padded and concatenated across the whole batch on every
+admission and retirement, and its per-row host work grows with B, so its step time grows
+faster than B. Static batching was left out above B=32: its prefill builds full
+`[B, L, vocab]` logits, about 19 GB at B=64 on these prompts. (Step times here are decode plus
+retire, timed by the harness.)
+
+At B=128 the kernel engine spends 19.7 s admitting and 22.1 s decoding, so prefill is half of
+the run again. This run's host was faster than the earlier ones (B=32 here: 1,075.6 vs 1,034.1
+tok/s), which is why ratios are only compared within one file. A first attempt at this sweep
+was killed by Modal mid-run (SIGTERM) and retried on a new host; its numbers were discarded.
+
 ## Honest limitations
 
 - Greedy decoding only. No sampling, no logprobs.
@@ -234,6 +257,8 @@ divergence from the serial engine is a bf16 tie ([tests](bench/results/bench_tes
 - In bf16 the kernel engine and `scheduler.py` produce different greedy text for some prompts.
   On 24 prompts, 16 were identical and every divergence happened at a bf16 tie: the two tokens'
   logits differed by 0 or 0.125.
+- Static batching cannot run above B=32 on the Dolly prompts (full prefill logits). The
+  batch-size sweep compares only the continuous engines.
 - Batched prefill is opt-in (`prefill_batch_tokens`, `min_admit`); the default engine
   still prefills one request per forward. One GPU.
 - CUDA graphs cover decode only, up to 2048 tokens per sequence (the graphs' fixed block-table
@@ -357,6 +382,30 @@ Source: [`bench/results/bench_open_kernel_20261218T072724Z.json`](bench/results/
 |---|---|---|---|---|---|---|---|---|---|
 | paged_kernel_graphs | 795.6 ± 22.2 | 9.42 ± 0.27 | 4.19 ± 0.38 | 5.52 ± 0.61 | 6.38 ± 0.66 | 6.50 ± 0.63 | 0.40 ± 0.31 | 2.62 ± 0.42 | 4328 ± 0 |
 | paged_kernel_graphs_bp_min4 | 851.5 ± 39.2 | 10.09 ± 0.44 | 3.29 ± 0.35 | 4.39 ± 0.13 | 4.90 ± 0.43 | 5.17 ± 0.45 | 0.19 ± 0.09 | 1.46 ± 0.45 | 4568 ± 102 |
+
+
+### Batch-size sweep
+
+Source: [`bench/results/bench_batch_sweep_20261218T201545Z.json`](bench/results/bench_batch_sweep_20261218T201545Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `335d02d`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| continuous | 426.6 ± 1.3 | 5.06 ± 0.02 | 94.62 ± 0.42 | 177.43 ± 0.61 | 196.74 ± 0.62 | 197.82 ± 0.62 | 89.49 ± 0.40 | 191.77 ± 0.61 | 6231 ± 60 |
+| paged_kernel_graphs_bp_min4 | 1075.6 ± 2.9 | 12.84 ± 0.04 | 38.41 ± 0.12 | 70.28 ± 0.19 | 77.38 ± 0.21 | 77.91 ± 0.21 | 36.35 ± 0.11 | 75.17 ± 0.21 | 5130 ± 60 |
+
+Source: [`bench/results/bench_batch_sweep_20261218T201545Z.json`](bench/results/bench_batch_sweep_20261218T201545Z.json) · workload `dolly15k`, N=1000, B=64, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `335d02d`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| continuous | 389.9 ± 0.4 | 4.65 ± 0.01 | 108.69 ± 0.21 | 197.24 ± 0.25 | 214.33 ± 0.25 | 214.86 ± 0.25 | 97.82 ± 0.19 | 204.08 ± 0.25 | 9009 ± 0 |
+| paged_kernel_graphs_bp_min4 | 1513.5 ± 0.8 | 17.98 ± 0.01 | 28.13 ± 0.03 | 50.72 ± 0.03 | 55.32 ± 0.03 | 55.62 ± 0.03 | 24.83 ± 0.02 | 52.29 ± 0.03 | 6349 ± 0 |
+
+Source: [`bench/results/bench_batch_sweep_20261218T201545Z.json`](bench/results/bench_batch_sweep_20261218T201545Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `335d02d`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| continuous | 324.9 ± 0.1 | 3.87 ± 0.00 | 142.56 ± 0.05 | 245.91 ± 0.04 | 258.27 ± 0.05 | 258.67 ± 0.05 | 111.63 ± 0.08 | 236.84 ± 0.04 | 14244 ± 0 |
+| paged_kernel_graphs_bp_min4 | 2018.1 ± 0.5 | 23.95 ± 0.01 | 21.48 ± 0.01 | 39.15 ± 0.01 | 41.52 ± 0.01 | 41.75 ± 0.01 | 16.80 ± 0.01 | 37.95 ± 0.01 | 8541 ± 0 |
 
 
 ### Kernel engine profile
