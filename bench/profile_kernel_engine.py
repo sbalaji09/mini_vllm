@@ -21,8 +21,7 @@ import torch
 from torch.profiler import ProfilerActivity, profile, record_function
 
 REGIONS = {"paged_decode_batched": "triton attention kernel (launch)",
-           "_block_tables_tensor": "block-table construction",
-           "scatter_prompt": "python scatter (prefill: scatter_prompt)"}
+           "_block_tables_tensor": "block-table construction"}
 
 
 def _wrap(module):
@@ -46,9 +45,7 @@ CONTAINERS = {
 RULES = [  # (substring of the frame name, category), first match wins
     ("paged_decode_batched", "triton attention kernel (launch path)"),
     ("_block_tables_tensor", "block-table construction"),
-    ("scatter_prompt", "python scatter (prefill: scatter_prompt)"),
-    ("scatter_token", "python scatter (prefill: scatter_prompt)"),
-    ("kv_cache.py(56): physical", "decode_logits inline: K/V slot writes, residual adds, reshapes"),
+    ("write_prompts", "prompt K/V write (write_prompts)"),
     ("built-in method item", ".item() syncs"),
     ("torch/autograd/profiler.py", "profiler instrumentation"),
     ("_record_function", "profiler instrumentation"),
