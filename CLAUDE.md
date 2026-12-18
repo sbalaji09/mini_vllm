@@ -127,7 +127,8 @@ Flat modules at the repo root (no package, no HTTP API yet):
   decode replayed from CUDA graphs with `cuda_graphs=True`) and the planned base for the
   GRPO rollout engine.
 - Batched prefill + admission policy (`prefill_batch_tokens=8192, min_admit=4`) is the
-  fastest configuration measured; it is opt-in, the default still prefills one at a time.
+  fastest configuration measured and, with CUDA graphs, the default; `SERIAL_EAGER` is the
+  old configuration, which the benchmark variants and older GPU tests start from.
 - Batch size: the kernel engine scales to 2,018 tok/s at B=128 (1.88x its B=32 rate);
   scheduler.py gets slower as B grows. At B=128 prefill is half the run again.
 - Prompt-block sharing is in: `submit_group(prompt, n)` prefills once and forks refcounted
