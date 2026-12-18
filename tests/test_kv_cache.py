@@ -94,3 +94,44 @@ def test_last_token_slots_match_block_table_physical():
     seq_lens = torch.tensor([t.length for t in tables], dtype=torch.int32)
     blk, off = last_token_slots(bt, seq_lens)
     assert [(int(b), int(o)) for b, o in zip(blk, off)] == [t.physical(t.length - 1) for t in tables]
+
+
+def _left_padded(caches):
+    """Stack single-prompt caches into one left-padded batch, like a padded HF prefill.
+    Pad positions get garbage so a write that reads them shows up as a mismatch."""
+    L = max(c.layers[0].keys.shape[-2] for c in caches)
+    layers = []
+    for l in range(len(caches[0].layers)):
+        ks, vs = [], []
+        for c in caches:
+            k, v = c.layers[l].keys, c.layers[l].values
+            pad = torch.full((1, k.shape[1], L - k.shape[2], k.shape[3]), 1e6)
+            ks.append(torch.cat([pad, k], 2))
+            vs.append(torch.cat([pad, v], 2))
+        layers.append(_Layer(torch.cat(ks), torch.cat(vs)))
+    return _PromptCache(layers)
+
+
+def test_write_prompts_batched_matches_one_at_a_time():
+    lens = [17, 1, 40, 16]
+    caches = [_random_prompt(p, seed=i) for i, p in enumerate(lens)]
+    one, many = _fragmented_pool(), _fragmented_pool()
+    t_one = [one.new_table() for _ in lens]
+    for t, c in zip(t_one, caches):
+        assert one.write_prompt(t, c)
+    t_many = [many.new_table() for _ in lens]
+    assert many.write_prompts(t_many, _left_padded(caches), lens)
+    assert [(t.block_ids, t.length) for t in t_many] == [(t.block_ids, t.length) for t in t_one]
+    for l in range(3):
+        assert torch.equal(many.k_pool[l], one.k_pool[l])
+        assert torch.equal(many.v_pool[l], one.v_pool[l])
+
+
+def test_write_prompts_is_all_or_nothing():
+    pool = PagedKVCache(4, 3, 2, 8)
+    lens = [20, 40]                            # 2 + 3 blocks, only 4 exist
+    tables = [pool.new_table() for _ in lens]
+    caches = [_random_prompt(p, seed=i) for i, p in enumerate(lens)]
+    assert not pool.write_prompts(tables, _left_padded(caches), lens)
+    assert [(t.block_ids, t.length) for t in tables] == [([], 0), ([], 0)]
+    assert pool.allocator.num_free() == 4

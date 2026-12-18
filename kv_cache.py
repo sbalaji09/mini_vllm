@@ -126,18 +126,35 @@ class PagedKVCache:
     # layer, instead of one copy per token per layer. Returns False, touching nothing,
     # if the pool can't hold the prompt.
     def write_prompt(self, table, prompt_cache) -> bool:
-        p = prompt_cache.layers[0].keys.shape[-2]
-        start = table.length
-        if not table.reserve(p):
-            return False
-        pos = torch.arange(start, start + p)
-        blk = torch.tensor(table.block_ids)[pos // BLOCK_SIZE].to(self.k_pool[0].device)
-        off = (pos % BLOCK_SIZE).to(self.k_pool[0].device)
+        return self.write_prompts([table], prompt_cache, [prompt_cache.layers[0].keys.shape[-2]])
+
+    # writes a batch of prompts from one left-padded prefill: row i's real tokens are the last
+    # lengths[i] positions of prompt_cache's [B, H, L, D] tensors. One gather and one indexed
+    # write per layer for the whole batch. All-or-nothing: if any table can't reserve its
+    # blocks, every reservation made here is undone and nothing is written.
+    def write_prompts(self, tables, prompt_cache, lengths) -> bool:
+        before = [(len(t.block_ids), t.length) for t in tables]
+        for i, (t, p) in enumerate(zip(tables, lengths)):
+            if not t.reserve(p):
+                for u, (n_blocks, length) in zip(tables[:i], before):
+                    self.allocator.free(u.block_ids[n_blocks:])
+                    del u.block_ids[n_blocks:]
+                    u.length = length
+                return False
+        L = prompt_cache.layers[0].keys.shape[-2]
+        rows, src, blk, off = [], [], [], []
+        for i, (t, p, (_, start)) in enumerate(zip(tables, lengths, before)):
+            dst = torch.arange(start, start + p)
+            rows.append(torch.full((p,), i))
+            src.append(torch.arange(L - p, L))
+            blk.append(torch.tensor(t.block_ids)[dst // BLOCK_SIZE])
+            off.append(dst % BLOCK_SIZE)
+        dev = self.k_pool[0].device
+        rows, src, blk, off = (torch.cat(x).to(dev) for x in (rows, src, blk, off))
         for l in range(self.n_layers):
-            # Two index tensors around a slice put the indexed dim first: the target is
-            # [p, H, D], so the cache's [1, H, p, D] becomes [p, H, D].
-            self.k_pool[l][blk, :, off, :] = prompt_cache.layers[l].keys[0].transpose(0, 1)
-            self.v_pool[l][blk, :, off, :] = prompt_cache.layers[l].values[0].transpose(0, 1)
+            # Index tensors around a slice put the indexed dim first: both sides are [N, H, D].
+            self.k_pool[l][blk, :, off, :] = prompt_cache.layers[l].keys[rows, :, src, :]
+            self.v_pool[l][blk, :, off, :] = prompt_cache.layers[l].values[rows, :, src, :]
         return True
 
     # rebuilds contiguous left-padded KV tensors from paged storage

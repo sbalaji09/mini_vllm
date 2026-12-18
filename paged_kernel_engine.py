@@ -190,14 +190,22 @@ class Req:
     prompt: str
     max_new_tokens: int = 64
     table: object = None
+    prompt_ids: list = None       # tokenized once, kept if admission is deferred
     last_token: torch.Tensor = None
     output_ids: list = field(default_factory=list)
     finished: bool = False
 
 
 class PagedKernelEngine:
-    def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=False, max_seq_len=2048):
+    def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=False, max_seq_len=2048,
+                 prefill_batch_tokens=None, min_admit=1):
+        """prefill_batch_tokens: padded-token budget for one batched prefill forward; None
+        prefills each request alone. min_admit: while rows are running, wait until this many
+        slots are free (or the queue is shorter) before admitting, so admissions share a
+        prefill forward instead of paying one each. 1 admits as soon as any slot frees."""
         self.max_batch_size = max_batch_size
+        self.prefill_batch_tokens = prefill_batch_tokens
+        self.min_admit = min_admit
         self.kv = _new_pool(num_blocks)
         # The graphs reserve one scratch block from the pool for padding rows.
         self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len) if cuda_graphs else None
@@ -209,25 +217,69 @@ class PagedKernelEngine:
         self.waiting.append(r)
         return r
 
-    @torch.no_grad()
-    def _admit(self):
-        while len(self.running) < self.max_batch_size and self.waiting:
-            r = self.waiting.pop(0)
+    def _prompt_ids(self, r):
+        if r.prompt_ids is None:
             text = tok.apply_chat_template([{"role": "user", "content": r.prompt}],
                                            add_generation_prompt=True, tokenize=False)
-            ids = tok(text, return_tensors="pt")["input_ids"].to(DEVICE)
-            # Not enough free blocks for the prompt: put it back and admit nothing more this
-            # step. Retiring rows free blocks; a later step admits it.
-            if -(-ids.shape[-1] // BLOCK_SIZE) > self.kv.allocator.num_free():
-                if not self.running:
-                    raise RuntimeError(f"prompt of {ids.shape[-1]} tokens can never fit the KV pool")
-                self.waiting.insert(0, r)
+            r.prompt_ids = tok(text)["input_ids"]
+        return r.prompt_ids
+
+    @torch.no_grad()
+    def _admit(self):
+        free_slots = self.max_batch_size - len(self.running)
+        if not self.waiting or free_slots == 0:
+            return
+        if self.running and free_slots < min(self.min_admit, len(self.waiting)):
+            return
+        # Take requests FIFO while slots and KV blocks last. Blocks are checked before any
+        # prefill: a request that doesn't fit waits for retiring rows to free some.
+        batch, budget = [], self.kv.allocator.num_free()
+        while self.waiting and len(batch) < free_slots:
+            need = -(-len(self._prompt_ids(self.waiting[0])) // BLOCK_SIZE)
+            if need > budget:
+                if not self.running and not batch:
+                    raise RuntimeError(f"prompt of {len(self.waiting[0].prompt_ids)} tokens "
+                                       "can never fit the KV pool")
                 break
-            out = model(input_ids=ids, use_cache=True)
-            r.table = scatter_prompt(self.kv, out.past_key_values)     # prompt -> pool
-            r.last_token = out.logits[:, -1, :].argmax(-1, keepdim=True)
-            r.output_ids.append(r.last_token[0].item())
-            if r.output_ids[-1] == EOS:
+            budget -= need
+            batch.append(self.waiting.pop(0))
+        # Sorting by length keeps left padding small within each prefill forward.
+        batch.sort(key=lambda r: len(r.prompt_ids))
+        group = []
+        for r in batch:
+            padded = (len(group) + 1) * len(r.prompt_ids)
+            if group and (self.prefill_batch_tokens is None or padded > self.prefill_batch_tokens):
+                self._prefill(group)
+                group = []
+            group.append(r)
+        if group:
+            self._prefill(group)
+
+    def _prefill(self, group):
+        """One HF forward for the whole group, left-padded, then one batched K/V write."""
+        lens = [len(r.prompt_ids) for r in group]
+        L = max(lens)
+        ids = torch.zeros(len(group), L, dtype=torch.long)
+        mask = torch.zeros(len(group), L, dtype=torch.long)
+        for i, r in enumerate(group):
+            ids[i, L - lens[i]:] = torch.tensor(r.prompt_ids)
+            mask[i, L - lens[i]:] = 1
+        ids, mask = ids.to(DEVICE), mask.to(DEVICE)
+        kwargs = {}
+        if len(group) > 1:
+            positions = mask.cumsum(-1) - 1
+            kwargs = {"attention_mask": mask, "position_ids": positions.masked_fill(mask == 0, 1)}
+        # logits_to_keep=1: only the last position's logits; a full [B, L, vocab] tensor for a
+        # batch of long prompts would be gigabytes.
+        out = model(input_ids=ids, use_cache=True, logits_to_keep=1, **kwargs)
+        tables = [self.kv.new_table() for _ in group]
+        if not self.kv.write_prompts(tables, out.past_key_values, lens):
+            raise RuntimeError("KV pool short after the admission check")
+        first = out.logits[:, -1, :].argmax(-1, keepdim=True)        # [n, 1]
+        for i, (r, tid) in enumerate(zip(group, first.squeeze(1).tolist())):
+            r.table, r.last_token = tables[i], first[i:i + 1]
+            r.output_ids.append(tid)
+            if tid == EOS:
                 r.finished = True
                 r.table.free_all()
                 self.completed.append(r)

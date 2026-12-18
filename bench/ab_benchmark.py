@@ -43,7 +43,17 @@ LEGACY_WORKLOAD = [
     "Give a thorough, multi-paragraph overview of how TCP establishes a connection.",
 ]
 
-ENGINES = ("static", "continuous", "paged_gather", "paged_kernel", "paged_kernel_graphs")
+# Kernel-engine configurations benchmarked as separate engines.
+KERNEL_VARIANTS = {
+    "paged_kernel": {},
+    "paged_kernel_graphs": {"cuda_graphs": True},
+    # batched prefill: every request admitted in a step shares prefill forwards
+    "paged_kernel_graphs_bp": {"cuda_graphs": True, "prefill_batch_tokens": 8192},
+    # ...and admission waits for 4 / 8 free slots so those batches are not size 1
+    "paged_kernel_graphs_bp_min4": {"cuda_graphs": True, "prefill_batch_tokens": 8192, "min_admit": 4},
+    "paged_kernel_graphs_bp_min8": {"cuda_graphs": True, "prefill_batch_tokens": 8192, "min_admit": 8},
+}
+ENGINES = ("static", "continuous", "paged_gather", *KERNEL_VARIANTS)
 
 
 def load_prompts(workload, n):
@@ -88,10 +98,9 @@ def make_engine(name, B, num_blocks):
     if name == "paged_gather":
         from paged_engine import PagedContinuousBatchingEngine
         return PagedContinuousBatchingEngine(max_batch_size=B, num_blocks=num_blocks)
-    if name in ("paged_kernel", "paged_kernel_graphs"):
+    if name in KERNEL_VARIANTS:
         from paged_kernel_engine import PagedKernelEngine
-        return PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks,
-                                 cuda_graphs=name == "paged_kernel_graphs")
+        return PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks, **KERNEL_VARIANTS[name])
     raise ValueError(name)
 
 

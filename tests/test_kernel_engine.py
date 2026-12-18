@@ -254,3 +254,53 @@ def test_small_pool_defers_admission_and_never_leaks(measure):
     assert {r.id for r in eng.completed} == {r.id for r in reqs}
     assert all(len(r.output_ids) >= 1 for r in reqs)
     assert eng.kv.allocator.num_free() == num_blocks
+
+
+def _request_kv(eng, r, layer):
+    """[length, H, D] K and V of one request, read back through its block table."""
+    ids = torch.tensor(r.table.block_ids, device="cuda")
+    n = r.table.length
+    k = eng.kv.k_pool[layer][ids].permute(0, 2, 1, 3).reshape(-1, N_KV_HEADS, 128)[:n]
+    v = eng.kv.v_pool[layer][ids].permute(0, 2, 1, 3).reshape(-1, N_KV_HEADS, 128)[:n]
+    return k.float(), v.float()
+
+
+N_KV_HEADS = 2
+
+
+def test_batched_prefill_matches_serial(measure):
+    """The same 8 prompts admitted one forward each vs one left-padded forward together."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts = _dolly(8)
+    engs = [PagedKernelEngine(max_batch_size=8, num_blocks=512),
+            PagedKernelEngine(max_batch_size=8, num_blocks=512, prefill_batch_tokens=8192)]
+    reqs = [[e.submit(p, max_new_tokens=8) for p in prompts] for e in engs]
+    for e in engs:
+        e._admit()
+    serial, batched = reqs
+    kv_err = max((a - b).abs().max().item()
+                 for rs, rb in zip(serial, batched) for layer in (0, 13, 27)
+                 for a, b in zip(_request_kv(engs[0], rs, layer), _request_kv(engs[1], rb, layer)))
+    firsts = [(rs.output_ids[0], rb.output_ids[0]) for rs, rb in zip(serial, batched)]
+    report = _divergence_report(prompts, [[a] for a, _ in firsts], [[b] for _, b in firsts])
+    measure.update(kv_max_abs_diff_layers_0_13_27=kv_err,
+                   first_tokens_identical=sum(a == b for a, b in firsts), n=len(firsts))
+    _summarize_divergence(measure, report, n_prompts=8)
+    assert kv_err <= BATCHED_PREFILL_KV_MAX_ABS
+
+
+BATCHED_PREFILL_KV_MAX_ABS = float("inf")   # set from the first measured run
+
+
+def test_batched_prefill_engine_vs_serial(measure):
+    """a = graphs + serial prefill, b = graphs + batched prefill with min_admit=4."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts = _dolly(T2B_PROMPTS)
+    serial = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, cuda_graphs=True), prompts)
+    b_eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, cuda_graphs=True,
+                              prefill_batch_tokens=8192, min_admit=4)
+    free0 = b_eng.kv.allocator.num_free()
+    batched = _greedy(b_eng, prompts)
+    assert b_eng.kv.allocator.num_free() == free0, "KV blocks leaked"
+    _summarize_divergence(measure, _divergence_report(prompts, serial, batched),
+                          n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)

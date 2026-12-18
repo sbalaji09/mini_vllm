@@ -27,7 +27,10 @@ image = (
 )
 hf_cache = modal.Volume.from_name("mini-vllm-hf-cache", create_if_missing=True)
 
-ALL = ("static", "continuous", "paged_gather", "paged_kernel", "paged_kernel_graphs")
+ALL = ("static", "continuous", "paged_gather", "paged_kernel", "paged_kernel_graphs",
+       "paged_kernel_graphs_bp", "paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min8")
+PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
+                    "paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min8")
 # Sizes come from the smoke run's measured speeds, to stay inside a ~2 GPU-hour budget.
 # paged_gather is left out of the N=1000 run: at ~85 tok/s one rep alone costs ~16 GPU-min,
 # and its README claim was made on the legacy config, which runs it 3 times.
@@ -41,6 +44,7 @@ JOBS = {
     # for the whole run, so P99 there depends on N and is reported as overload, not a steady state.
     "open": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=("static", "continuous"),
                   reps=3, rates=(1.5, 3.0, 4.5, 6.0))],
+    "smoke_prefill": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=PREFILL_VARIANTS, reps=1)],
     "smoke": [
         dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),
         dict(workload="dolly15k", n=64, B=32, cap=256, engines=("continuous",), reps=1),
@@ -82,7 +86,7 @@ def run_job(job: str, specs: list):
 def main(job: str = "smoke"):
     from results_io import git_info, write_result
     git = git_info()
-    if job != "smoke" and git["dirty"]:
+    if not job.startswith("smoke") and git["dirty"]:
         raise SystemExit(f"refusing a non-smoke run from a dirty tree: {git['dirty_files']}")
     t = time.time()
     out = run_job.remote(job, JOBS.get(job, []))
