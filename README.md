@@ -539,23 +539,49 @@ Source: [`bench/results/bench_tests_20261218T211934Z.json`](bench/results/bench_
 
 ### CPU tests
 
-Source: [`bench/results/tests_cpu_20261218T010100Z.json`](bench/results/tests_cpu_20261218T010100Z.json)
+Source: [`bench/results/tests_cpu_20261218T230004Z.json`](bench/results/tests_cpu_20261218T230004Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.556 |
-| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 5.194 |
-| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 2.392 |
-| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 4.999 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.906 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 8.311 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 3.425 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 7.389 |
+| `tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill` | passed | 4.138 |
 | `tests/test_kernel_engine.py::test_t2a_single_decode_step` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k0_softmax` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k1_flash_decode` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k2_paged_decode` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k3_batched_gqa_fp32` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | skipped | 0.0 |
-| `tests/test_kv_cache.py::test_kv_cache_a1_b1` | passed | 0.006 |
+| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | skipped | 0.0 |
+| `tests/test_kv_cache.py::test_kv_cache_a1_b1` | passed | 0.008 |
+| `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[1]` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[15]` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[16]` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[17]` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[50]` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_reserve_is_all_or_nothing` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_write_prompt_refuses_when_pool_is_short` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_last_token_slots_match_block_table_physical` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_write_prompts_batched_matches_one_at_a_time` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_write_prompts_is_all_or_nothing` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_refcounted_free_returns_block_only_at_zero` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_fork_shares_full_blocks_and_copies_the_tail[16]` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_fork_shares_full_blocks_and_copies_the_tail[40]` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_child_writes_never_touch_shared_blocks` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_freeing_a_forked_group_in_any_order_returns_every_block` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_fork_is_all_or_nothing_when_tail_blocks_run_out` | passed | 0.0 |
 
 ### Paging accounting
 
