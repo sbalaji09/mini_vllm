@@ -173,3 +173,11 @@ def test_max_new_tokens_one_on_a_block_boundary(p):
     r.prompt_ids = list(range(1000, 1000 + p))
     eng.run()
     assert len(r.output_ids) == 1 and eng.kv.allocator.num_free() == 2
+
+
+def test_zero_new_tokens_is_rejected():
+    from paged_kernel_engine import PagedKernelEngine
+    eng = PagedKernelEngine(max_batch_size=2, num_blocks=8)
+    for submit in (lambda: eng.submit("x", max_new_tokens=0), lambda: eng.submit_group("x", 2, max_new_tokens=0)):
+        with pytest.raises(ValueError):
+            submit()

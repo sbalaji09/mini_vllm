@@ -290,7 +290,7 @@ block never touches the shared ones, and that any free order returns every block
   `paged_engine.py` still has the old behavior: it leaks the partial blocks or silently drops
   K/V. Benchmarks size the pool so exhaustion cannot happen and assert that no block leaks.
 - Only `<|im_end|>` stops generation (the model also emits `<|endoftext|>`), and
-  `max_new_tokens=1` yields 2 tokens.
+  `max_new_tokens=1` yields 2 tokens in `scheduler.py` and `paged_engine.py`.
 - In bf16 the kernel engine and `scheduler.py` produce different greedy text for some prompts.
   On 24 prompts, 16 were identical and every divergence happened at a bf16 tie: the two tokens'
   logits differed by 0 or 0.125.

@@ -237,6 +237,8 @@ class PagedKernelEngine:
         self._ids = itertools.count()
 
     def submit(self, prompt, max_new_tokens=64):
+        if max_new_tokens < 1:
+            raise ValueError(f"max_new_tokens={max_new_tokens}: admission reserves at least one token")
         r = Req(next(self._ids), prompt, max_new_tokens)
         self.waiting.append(r)
         return r
@@ -244,6 +246,8 @@ class PagedKernelEngine:
     def submit_group(self, prompt, n, max_new_tokens=64):
         """n sequences continuing one prompt (n samples per prompt, as in GRPO). The prompt is
         prefilled once; the n sequences share its KV blocks and are admitted together."""
+        if max_new_tokens < 1:
+            raise ValueError(f"max_new_tokens={max_new_tokens}: admission reserves at least one token")
         if not 1 <= n <= self.max_batch_size:
             raise ValueError(f"group of {n} can't fit max_batch_size={self.max_batch_size}")
         reqs = [Req(next(self._ids), prompt, max_new_tokens) for _ in range(n)]
