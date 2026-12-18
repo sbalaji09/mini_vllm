@@ -7,7 +7,7 @@ import torch
 
 pytestmark = pytest.mark.skipif(torch.cuda.is_available(), reason="CPU test; the GPU run is `--job mismatch`")
 
-# 1e-3 is 40x the measured 2.4e-5 and far below what any misalignment produces.
+# Measured here: max 2.2e-5. 1e-3 is 45x that; an off-by-one output position gives max ~32.
 FP32_MAX_ABS = 1e-3
 
 
