@@ -30,7 +30,26 @@ EOS = tok.eos_token_id
 _m = model.model
 layers, embed, final_norm, rotary, lm_head = _m.layers, _m.embed_tokens, _m.norm, _m.rotary_emb, model.lm_head
 
-from paged_attention import paged_decode_batched  # noqa: E402
+
+def _paged_decode_torch(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scale):
+    """Same contract as the Triton kernel, in plain torch. Triton has no CPU backend; this
+    lets the engine's scheduling, stopping and sampling logic run in CPU tests."""
+    R, n_q, d = q.shape
+    out = torch.empty_like(q)
+    for r in range(R):
+        L = int(seq_lens[r])
+        ids = block_tables[r, :-(-L // BLOCK_SIZE)].long()
+        k = k_pool[ids].permute(1, 0, 2, 3).reshape(n_kv_heads, -1, d)[:, :L].repeat_interleave(n_q // n_kv_heads, 0)
+        v = v_pool[ids].permute(1, 0, 2, 3).reshape(n_kv_heads, -1, d)[:, :L].repeat_interleave(n_q // n_kv_heads, 0)
+        p = torch.softmax(torch.einsum("hd,hld->hl", q[r].float(), k.float()) * scale, -1)
+        out[r] = torch.einsum("hl,hld->hd", p, v.float()).to(q.dtype)
+    return out
+
+
+if DEVICE == "cuda":
+    from paged_attention import paged_decode_batched  # noqa: E402
+else:
+    paged_decode_batched = _paged_decode_torch
 
 
 def _block_tables_tensor(tables):

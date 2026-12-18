@@ -71,3 +71,14 @@ def test_left_padded_prefill_matches_single_prompt_prefill():
                     b = getattr(batched.past_key_values.layers[l], name)[i, :, L - len(s):]
                     worst = max(worst, ((a - b).norm() / a.norm()).item())
     assert worst < 1e-4, worst   # measured 8e-6 at layer 27; a wrong position or mask is O(1)
+
+
+@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": 8192, "min_admit": 4}])
+@pytest.mark.parametrize("batch", [1, 4])
+def test_kernel_engine_matches_generate(reference, batch, kw):
+    """paged_kernel_engine on CPU runs decode attention through _paged_decode_torch (Triton has
+    no CPU backend); everything else (admission, prefill, K/V writes, stopping) is the GPU code."""
+    from paged_kernel_engine import PagedKernelEngine
+    got, eng = _run(PagedKernelEngine, batch, num_blocks=512, **kw)
+    assert got == reference
+    assert eng.kv.allocator.num_free() == 512, "KV blocks leaked"
