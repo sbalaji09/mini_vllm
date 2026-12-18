@@ -263,14 +263,19 @@ class PagedKernelEngine:
             return
         # Take requests FIFO while slots and KV blocks last. Blocks are checked before any
         # prefill: a request that doesn't fit waits for retiring rows to free some.
-        batch, budget, slots = [], self.kv.allocator.num_free(), 0
+        # Rows on a block boundary take a block in the coming decode step; keep those back.
+        budget = self.kv.allocator.num_free() - sum(r.table.length % BLOCK_SIZE == 0 for r in self.running)
+        batch, slots = [], 0
         while self.waiting:
             r = self.waiting[0]
             p, n_seqs = len(self._prompt_ids(r)), 1 + len(r.siblings)
             if slots + n_seqs > free_slots:
                 break
-            # the prompt's blocks once, plus a private copy of its partial last block per sibling
-            need = -(-p // BLOCK_SIZE) + len(r.siblings) * (p % BLOCK_SIZE != 0)
+            # the prompt's blocks once, plus a private copy of its partial last block per sibling,
+            # or, if the prompt ends on a block boundary, a fresh block per sequence for its
+            # first decoded token
+            tail = p % BLOCK_SIZE != 0
+            need = -(-p // BLOCK_SIZE) + (len(r.siblings) if tail else n_seqs)
             if need > budget:
                 if not self.running and not batch:
                     raise RuntimeError(f"prompt of {len(self.waiting[0].prompt_ids)} tokens "

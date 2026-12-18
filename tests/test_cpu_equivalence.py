@@ -106,3 +106,42 @@ def test_paged_decode_torch_matches_dense_attention():
         k, v = k.repeat_interleave(n_q // n_kv, 0), v.repeat_interleave(n_q // n_kv, 0)
         ref = torch.nn.functional.scaled_dot_product_attention(q[r][:, None], k, v)[:, 0]
         assert torch.allclose(got[r], ref, atol=1e-5), (r, (got[r] - ref).abs().max())
+
+
+def test_admission_reserves_each_sequences_first_decode_block():
+    """A 48-token prompt fills 3 blocks exactly, so each of a group's samples needs a 4th block
+    for its first decoded token. 7 blocks fit one group of 4 (3 shared + 4) but not two: the
+    second group must wait, and every sample must finish. Admitting both left 1 free block for
+    8 rows, and 7 samples came back 1 token long (battletest finding)."""
+    from paged_kernel_engine import PagedKernelEngine
+
+    def run(num_blocks):
+        eng = PagedKernelEngine(max_batch_size=8, num_blocks=num_blocks)
+        groups = [eng.submit_group(p, 4, max_new_tokens=16) for p in ("a", "b")]
+        for g, base in zip(groups, (1000, 2000)):
+            g[0].prompt_ids = list(range(base, base + 48))
+        eng.run()
+        assert eng.kv.allocator.num_free() == num_blocks
+        return [r.output_ids for g in groups for r in g]
+
+    assert run(7) == run(64)
+
+
+def test_admission_keeps_blocks_for_running_rows_on_a_boundary():
+    """X (47-token prompt) has 48 tokens after its first decode step and needs a 4th block next
+    step. Y (32 tokens) needs 3 blocks. With 6 blocks, admitting Y would leave X and Y one block
+    between them; Y must wait for X instead."""
+    from paged_kernel_engine import PagedKernelEngine
+
+    def run(num_blocks):
+        eng = PagedKernelEngine(max_batch_size=2, num_blocks=num_blocks)
+        x = eng.submit("x", max_new_tokens=16)
+        x.prompt_ids = list(range(1000, 1047))
+        eng.step()
+        y = eng.submit("y", max_new_tokens=16)
+        y.prompt_ids = list(range(2000, 2032))
+        eng.run()
+        assert eng.kv.allocator.num_free() == num_blocks
+        return [x.output_ids, y.output_ids]
+
+    assert run(6) == run(64)
