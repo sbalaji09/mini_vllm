@@ -43,7 +43,7 @@ LEGACY_WORKLOAD = [
     "Give a thorough, multi-paragraph overview of how TCP establishes a connection.",
 ]
 
-ENGINES = ("static", "continuous", "paged_gather", "paged_kernel")
+ENGINES = ("static", "continuous", "paged_gather", "paged_kernel", "paged_kernel_graphs")
 
 
 def load_prompts(workload, n):
@@ -88,9 +88,10 @@ def make_engine(name, B, num_blocks):
     if name == "paged_gather":
         from paged_engine import PagedContinuousBatchingEngine
         return PagedContinuousBatchingEngine(max_batch_size=B, num_blocks=num_blocks)
-    if name == "paged_kernel":
+    if name in ("paged_kernel", "paged_kernel_graphs"):
         from paged_kernel_engine import PagedKernelEngine
-        return PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks)
+        return PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks,
+                                 cuda_graphs=name == "paged_kernel_graphs")
     raise ValueError(name)
 
 
@@ -183,11 +184,14 @@ def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks):
     if engine == "static":
         recs = drive_static(prompts, arrivals, cap, B)
     else:
+        t_setup = time.perf_counter()
         eng = make_engine(engine, B, num_blocks)
+        extra["engine_setup_s"] = time.perf_counter() - t_setup   # includes graph capture
+        free0 = eng.kv.allocator.num_free() if hasattr(eng, "kv") else None
         recs = drive_continuous(eng, prompts, arrivals, cap)
-        if hasattr(eng, "kv"):
+        if free0 is not None:
             free = eng.kv.allocator.num_free()
-            assert free == num_blocks, f"{engine} leaked {num_blocks - free} KV blocks"
+            assert free == free0, f"{engine} leaked {free0 - free} KV blocks"
             extra["kv_blocks_free_after"] = free
         if getattr(eng, "timers", False):
             extra["engine_timers_s"] = {"prefill": eng.t_prefill, "decode_fwd": eng.t_decode_fwd,

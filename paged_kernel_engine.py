@@ -47,10 +47,15 @@ def decode_logits(kv: PagedKVCache, last_tokens, tables):
     # last_tokens: [R, 1]. tables: R BlockTables, EACH ALREADY extended with the
     # new token's slot (t.length includes the token we're generating; its block is
     # allocated, so t.physical(t.length-1) is valid).
-    R = last_tokens.shape[0]
     seq_lens = torch.tensor([t.length for t in tables], dtype=torch.int32, device=DEVICE)
+    return _decode_forward(kv, last_tokens, seq_lens, _block_tables_tensor(tables))
+
+
+@torch.no_grad()
+def _decode_forward(kv: PagedKVCache, last_tokens, seq_lens, bt):
+    # Device tensors in, logits out, no host syncs: this is the body the CUDA graphs capture.
+    R = last_tokens.shape[0]
     positions = (seq_lens.long() - 1)[:, None]                                  # [R,1]
-    bt = _block_tables_tensor(tables)
     # where each row's new K/V goes: one index pair per row, reused by every layer
     blk, off = last_token_slots(bt, seq_lens)
 
@@ -78,6 +83,58 @@ def decode_logits(kv: PagedKVCache, last_tokens, tables):
 
     h = final_norm(h)
     return lm_head(h[:, -1, :])            # [R, vocab]
+
+
+class DecodeGraphs:
+    """CUDA graphs of _decode_forward, one per batch-size bucket.
+
+    A decode step is host-bound: ~1,200 kernel launches, each issued by Python through the HF
+    modules. Replaying a captured graph launches them all from one call. Inputs live in static
+    buffers that each step overwrites; a batch is padded up to the next bucket with rows that
+    read and write only a reserved scratch block, so padding never touches real K/V.
+    """
+
+    def __init__(self, kv: PagedKVCache, max_batch: int, max_seq_len: int):
+        self.kv = kv
+        self.max_blocks = -(-max_seq_len // BLOCK_SIZE)
+        self.scratch = kv.allocator.allocate()
+        self.buckets = sorted({b for b in (1, 2, 4) if b < max_batch} | set(range(8, max_batch, 8)) | {max_batch})
+        self.graphs = {}
+        pool = torch.cuda.graph_pool_handle()
+        for R in reversed(self.buckets):   # largest first, so smaller graphs reuse its memory
+            tokens = torch.zeros(R, 1, dtype=torch.long, device=DEVICE)
+            seq_lens = torch.ones(R, dtype=torch.int32, device=DEVICE)
+            bt = torch.full((R, self.max_blocks), self.scratch, dtype=torch.int32, device=DEVICE)
+            # Warm up on a side stream (Triton compile, cuBLAS workspace) before capturing.
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(3):
+                    _decode_forward(kv, tokens, seq_lens, bt)
+            torch.cuda.current_stream().wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool):
+                out = _decode_forward(kv, tokens, seq_lens, bt)
+            self.graphs[R] = (graph, tokens, seq_lens, bt, out)
+
+    def fits(self, tables) -> bool:
+        return len(tables) <= self.buckets[-1] and all(len(t.block_ids) <= self.max_blocks for t in tables)
+
+    @torch.no_grad()
+    def __call__(self, last_tokens, tables):
+        R = len(tables)
+        Rb = next(b for b in self.buckets if b >= R)
+        graph, tokens, seq_lens, bt, out = self.graphs[Rb]
+        pad = Rb - R
+        tokens[:R].copy_(last_tokens)
+        tokens[R:].zero_()
+        seq_lens.copy_(torch.tensor([t.length for t in tables] + [1] * pad, dtype=torch.int32))
+        rows = [t.block_ids + [self.scratch] * (self.max_blocks - len(t.block_ids)) for t in tables]
+        rows += [[self.scratch] * self.max_blocks] * pad
+        bt.copy_(torch.tensor(rows, dtype=torch.int32))
+        graph.replay()
+        # A view of the static output: the next replay overwrites it, so consume it first.
+        return out[:R]
 
 
 # ---- glue: scatter a prompt's K/V (all layers) into the pool, building its table ----
@@ -139,9 +196,11 @@ class Req:
 
 
 class PagedKernelEngine:
-    def __init__(self, max_batch_size=8, num_blocks=2048):
+    def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=False, max_seq_len=2048):
         self.max_batch_size = max_batch_size
         self.kv = _new_pool(num_blocks)
+        # The graphs reserve one scratch block from the pool for padding rows.
+        self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len) if cuda_graphs else None
         self.waiting, self.running, self.completed = [], [], []
         self._ids = itertools.count()
 
@@ -190,7 +249,11 @@ class PagedKernelEngine:
             return
 
         last = torch.cat([r.last_token for r in live], dim=0)
-        logits = decode_logits(self.kv, last, [r.table for r in live])
+        tables = [r.table for r in live]
+        if self.graphs is not None and self.graphs.fits(tables):
+            logits = self.graphs(last, tables)
+        else:
+            logits = decode_logits(self.kv, last, tables)
         nxt = logits.argmax(-1, keepdim=True)
         for i, (r, tid) in enumerate(zip(live, nxt.squeeze(1).tolist())):
             r.output_ids.append(tid)

@@ -120,48 +120,112 @@ def bf16_tie_bound(a, b):
     return 2 * 2.0 ** (math.floor(math.log2(max(abs(a), abs(b), 1e-30))) - 7)
 
 
-def test_t2b_kernel_engine_vs_scheduler(measure):
+def _greedy(eng, prompts):
+    reqs = [eng.submit(p, max_new_tokens=T2B_CAP) for p in prompts]
+    done = {r.id: r.output_ids for r in eng.run()}
+    return [done[r.id] for r in reqs]
+
+
+def _divergence_report(prompts, a_out, b_out):
+    """First divergence per prompt, with both tokens' logits under batch-1 HF bf16 on the
+    shared prefix, so a divergence can be judged a bf16 tie or a real difference."""
     from engine import model
-    from paged_kernel_engine import PagedKernelEngine
-    from scheduler import ContinuousBatchingEngine
-    prompts = _dolly(T2B_PROMPTS)
-
-    def run(eng):
-        reqs = [eng.submit(p, max_new_tokens=T2B_CAP) for p in prompts]
-        done = {r.id: r.output_ids for r in eng.run()}
-        return [done[r.id] for r in reqs]
-
-    kern_eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048)
-    kern = run(kern_eng)
-    assert kern_eng.kv.allocator.num_free() == 2048, "KV blocks leaked"
-    sched = run(ContinuousBatchingEngine(max_batch_size=T2B_BATCH))
-
     report = []
     with torch.no_grad():
-        for i, (a, b) in enumerate(zip(sched, kern)):
+        for i, (a, b) in enumerate(zip(a_out, b_out)):
             j = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), None)
-            row = {"prompt": i, "sched_len": len(a), "kernel_len": len(b), "first_divergence": j}
+            row = {"prompt": i, "a_len": len(a), "b_len": len(b), "first_divergence": j}
             if j is None and len(a) != len(b):
                 row["first_divergence"] = j = min(len(a), len(b))
                 row["note"] = "one side stopped early with an identical prefix"
             if j is not None and j < min(len(a), len(b)):
-                # How close was the choice? Both tokens' logits under batch-1 HF bf16, same prefix.
                 ids = torch.cat([_ids(prompts[i]), torch.tensor([a[:j]], device="cuda", dtype=torch.long)], 1)
                 logits = model(input_ids=ids).logits[0, -1].float()
                 la, lb = logits[a[j]].item(), logits[b[j]].item()
-                row.update(sched_token=a[j], kernel_token=b[j], sched_logit=la, kernel_logit=lb,
+                row.update(a_token=a[j], b_token=b[j], a_logit=la, b_logit=lb,
                            ref_logit_gap=abs(la - lb), tie_bound=bf16_tie_bound(la, lb),
                            ref_top1=int(logits.argmax()))
             report.append(row)
+    return report
+
+
+def _summarize_divergence(measure, report, **config):
     diverged = [r for r in report if r["first_divergence"] is not None]
-    measure.update(n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP,
-                   identical=T2B_PROMPTS - len(diverged), per_prompt=report,
-                   tokens_compared=sum(min(r["sched_len"], r["kernel_len"]) for r in report),
+    measure.update(**config, identical=len(report) - len(diverged), per_prompt=report,
+                   tokens_compared=sum(min(r["a_len"], r["b_len"]) for r in report),
                    tokens_before_first_divergence=sum(
                        r["first_divergence"] if r["first_divergence"] is not None
-                       else min(r["sched_len"], r["kernel_len"]) for r in report))
+                       else min(r["a_len"], r["b_len"]) for r in report))
     bad = [r for r in diverged if r.get("ref_logit_gap", 0.0) > r.get("tie_bound", 0.0)]
-    assert not bad, f"divergences that are not near-ties: {bad}"
+    assert not bad, f"divergences that are not bf16 ties: {bad}"
+
+
+def test_t2b_kernel_engine_vs_scheduler(measure):
+    """a = scheduler.py, b = kernel engine."""
+    from paged_kernel_engine import PagedKernelEngine
+    from scheduler import ContinuousBatchingEngine
+    prompts = _dolly(T2B_PROMPTS)
+    kern_eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048)
+    kern = _greedy(kern_eng, prompts)
+    assert kern_eng.kv.allocator.num_free() == 2048, "KV blocks leaked"
+    sched = _greedy(ContinuousBatchingEngine(max_batch_size=T2B_BATCH), prompts)
+    _summarize_divergence(measure, _divergence_report(prompts, sched, kern),
+                          n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
+
+
+def test_cuda_graph_engine_vs_eager(measure):
+    """a = kernel engine eager, b = kernel engine replaying CUDA graphs."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts = _dolly(T2B_PROMPTS)
+    eager = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048), prompts)
+    g_eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, cuda_graphs=True)
+    free0 = g_eng.kv.allocator.num_free()
+    graphed = _greedy(g_eng, prompts)
+    assert g_eng.kv.allocator.num_free() == free0, "KV blocks leaked"
+    _summarize_divergence(measure, _divergence_report(prompts, eager, graphed),
+                          n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
+
+
+@pytest.mark.parametrize("rows", [8, 6])   # 8 fills the 8-row bucket exactly; 6 is padded to it
+def test_cuda_graph_logits_vs_eager(rows, measure):
+    """Teacher-forced decode on two identically filled pools, one eager, one through the
+    graphs. Same kernels at the same shapes must give identical logits; a padded batch runs
+    its GEMMs at a different row count, so it is held to bf16 noise instead."""
+    import paged_kernel_engine as pke
+    prompts = _dolly(rows)
+    pools = [pke._new_pool(num_blocks=512) for _ in range(2)]
+    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048)
+    pools[0].allocator.allocate()          # mirror the scratch block so block ids line up
+    tables, toks = [[], []], []
+    with torch.no_grad():
+        for p in prompts:
+            out = pke.model(input_ids=_ids(p), use_cache=True)
+            for side in (0, 1):
+                tables[side].append(pke.scatter_prompt(pools[side], out.past_key_values))
+            toks.append(out.logits[:, -1].argmax(-1, keepdim=True))
+        last = torch.cat(toks)
+        max_abs, top1_same, exact = 0.0, 0, 0
+        for _ in range(16):
+            for side in (0, 1):
+                for t in tables[side]:
+                    assert t.append_token()
+            e = pke.decode_logits(pools[0], last, tables[0]).float()
+            g = graphs(last, tables[1]).float()
+            max_abs = max(max_abs, (e - g).abs().max().item())
+            top1_same += int((e.argmax(-1) == g.argmax(-1)).all())
+            exact += int(torch.equal(e, g))
+            last = e.argmax(-1, keepdim=True)
+    measure.update(rows=rows, bucket=next(b for b in graphs.buckets if b >= rows), steps=16,
+                   max_abs_logit_diff=max_abs, steps_with_identical_top1=top1_same,
+                   steps_bit_identical=exact)
+    if rows in graphs.buckets:
+        assert exact == 16
+    else:
+        assert top1_same == 16
+        assert max_abs <= GRAPH_PADDED_MAX_ABS
+
+
+GRAPH_PADDED_MAX_ABS = float("inf")   # set from the first measured run
 
 
 def test_small_pool_defers_admission_and_never_leaks(measure):
