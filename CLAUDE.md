@@ -111,16 +111,18 @@ Flat modules at the repo root (no package, no HTTP API yet):
 
 ## Current state (where we are right now)
 - Phases 0, 1, 2 and the Triton kernel work (decode attention through a paged pool,
-  wired into paged_kernel_engine.py) are built. All engines are greedy-only and are
-  driven from Python (submit()/run()); there is no HTTP/OpenAI API.
+  wired into paged_kernel_engine.py) are built. Engines are driven from Python (submit()/run()); there is no HTTP/OpenAI API.
+  paged_kernel_engine.py samples (temperature, top-p, per-request seed) and returns per-token
+  fp32 logprobs; the other engines are greedy-only.
 - Phase 0 of the RL plan (reproducibility) is done: every README number is regenerated
   by `python bench/report.py` from a committed JSON in bench/results/ (git SHA, GPU,
   versions, config, raw per-request records). Re-run a benchmark with
   `modal run bench/modal_run.py --job <smoke|legacy|closed|open|profile|microbench|tests>`.
-- Known engine bugs, not fixed yet: paged-pool exhaustion leaks blocks or silently drops
-  K/V in paged_engine.py (paged_kernel_engine.py defers admission and reserves each sequence's full growth instead);
-  only `<|im_end|>` stops generation; max_new_tokens=1 yields 2 tokens (scheduler.py, paged_engine.py); run() never clears
-  `completed`.
+- Known bugs in the older engines (scheduler.py, paged_engine.py), not fixed: paged-pool
+  exhaustion leaks blocks or silently drops K/V in paged_engine.py; only `<|im_end|>` stops
+  generation; max_new_tokens=1 yields 2 tokens; run() never clears `completed`.
+  paged_kernel_engine.py has none of these: it stops on both EOS ids, run() returns only that
+  call's completions, and admission reserves each sequence's prompt + max_new_tokens blocks.
 - paged_kernel_engine.py is the fastest engine (vectorized slot-mapping K/V writes, and
   decode replayed from CUDA graphs with `cuda_graphs=True`) and the planned base for the
   GRPO rollout engine.
@@ -130,8 +132,10 @@ Flat modules at the repo root (no package, no HTTP API yet):
   scheduler.py gets slower as B grows. At B=128 prefill is half the run again.
 - Prompt-block sharing is in: `submit_group(prompt, n)` prefills once and forks refcounted
   blocks (+7.4% tok/s, -25% peak KV on 64 GSM8K prompts x 8 samples at B=128).
-- **Next:** sampling (temperature/top-p, per-request seeded generator) and per-token
-  logprobs in paged_kernel_engine.py, so a group's samples differ; then the GRPO trainer.
+- GRPO (grpo.py, bench/grpo_run.py, gsm8k.py): LoRA merged in place into the weights the
+  engine's CUDA graphs hold (never replace a weight tensor or wrap modules after the graphs are
+  captured), token-level clipped PG loss against the engine's logprobs, greedy held-out eval.
+  Run with `modal run bench/modal_run.py --job grpo` (checkpoints per step on a Modal volume).
 
 ## Hard "do NOT" list
 - Do not put a number in the README without a committed raw result behind it.
