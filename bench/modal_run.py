@@ -7,6 +7,7 @@ Run the benchmark on a Modal L4 and write bench/results/<job>_<timestamp>.json l
     modal run bench/modal_run.py --job open      # N per rate, Poisson arrivals, rate sweep
     modal run bench/modal_run.py --job profile   # torch.profiler breakdown of paged_kernel
     modal run bench/modal_run.py --job tests     # pytest -m gpu (kernels, kernel engine)
+    modal run bench/modal_run.py --job microbench  # Triton kernel vs gather+attend vs SDPA
 
 Non-smoke jobs refuse to run from a dirty tree, so every committed JSON maps to one commit.
 """
@@ -59,6 +60,9 @@ def run_job(job: str, specs: list):
     if job == "profile":
         import profile_kernel_engine
         payload = {"profile": profile_kernel_engine.run()}
+    elif job == "microbench":
+        import kernel_microbench
+        payload = {"microbench": kernel_microbench.run()}
     elif job == "tests":
         import json, subprocess
         proc = subprocess.run(["python", "-m", "pytest", "-m", "gpu", "-rA", "-p", "no:cacheprovider"],
