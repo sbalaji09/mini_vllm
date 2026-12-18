@@ -53,6 +53,7 @@ def test_reward():
     assert reward("work\n#### 18", "18") == 1.0
     assert reward("work\n#### 18.00", "18") == 1.0
     assert reward("work\n#### $1,234", "1234") == 1.0
+    assert reward("work\n#### 18", "18.0") == 1.0           # gold is normalized too
     assert reward("work\n#### 19", "18") == 0.0
     assert reward("the answer is 18", "18") == 0.0      # right number, no format
     assert reward("#### 18\nok", "18") == 0.0
@@ -116,6 +117,6 @@ def test_evaluate_scores_outputs():
                 {"question": "c", "answer": "5"}]
     out = gsm8k.evaluate(Stub(), problems)
     assert [r["strict"] for r in out["records"]] == [1.0, 0.0, 0.0]
-    assert [r["lenient"] for r in out["records"]] == [1.0, 1.0, 0.0]   # "#### 5\nbye" ends in no number
-    assert out["strict_acc"] == 1 / 3 and out["lenient_acc"] == 2 / 3
+    assert [r["lenient"] for r in out["records"]] == [1.0, 1.0, 1.0]
+    assert out["strict_acc"] == 1 / 3 and out["lenient_acc"] == 1.0
     assert out["format_rate"] == 1 / 3 and out["truncated"] == 1
