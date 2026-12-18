@@ -27,14 +27,14 @@ image = (
 )
 hf_cache = modal.Volume.from_name("mini-vllm-hf-cache", create_if_missing=True)
 
-ALL4 = ("static", "continuous", "paged_gather", "paged_kernel")
+ALL = ("static", "continuous", "paged_gather", "paged_kernel", "paged_kernel_graphs")
 # Sizes come from the smoke run's measured speeds, to stay inside a ~2 GPU-hour budget.
 # paged_gather is left out of the N=1000 run: at ~85 tok/s one rep alone costs ~16 GPU-min,
 # and its README claim was made on the legacy config, which runs it 3 times.
 JOBS = {
-    "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL4, reps=3)],
+    "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL, reps=3)],
     "closed": [dict(workload="dolly15k", n=1000, B=32, cap=128,
-                    engines=("static", "continuous", "paged_kernel"), reps=3)],
+                    engines=("static", "continuous", "paged_kernel", "paged_kernel_graphs"), reps=3)],
     # Rates straddle capacity (closed loop, B=32, bench_closed_20261218T013937Z.json): static
     # 3.53 req/s, continuous 4.52 req/s.
     # N=200 per rate x 3 reps keeps the sweep near 34 GPU-min; above capacity the queue grows
