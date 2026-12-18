@@ -107,7 +107,7 @@ def profile_section(path, doc):
     lines = [f"Source: [`{rel(path)}`]({rel(path)}); traces `{base}.<decode_step|prefill_*>.trace.json.gz`. "
              f"{p['method']}.\n",
              f"**Decode step**, {d['rows']} rows: **{d['unprofiled_step']['median_ms']:.1f} ms** median "
-             f"(range {d['unprofiled_step']['min_ms']:.1f}–{d['unprofiled_step']['max_ms']:.1f}, "
+             f"(range {d['unprofiled_step']['min_ms']:.1f} to {d['unprofiled_step']['max_ms']:.1f}, "
              f"{d['unprofiled_step']['iters']} steps). scheduler.py on the same batch: "
              f"{p['scheduler_decode_step_same_batch']['median_ms']:.1f} ms. "
              f"GPU kernels busy {d['profiled']['gpu_busy_ms']:.1f} ms per step across "

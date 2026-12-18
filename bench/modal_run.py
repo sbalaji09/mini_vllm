@@ -35,7 +35,8 @@ JOBS = {
     "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL4, reps=3)],
     "closed": [dict(workload="dolly15k", n=1000, B=32, cap=128,
                     engines=("static", "continuous", "paged_kernel"), reps=3)],
-    # Rates straddle measured capacity (closed loop, B=32): static ~3.6 req/s, continuous ~5.
+    # Rates straddle capacity (closed loop, B=32, bench_closed_20261218T013937Z.json): static
+    # 3.53 req/s, continuous 4.52 req/s.
     # N=200 per rate x 3 reps keeps the sweep near 34 GPU-min; above capacity the queue grows
     # for the whole run, so P99 there depends on N and is reported as overload, not a steady state.
     "open": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=("static", "continuous"),
