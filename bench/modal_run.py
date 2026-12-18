@@ -27,6 +27,8 @@ image = (
                    ignore=[".venv", ".git", "**/__pycache__", "bench/results", ".pytest_cache"])
 )
 hf_cache = modal.Volume.from_name("mini-vllm-hf-cache", create_if_missing=True)
+# GRPO checkpoints: a container Modal restarts mid-run resumes from its last step
+ckpt = modal.Volume.from_name("mini-vllm-grpo-ckpt", create_if_missing=True)
 
 # paged_kernel_graphs_bp_min8 lost to min4 in bench_smoke_prefill_20261218T070826Z.json
 # (fewer, bigger prefills, but more decode steps with idle slots), so full runs use min4.
@@ -73,6 +75,9 @@ JOBS = {
     # Engine-vs-trainer logprob mismatch on a GRPO-shaped rollout (sampled at T=1).
     "mismatch": [dict(n_prompts=64, group_size=8, B=128, cap=256)],
     "smoke_mismatch": [dict(n_prompts=8, group_size=4, B=128, cap=64)],
+    # GRPO on GSM8K (bench/grpo_run.py). Sized from smoke_grpo's measured step time.
+    "grpo": [dict(steps=60, n_prompts=32, group=8, cap=512, eval_every=10)],
+    "smoke_grpo": [dict(steps=2, n_prompts=32, group=8, cap=512, eval_every=2, eval_n=64)],
     "smoke_prefill": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=PREFILL_VARIANTS, reps=1)],
     "smoke": [
         dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),
@@ -85,7 +90,8 @@ JOBS = {
 }
 
 
-@app.function(gpu="L4", image=image, volumes={"/root/.cache/huggingface": hf_cache}, timeout=4 * 3600)
+@app.function(gpu="L4", image=image, volumes={"/root/.cache/huggingface": hf_cache, "/ckpt": ckpt},
+              timeout=4 * 3600)
 def run_job(job: str, specs: list):
     t_start = time.time()
     sys.path.insert(0, "/root/mini_vllm")
@@ -97,6 +103,9 @@ def run_job(job: str, specs: list):
     elif job in ("mismatch", "smoke_mismatch"):
         import logprob_mismatch
         payload = {"mismatch": logprob_mismatch.run(**specs[0])}
+    elif job in ("grpo", "smoke_grpo"):
+        import grpo_run
+        payload = {"grpo": grpo_run.run(**specs[0], commit=ckpt.commit)}
     elif job == "microbench":
         import kernel_microbench
         payload = {"microbench": kernel_microbench.run()}
@@ -123,7 +132,11 @@ def main(job: str = "smoke"):
     if not job.startswith("smoke") and git["dirty"]:
         raise SystemExit(f"refusing a non-smoke run from a dirty tree: {git['dirty_files']}")
     t = time.time()
-    out = run_job.remote(job, JOBS.get(job, []))
+    specs = JOBS.get(job, [])
+    if job == "grpo":
+        # keyed by commit: a retry of the same code resumes, a new commit starts fresh
+        specs = [dict(specs[0], ckpt_dir=f"/ckpt/{job}-{git['sha'][:12]}")]
+    out = run_job.remote(job, specs)
     out["local_wall_s"] = time.time() - t
     traces = out.get("profile", {}).pop("traces_gz_b64", {})
     if traces:
