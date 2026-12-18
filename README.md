@@ -268,8 +268,10 @@ GSM8K prompts are short (about 90 tokens) and the answers long. The memory savin
 effect. A prompt is about a quarter of each sequence, and 7 of its 8 copies are gone, so peak KV
 use drops by 25%, which leaves room for more concurrent samples under a fixed KV budget.
 
-Decoding is still greedy, so a group's 8 samples are identical here. That keeps decode work equal
-on both sides of the comparison, and it makes a strict test: every shared sample matched its
+Decoding is still greedy, so a group's 8 samples are identical here. That keeps decode work nearly
+equal on both sides: 118,976 vs 118,128 output tokens, because bf16 noise from a different batch
+composition changes the length of a few sequences; tok/s is per token, so the comparison holds. It
+also makes a strict test: every shared sample matched its
 separately submitted copy token for token over 16 sequences, and two prompts (one with a partial
 last block, one without) used 10 KV blocks shared against 28 separate ([tests](bench/results/bench_tests_20261218T211934Z.json)). CPU tests
 cover reference counting, the fork layout and tail copy, that a sample growing past its copied
