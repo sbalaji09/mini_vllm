@@ -25,6 +25,7 @@ triton 3.7.0, transformers 5.10.2.
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× static**, P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
+| Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1) | Mean \|Δ\| 0.0126 nats vs a bf16 trainer, 0.0115 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.25% of tokens | [mismatch](bench/results/bench_mismatch_20261218T235435Z.json) |
 | Kernel numerics | fp32 max error ≤ 3.6e-7. bf16 within one bf16 ulp of fp32 math. Over 192 decode steps, the kernel engine's logit error vs fp32 equals HF bf16's own (max 1.09, top-1 99.48% for both) | [tests](bench/results/bench_tests_20261218T054417Z.json) |
 
 What changed from the previous version of this README: the 1.50× throughput claim holds on
@@ -277,10 +278,35 @@ last block, one without) used 10 KV blocks shared against 28 separate ([tests](b
 cover reference counting, the fork layout and tail copy, that a sample growing past its copied
 block never touches the shared ones, and that any free order returns every block.
 
+**Sampling and logprobs.** GRPO needs a group's samples to differ and needs the sampling
+policy's logprob of every token. `sample()` runs outside the CUDA graph on its logits: fp32
+`log_softmax(logits / T)`, then one uniform per row from that request's own CPU
+`torch.Generator`, inverted through the CDF of the top-p nucleus. Each sample of a
+`submit_group` group draws its own first token from the shared prompt logits. Temperature 0 is
+argmax of the raw logits, bit-identical to the greedy engine. The CDF is inverted in vocab
+order: the first version sorted by probability, and two near-tied tokens swapping places under
+bf16 noise handed a draw to the other token, so 4 of 16 same-seed samples changed their first
+token between B=128 and B=4 ([smoke](bench/results/bench_smoke_mismatch_20261218T234515Z.json)). Same seeds in the same configuration reproduce tokens and
+logprobs exactly under CUDA graphs ([tests](bench/results/bench_tests_20261218T235431Z.json)). Across batch shapes they still diverge after a few
+tokens: bf16 logits differ by batch shape, so the engine's samples are reproducible per
+configuration, not across configurations.
+
+**Engine vs trainer logprobs.** The trainer recomputes every sampled token's logprob with a
+teacher-forced HF forward, and the policy-gradient ratio is exp(trainer − engine). On 512
+sampled GSM8K answers (82k tokens) the two differ by a mean |Δ| of 0.0126 nats against the bf16
+trainer and 0.0115 against an fp32 one; 0.25% of tokens have a ratio outside PPO's [0.8, 1.2]
+clip range ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json)). An fp32 trainer barely helps because the error is the engine's: its bf16
+forward runs different kernels (Triton attention, batched GEMMs) than HF's. The first token is
+the outlier: it comes from the prefill forward, and its mismatch is about 4× a decode token's
+(0.048 vs 0.012 mean). The GRPO loss uses the engine's logprobs as the behaviour policy, so the
+clipped ratio absorbs this instead of assuming the two agree.
+
 ## Honest limitations
 
-- Greedy decoding only. No sampling, no logprobs. A group's samples are therefore identical;
-  RL needs sampling before `submit_group` produces useful rollouts.
+- Sampled trajectories are reproducible for a fixed configuration only; a different batch
+  size changes bf16 logits and so, after a few tokens, the samples.
+- The first token's logprob (from the prefill forward) disagrees with the trainer's about 4x
+  more than a decode token's. Not yet explained.
 - No HTTP API. Callers use the Python engine directly.
 - The engines are host-bound. Python work per step, not GPU time, limits throughput.
 - No preemption. When the paged pool runs out, `paged_kernel_engine.py` delays admission
