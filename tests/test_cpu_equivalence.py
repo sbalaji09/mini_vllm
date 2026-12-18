@@ -82,3 +82,27 @@ def test_kernel_engine_matches_generate(reference, batch, kw):
     got, eng = _run(PagedKernelEngine, batch, num_blocks=512, **kw)
     assert got == reference
     assert eng.kv.allocator.num_free() == 512, "KV blocks leaked"
+
+
+def test_paged_decode_torch_matches_dense_attention():
+    """The CPU attention path against dense GQA attention over the same tokens laid out
+    contiguously. Shuffled physical blocks and lengths that end mid-block, so a wrong block
+    lookup, length, scale or head grouping shows up far above fp32 rounding."""
+    from paged_kernel_engine import _paged_decode_torch, BLOCK_SIZE
+    g = torch.Generator().manual_seed(0)
+    R, n_q, n_kv, d, n_blocks = 3, 12, 2, 16, 32
+    k_pool = torch.randn(n_blocks, n_kv, BLOCK_SIZE, d, generator=g)
+    v_pool = torch.randn(n_blocks, n_kv, BLOCK_SIZE, d, generator=g)
+    q = torch.randn(R, n_q, d, generator=g)
+    seq_lens = torch.tensor([1, 17, 40], dtype=torch.int32)
+    perm = torch.randperm(n_blocks, generator=g)
+    bt = torch.stack([perm[4 * r:4 * r + 4] for r in range(R)]).to(torch.int32)
+    got = _paged_decode_torch(q, k_pool, v_pool, bt, seq_lens, n_kv, d ** -0.5)
+    for r in range(R):
+        L = int(seq_lens[r])
+        pos = torch.arange(L)
+        k = k_pool[bt[r, pos // BLOCK_SIZE].long(), :, pos % BLOCK_SIZE].transpose(0, 1)  # [n_kv, L, d]
+        v = v_pool[bt[r, pos // BLOCK_SIZE].long(), :, pos % BLOCK_SIZE].transpose(0, 1)
+        k, v = k.repeat_interleave(n_q // n_kv, 0), v.repeat_interleave(n_q // n_kv, 0)
+        ref = torch.nn.functional.scaled_dot_product_attention(q[r][:, None], k, v)[:, 0]
+        assert torch.allclose(got[r], ref, atol=1e-5), (r, (got[r] - ref).abs().max())
