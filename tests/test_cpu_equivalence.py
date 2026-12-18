@@ -108,35 +108,39 @@ def test_paged_decode_torch_matches_dense_attention():
         assert torch.allclose(got[r], ref, atol=1e-5), (r, (got[r] - ref).abs().max())
 
 
-def test_admission_reserves_each_sequences_first_decode_block():
-    """A 48-token prompt fills 3 blocks exactly, so each of a group's samples needs a 4th block
-    for its first decoded token. 7 blocks fit one group of 4 (3 shared + 4) but not two: the
-    second group must wait, and every sample must finish. Admitting both left 1 free block for
-    8 rows, and 7 samples came back 1 token long (battletest finding)."""
+@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": 8192, "min_admit": 4}], ids=["serial", "batched_min4"])
+@pytest.mark.parametrize("p", [47, 48])
+def test_admission_reserves_each_sequences_whole_answer(p, kw):
+    """Two groups of 4 samples, cap 16. A 47- or 48-token prompt has 2 or 3 full blocks shared
+    and each sample needs 1 or 2 blocks of its own to reach its final length, so one group needs
+    6 or 7 blocks. A pool that holds one group but not two must run the second after the first
+    finishes, with every sample complete. Charging only prompt blocks (round 1) or only the next
+    decode step's block (round 2) admitted both groups and cut every sample to 1-2 tokens."""
     from paged_kernel_engine import PagedKernelEngine
+    one_group = 2 + 4 * 2 if p == 47 else 3 + 4 * 1
 
     def run(num_blocks):
-        eng = PagedKernelEngine(max_batch_size=8, num_blocks=num_blocks)
-        groups = [eng.submit_group(p, 4, max_new_tokens=16) for p in ("a", "b")]
+        eng = PagedKernelEngine(max_batch_size=8, num_blocks=num_blocks, **kw)
+        groups = [eng.submit_group(s, 4, max_new_tokens=16) for s in ("a", "b")]
         for g, base in zip(groups, (1000, 2000)):
-            g[0].prompt_ids = list(range(base, base + 48))
+            g[0].prompt_ids = list(range(base, base + p))
         eng.run()
         assert eng.kv.allocator.num_free() == num_blocks
         return [r.output_ids for g in groups for r in g]
 
-    assert run(7) == run(64)
+    assert run(one_group) == run(64)
 
 
-def test_admission_keeps_blocks_for_running_rows_on_a_boundary():
-    """X (47-token prompt) has 48 tokens after its first decode step and needs a 4th block next
-    step. Y (32 tokens) needs 3 blocks. With 6 blocks, admitting Y would leave X and Y one block
-    between them; Y must wait for X instead."""
+@pytest.mark.parametrize("px", [46, 47])
+def test_admission_keeps_blocks_running_rows_may_still_grow_into(px):
+    """X (cap 16) is running when Y (32 tokens, cap 16: 3 blocks) arrives. X can still grow into
+    a 4th block. With 6 blocks, admitting Y would leave X short later; Y must wait for X."""
     from paged_kernel_engine import PagedKernelEngine
 
     def run(num_blocks):
         eng = PagedKernelEngine(max_batch_size=2, num_blocks=num_blocks)
         x = eng.submit("x", max_new_tokens=16)
-        x.prompt_ids = list(range(1000, 1047))
+        x.prompt_ids = list(range(1000, 1000 + px))
         eng.step()
         y = eng.submit("y", max_new_tokens=16)
         y.prompt_ids = list(range(2000, 2032))
@@ -145,3 +149,11 @@ def test_admission_keeps_blocks_for_running_rows_on_a_boundary():
         return [x.output_ids, y.output_ids]
 
     assert run(6) == run(64)
+
+
+def test_request_that_can_never_fit_raises():
+    from paged_kernel_engine import PagedKernelEngine
+    eng = PagedKernelEngine(max_batch_size=2, num_blocks=4)
+    eng.submit("x", max_new_tokens=64)
+    with pytest.raises(RuntimeError, match="can never fit"):
+        eng.run()

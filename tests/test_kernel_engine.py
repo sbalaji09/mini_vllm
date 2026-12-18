@@ -233,13 +233,13 @@ GRAPH_PADDED_MAX_ABS = 0.875
 
 
 def test_small_pool_defers_admission_and_never_leaks(measure):
-    """A pool too small for every request at once: admission must wait for blocks instead of
-    truncating prompts, rows that run out mid-decode stop, and every block comes back."""
+    """A pool too small for every request at once: admission reserves each request's whole
+    growth, so requests wait for blocks, no row is ever cut short, and every block comes back."""
     from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(12)
-    # 20 blocks = 320 token slots for up to 8 rows of ~45-token prompts growing to +64 tokens:
-    # admission has to wait, and some rows run out mid-decode.
-    num_blocks = 20
+    # Requests need 7-8 blocks each to reach +64 tokens, the longest (273-token prompt) 21:
+    # 24 blocks fit that one alone and about three of the others at once.
+    num_blocks = 24
     eng = PagedKernelEngine(max_batch_size=8, num_blocks=num_blocks)
     reqs = [eng.submit(p, max_new_tokens=64) for p in prompts]
     peak_running = 0
@@ -250,7 +250,7 @@ def test_small_pool_defers_admission_and_never_leaks(measure):
     truncated = [r.id for r in reqs if len(r.output_ids) < 64 and r.output_ids[-1] != tok.eos_token_id]
     measure.update(peak_running=peak_running, truncated=truncated, tokens=[len(r.output_ids) for r in reqs])
     assert peak_running < 8, "pool never limited admission; the test exercised nothing"
-    assert truncated, "no row ran out of blocks; the test exercised nothing"
+    assert not truncated, "a row was cut short; admission must have reserved its blocks"
     assert {r.id for r in eng.completed} == {r.id for r in reqs}
     assert all(len(r.output_ids) >= 1 for r in reqs)
     assert eng.kv.allocator.num_free() == num_blocks

@@ -284,7 +284,9 @@ block never touches the shared ones, and that any free order returns every block
 - No HTTP API. Callers use the Python engine directly.
 - The engines are host-bound. Python work per step, not GPU time, limits throughput.
 - No preemption. When the paged pool runs out, `paged_kernel_engine.py` delays admission
-  until blocks free up and stops (truncates) a row that can't get a block for its next token.
+  until blocks free up. Admission reserves every block a sequence can reach (prompt +
+  max_new_tokens), so a row never runs out mid-decode; the cost is lower concurrency when most
+  answers stop well short of the cap. vLLM instead admits optimistically and preempts.
   `paged_engine.py` still has the old behavior: it leaks the partial blocks or silently drops
   K/V. Benchmarks size the pool so exhaustion cannot happen and assert that no block leaks.
 - Only `<|im_end|>` stops generation (the model also emits `<|endoftext|>`), and

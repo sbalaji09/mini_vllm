@@ -118,7 +118,7 @@ Flat modules at the repo root (no package, no HTTP API yet):
   versions, config, raw per-request records). Re-run a benchmark with
   `modal run bench/modal_run.py --job <smoke|legacy|closed|open|profile|microbench|tests>`.
 - Known engine bugs, not fixed yet: paged-pool exhaustion leaks blocks or silently drops
-  K/V in paged_engine.py (paged_kernel_engine.py defers admission and truncates instead);
+  K/V in paged_engine.py (paged_kernel_engine.py defers admission and reserves each sequence's full growth instead);
   only `<|im_end|>` stops generation; max_new_tokens=1 yields 2 tokens; run() never clears
   `completed`.
 - paged_kernel_engine.py is the fastest engine (vectorized slot-mapping K/V writes, and

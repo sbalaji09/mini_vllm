@@ -158,6 +158,10 @@ class DecodeGraphs:
 
 # ---- glue: scatter a prompt's K/V (all layers) into the pool, building its table ----
 
+def _blocks(tokens):
+    return -(-tokens // BLOCK_SIZE)
+
+
 def scatter_prompt(kv: PagedKVCache, prompt_cache):
     table = kv.new_table()
     if not kv.write_prompt(table, prompt_cache):
@@ -261,24 +265,26 @@ class PagedKernelEngine:
             return
         if self.running and free_slots < min(self.min_admit, len(self.waiting)):
             return
-        # Take requests FIFO while slots and KV blocks last. Blocks are checked before any
-        # prefill: a request that doesn't fit waits for retiring rows to free some.
-        # Rows on a block boundary take a block in the coming decode step; keep those back.
-        budget = self.kv.allocator.num_free() - sum(r.table.length % BLOCK_SIZE == 0 for r in self.running)
+        # Take requests FIFO while slots and KV blocks last. Admission reserves every block a
+        # sequence can ever need (prompt + max_new_tokens), and keeps back what running rows
+        # may still grow into, so a decode step never runs out of blocks: there is no
+        # preemption to recover with. A request that doesn't fit waits for rows to retire.
+        budget = self.kv.allocator.num_free() - sum(
+            _blocks(r.table.length + r.max_new_tokens - len(r.output_ids)) - len(r.table.block_ids)
+            for r in self.running)
         batch, slots = [], 0
         while self.waiting:
             r = self.waiting[0]
             p, n_seqs = len(self._prompt_ids(r)), 1 + len(r.siblings)
             if slots + n_seqs > free_slots:
                 break
-            # the prompt's blocks once, plus a private copy of its partial last block per sibling,
-            # or, if the prompt ends on a block boundary, a fresh block per sequence for its
-            # first decoded token
-            tail = p % BLOCK_SIZE != 0
-            need = -(-p // BLOCK_SIZE) + (len(r.siblings) if tail else n_seqs)
+            # The prompt's full blocks are shared by the group; each sequence owns the rest of
+            # its blocks up to its final length (the last generated token is never written).
+            shared = p // BLOCK_SIZE
+            need = shared + n_seqs * (_blocks(p + r.max_new_tokens - 1) - shared)
             if need > budget:
                 if not self.running and not batch:
-                    raise RuntimeError(f"prompt of {len(self.waiting[0].prompt_ids)} tokens "
+                    raise RuntimeError(f"{n_seqs} x ({p} prompt + {r.max_new_tokens} new) tokens "
                                        "can never fit the KV pool")
                 break
             budget -= need
@@ -331,14 +337,10 @@ class PagedKernelEngine:
         if not self.running:
             return
         
-        # A row that can't get a block for its next token stops here (truncated) rather than
-        # running decode with a slot it doesn't own. There is no preemption.
         for r in self.running:
             if not r.table.append_token():
-                r.finished = True
-        live = [r for r in self.running if not r.finished]
-        if not live:
-            return
+                raise RuntimeError("KV pool short for a row whose blocks admission reserved")
+        live = self.running
 
         last = torch.cat([r.last_token for r in live], dim=0)
         tables = [r.table for r in live]
