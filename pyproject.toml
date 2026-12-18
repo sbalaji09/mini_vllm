@@ -22,7 +22,7 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["engine", "scheduler", "kv_cache", "paged_engine", "paged_attention", "paged_kernel_engine"]
+py-modules = ["engine", "scheduler", "kv_cache", "paged_engine", "paged_attention", "paged_kernel_engine", "gsm8k"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
