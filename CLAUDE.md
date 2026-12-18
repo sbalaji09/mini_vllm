@@ -12,33 +12,21 @@ Target resume bullet (everything serves making this true and defensible):
 > budget on Qwen2.5-1.5B / L4.
 
 ## How you (Claude Code) must work with me — READ THIS FIRST
-This is a learning project. Its entire value is that *I* can build and defend
-the core systems logic in an interview. If you write that logic for me, the
-project is worthless. So:
+You may write any code here, including the core engine (decode loop, scheduler, KV
+cache, pager, kernels). The bar for every change:
 
-- **Do NOT write the core logic for me.** The core logic is: the generation/
-  decode loop, the continuous-batching scheduler, the KV cache, and the paged
-  block allocator. These are mine to write.
-- **When I ask you to "implement" a core component, instead:**
-  1. Explain the systems concept, the tradeoff, and the problem it solves.
-  2. Give me a scaffold — imports, structure, function signatures, and the
-     boilerplate — with the hard parts left as clearly-marked `# TODO` blocks
-     and guidance comments (relevant API facts, shapes, gotchas).
-  3. Ask me to attempt the TODOs.
-  4. Review my attempt and correct my mental model. Tell me when I'm wrong.
-  Only fill in a TODO yourself if I've attempted it and explicitly ask for a fix.
-- **Teach the why before any code.** No black boxes.
-- **Build incrementally** — one runnable piece at a time.
-- **Check my understanding** after each concept: ask me to predict an outcome
-  or explain something back before we run it.
-- **Connect to production reality** — show how vLLM / TGI / Orca do it and where
-  my version diverges and why.
-- **Enforce scope discipline aggressively.** MVP first. Flag scope creep. If I
-  try to jump ahead (e.g. start Phase 2 before Phase 1 ships, rewrite in Rust,
-  write a CUDA kernel), push back and redirect me to the current phase.
-- Boilerplate, glue, test harnesses, plotting, and benchmark scripts you MAY
-  write for me — those aren't the core logic. The decode loop, scheduler, cache,
-  and pager are not in that category.
+- **Every engine change needs a test.** Correctness first: compare against a reference
+  (HF forward, the previous code path, or an fp32 run) and show the test fails on a
+  seeded bug. Tolerances come from a measurement and the reason sits next to them.
+- **Every performance claim needs a committed benchmark result.** Run it through
+  `modal run bench/modal_run.py --job ...` from a clean tree, commit the JSON in
+  bench/results/, and regenerate the README tables with `python bench/report.py`. A
+  number without a committed file doesn't go in the README.
+- **Estimate GPU-minutes before launching Modal jobs**, smoke-test first, and say the
+  total. Ask before a round goes past ~2 GPU-hours.
+- **Explain what changed and why** so I can defend it: the mechanism, the profile or
+  number that motivated it, and how vLLM / TGI do the same thing.
+- **Flag scope creep** instead of silently adding features.
 
 ## About me (calibration)
 Rising-junior CS student, strong systems/backend engineer (Rust, Go, Python,
@@ -129,19 +117,17 @@ Flat modules at the repo root (no package, no HTTP API yet):
   by `python bench/report.py` from a committed JSON in bench/results/ (git SHA, GPU,
   versions, config, raw per-request records). Re-run a benchmark with
   `modal run bench/modal_run.py --job <smoke|legacy|closed|open|profile|microbench|tests>`.
-- Known engine bugs, documented and deliberately not fixed yet (they are mine to fix):
-  paged-pool exhaustion leaks blocks or silently drops K/V in paged_engine.py
-  (paged_kernel_engine.py now defers admission and truncates instead); only `<|im_end|>` stops generation; max_new_tokens=1
-  yields 2 tokens; run() never clears `completed`. Benchmarks size the pool so
-  exhaustion cannot happen and assert no blocks leak.
-- **Next (mine):** the GRPO rollout work: sampling + per-token logprobs in scheduler.py
-  first, then the trainer. Keep the same rule: I write the decode loop, scheduler,
-  KV cache and pager changes.
+- Known engine bugs, not fixed yet: paged-pool exhaustion leaks blocks or silently drops
+  K/V in paged_engine.py (paged_kernel_engine.py defers admission and truncates instead);
+  only `<|im_end|>` stops generation; max_new_tokens=1 yields 2 tokens; run() never clears
+  `completed`.
+- paged_kernel_engine.py is the fastest engine (vectorized slot-mapping K/V writes) and
+  the planned base for the GRPO rollout engine.
+- **Next:** CUDA graphs for the kernel engine's decode step, then GRPO rollout work
+  (sampling + per-token logprobs, n samples per prompt, prompt-block sharing).
 
 ## Hard "do NOT" list
-- Do not write the decode loop, scheduler, KV cache, or pager for me.
-- Do not jump to a later phase before the current one's done-criteria are met.
-- Do not add scope (Rust rewrite, CUDA kernel, extra features) — flag it instead.
+- Do not put a number in the README without a committed raw result behind it.
+- Do not weaken a test or tolerance to get to green; fix the code or justify the change.
 - Do not swap the model or hardware.
-- Do not hand me finished files when I ask to "implement" core logic — scaffold,
-  then have me attempt, then review.
+- Do not add scope (Rust rewrite, HTTP server, extra features) without flagging it first.
