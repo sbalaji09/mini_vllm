@@ -86,10 +86,10 @@ def main(job: str = "smoke"):
     t = time.time()
     out = run_job.remote(job, JOBS.get(job, []))
     out["local_wall_s"] = time.time() - t
-    trace = out.get("profile", {}).pop("decode_trace_gz_b64", None)
+    traces = out.get("profile", {}).pop("traces_gz_b64", {})
     path = write_result(f"bench_{job}", out, git=git)
-    if trace:
-        import base64
-        with open(path.replace(".json", ".decode_step.trace.json.gz"), "wb") as f:
-            f.write(base64.b64decode(trace))
+    import base64
+    for label, b64 in traces.items():
+        with open(path.replace(".json", f".{label}.trace.json.gz"), "wb") as f:
+            f.write(base64.b64decode(b64))
     print(f"wrote {path} (container {out['container_s'] / 60:.1f} GPU-min)")
