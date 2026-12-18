@@ -4,9 +4,9 @@ T2a: the original single decode step check (argmax must match the model's own de
 Logits: teacher-forced decode over several prompts and steps, kernel engine (batched) vs
         HF SDPA bf16 vs HF fp32, so the kernel's error is judged against bf16's own error.
 T2b: greedy output of the kernel engine vs scheduler.py on 24 mixed-length prompts. Any
-     divergence must be a near-tie under the HF bf16 reference (see NEAR_TIE_LOGIT_GAP).
+     divergence must be a tie at bf16 resolution under the HF reference (bf16_tie_bound).
 """
-import json, os
+import json, math, os
 
 import pytest
 import torch
@@ -97,17 +97,27 @@ def test_decode_logits_vs_hf(logit_errors, measure):
         "top1_agreement": {k: rate(k) for k in ("top1_kernel_eq_hf16", "top1_kernel_eq_fp32", "top1_hf16_eq_fp32")},
     }
     measure.update(summary)
-    # Tolerances: see LOGIT_TOLERANCE_NOTE; set from the measured run.
-    assert summary["max_abs_logit_err"]["kernel_vs_fp32"] <= LOGIT_VS_BF16_FACTOR * summary["max_abs_logit_err"]["hf16_vs_fp32"]
-    assert summary["top1_agreement"]["top1_kernel_eq_fp32"] >= summary["top1_agreement"]["top1_hf16_eq_fp32"] - TOP1_SLACK
+    err, mean, top1 = summary["max_abs_logit_err"], summary["mean_abs_logit_err"], summary["top1_agreement"]
+    assert err["kernel_vs_fp32"] <= LOGIT_VS_BF16_FACTOR * err["hf16_vs_fp32"]
+    assert mean["kernel_vs_fp32"] <= LOGIT_VS_BF16_FACTOR * mean["hf16_vs_fp32"]
+    assert top1["top1_kernel_eq_fp32"] >= top1["top1_hf16_eq_fp32"] - TOP1_SLACK
 
 
-LOGIT_TOLERANCE_NOTE = "placeholder until measured"
-LOGIT_VS_BF16_FACTOR = float("inf")
-TOP1_SLACK = 1.0
+# Set from bench/results/bench_tests_20261218T010132Z.json (measurement pass, L4), where the
+# kernel engine's error vs fp32 matched HF bf16's own: max 1.088 vs 1.088, mean 0.0533 vs
+# 0.0515, top-1 99.48% vs 99.48%. The claim under test is "the kernel engine is as accurate
+# as HF's bf16 path", so the bound is HF bf16's own error vs fp32, with 25% headroom on the
+# error and one disagreement in 50 steps on top-1.
+LOGIT_VS_BF16_FACTOR = 1.25
+TOP1_SLACK = 0.02
 
 T2B_PROMPTS, T2B_BATCH, T2B_CAP = 24, 8, 64
-NEAR_TIE_LOGIT_GAP = float("inf")
+
+
+def bf16_tie_bound(a, b):
+    """Two bf16 ulps at the larger logit's magnitude. Every measured divergence had a gap of
+    0 or 0.125, one ulp for logits in [16, 32): a tie at bf16 resolution."""
+    return 2 * 2.0 ** (math.floor(math.log2(max(abs(a), abs(b), 1e-30))) - 7)
 
 
 def test_t2b_kernel_engine_vs_scheduler(measure):
@@ -138,8 +148,9 @@ def test_t2b_kernel_engine_vs_scheduler(measure):
                 # How close was the choice? Both tokens' logits under batch-1 HF bf16, same prefix.
                 ids = torch.cat([_ids(prompts[i]), torch.tensor([a[:j]], device="cuda", dtype=torch.long)], 1)
                 logits = model(input_ids=ids).logits[0, -1].float()
-                row.update(sched_token=a[j], kernel_token=b[j],
-                           ref_logit_gap=abs(logits[a[j]] - logits[b[j]]).item(),
+                la, lb = logits[a[j]].item(), logits[b[j]].item()
+                row.update(sched_token=a[j], kernel_token=b[j], sched_logit=la, kernel_logit=lb,
+                           ref_logit_gap=abs(la - lb), tie_bound=bf16_tie_bound(la, lb),
                            ref_top1=int(logits.argmax()))
             report.append(row)
     diverged = [r for r in report if r["first_divergence"] is not None]
@@ -149,5 +160,5 @@ def test_t2b_kernel_engine_vs_scheduler(measure):
                    tokens_before_first_divergence=sum(
                        r["first_divergence"] if r["first_divergence"] is not None
                        else min(r["sched_len"], r["kernel_len"]) for r in report))
-    bad = [r for r in diverged if r.get("ref_logit_gap", 0.0) > NEAR_TIE_LOGIT_GAP]
+    bad = [r for r in diverged if r.get("ref_logit_gap", 0.0) > r.get("tie_bound", 0.0)]
     assert not bad, f"divergences that are not near-ties: {bad}"

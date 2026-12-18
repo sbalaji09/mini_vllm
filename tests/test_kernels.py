@@ -132,11 +132,30 @@ def test_k3_bf16_vs_fp32_reference(measure):
                    shape={"R": len(BF16_SEQ_LENS), "n_q_heads": 12, "n_kv_heads": 2, "head_dim": 128})
     assert got.dtype == torch.bfloat16
     assert torch.isfinite(got.float()).all()
-    # Tolerances: see BF16_TOLERANCE_NOTE below; set from the measured run.
-    assert kernel_err["max_abs"] <= BF16_MAX_ABS
+    assert rel <= BF16_MAX_ELEMENTWISE_REL
     assert kernel_err["max_abs"] <= BF16_VS_SDPA_FACTOR * sdpa_err["max_abs"]
 
 
-BF16_TOLERANCE_NOTE = "placeholder until measured"
-BF16_MAX_ABS = float("inf")
-BF16_VS_SDPA_FACTOR = float("inf")
+# Set from bench/results/bench_tests_20261218T010132Z.json (measurement pass, L4):
+# kernel max elementwise rel error 0.00387 = 2**-8, i.e. one bf16 ulp. The kernel accumulates
+# in fp32 and rounds its output to bf16, so one ulp is the floor; two ulps leaves room for
+# the fp32 summation-order difference without hiding a real bug (a wrong block or head
+# would show up as O(1) error). Kernel max abs error was 0.89x that of plain bf16 SDPA on the
+# same inputs; the kernel must stay within 1.25x of what PyTorch's own bf16 path gives.
+BF16_MAX_ELEMENTWISE_REL = 2 ** -7
+BF16_VS_SDPA_FACTOR = 1.25
+
+
+def test_k3_bf16_tolerance_catches_a_wrong_block(measure):
+    """Negative control: with one block-table entry pointing at the wrong physical block, the
+    same comparison must blow through the tolerance, or the tolerance proves nothing."""
+    from paged_attention import gather_attend, paged_decode_batched
+    q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len = _bf16_case()
+    ref = gather_attend(q.float(), k_pool.float(), v_pool.float(), bt, seq_lens, hkv, scale, max_len)
+    bad = bt.clone()
+    r = BF16_SEQ_LENS.index(100)
+    bad[r, 0] = bt[r + 1, 0]  # sequence r reads another sequence's first block
+    got = paged_decode_batched(q, k_pool, v_pool, bad, seq_lens, hkv, scale)
+    rel = ((got.float() - ref).abs() / ref.abs().clamp_min(1e-3)).max().item()
+    measure.update(max_elementwise_rel_with_wrong_block=rel)
+    assert rel > BF16_MAX_ELEMENTWISE_REL

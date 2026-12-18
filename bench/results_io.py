@@ -17,6 +17,15 @@ def git_info():
     return {"sha": git("rev-parse", "HEAD"), "dirty": bool(dirty), "dirty_files": dirty}
 
 
+def _cpu_model():
+    # The engines are host-bound (Python dispatch per step), so host CPU speed moves the numbers.
+    try:
+        with open("/proc/cpuinfo") as f:
+            return next(line.split(":", 1)[1].strip() for line in f if line.startswith("model name"))
+    except (OSError, StopIteration):
+        return platform.processor() or None
+
+
 def env_info():
     import importlib.metadata as md
     import torch
@@ -24,6 +33,7 @@ def env_info():
         "python": sys.version.split()[0], "platform": platform.platform(),
         "torch": torch.__version__, "cuda": torch.version.cuda,
         "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "cpu": _cpu_model(), "cpu_count": os.cpu_count(),
     }
     for pkg in ("triton", "transformers", "tokenizers", "numpy"):
         try:
