@@ -225,6 +225,31 @@ def mismatch_section(path, doc):
     return "\n".join(lines)
 
 
+def grpo_section(path, doc):
+    g = doc["grpo"]
+    c, log, evals = g["config"], g["log"], g["evals"]
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · {c['steps']} steps × {c['n_prompts']} GSM8K train prompts × "
+             f"{c['group']} samples (T=1), max_new_tokens={c['cap']}, LoRA r={c['rank']} α={c['alpha']} on q/k/v/o/gate/up/down, "
+             f"AdamW lr={c['lr']}, clip {c['clip']}, no KL, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`, "
+             f"{doc['container_s'] / 60:.0f} GPU-min. Eval: greedy on {evals[0]['n']} fixed GSM8K test problems; strict = "
+             f"final line `#### <number>` and the number is right, lenient = last number in the answer is right.\n",
+             "| step | strict acc | lenient acc | format rate | mean answer tokens | hit cap |", "|---|---|---|---|---|---|"]
+    for e in evals:
+        lines.append(f"| {e['step']} | {e['strict_acc']:.3f} | {e['lenient_acc']:.3f} | {e['format_rate']:.3f} | "
+                     f"{e['mean_output_tokens']:.0f} | {e['hit_cap']} |")
+    lines += ["", "| steps | train reward | groups with one reward | answer tokens | engine−trainer mean \\|Δlogp\\| | "
+              "tokens clipped | grad norm | rollout s | train s | peak GPU GB |", "|---|---|---|---|---|---|---|---|---|---|"]
+    k = max(1, len(log) // 10)
+    for i in range(0, len(log), k):
+        w = log[i:i + k]
+        avg = lambda key: sum(x.get(key, 0.0) for x in w) / len(w)
+        lines.append(f"| {w[0]['step']}–{w[-1]['step']} | {avg('reward_mean'):.3f} | {avg('groups_all_same'):.1f}/{c['n_prompts']} | "
+                     f"{avg('mean_output_tokens'):.0f} | {avg('mismatch_mean_abs'):.4f} | {100 * avg('clip_frac'):.2f}% | "
+                     f"{avg('grad_norm'):.3f} | {avg('rollout_s'):.1f} | {avg('train_s'):.1f} | "
+                     f"{max(x['peak_gpu_mb'] for x in w) / 1024:.1f} |")
+    return "\n".join(lines)
+
+
 def main():
     for title, prefix, render in [
         ("Legacy configuration", "bench_legacy", bench_table),
@@ -233,6 +258,7 @@ def main():
         ("Open loop, kernel engine admission policy", "bench_open_kernel", bench_table),
         ("Batch-size sweep", "bench_batch_sweep", bench_table),
         ("Prompt sharing, GRPO-shaped rollout", "bench_rl_sharing", bench_table),
+        ("GRPO on GSM8K", "bench_grpo", grpo_section),
         ("Engine vs trainer logprob mismatch", "bench_mismatch", mismatch_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
