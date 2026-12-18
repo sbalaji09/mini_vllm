@@ -34,6 +34,11 @@ JOBS = {
     "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL4, reps=3)],
     "closed": [dict(workload="dolly15k", n=1000, B=32, cap=128,
                     engines=("static", "continuous", "paged_kernel"), reps=3)],
+    # Rates straddle measured capacity (closed loop, B=32): static ~3.6 req/s, continuous ~5.
+    # N=200 per rate x 3 reps keeps the sweep near 34 GPU-min; above capacity the queue grows
+    # for the whole run, so P99 there depends on N and is reported as overload, not a steady state.
+    "open": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=("static", "continuous"),
+                  reps=3, rates=(1.5, 3.0, 4.5, 6.0))],
     "smoke": [
         dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),
         dict(workload="dolly15k", n=64, B=32, cap=256, engines=("continuous",), reps=1),
