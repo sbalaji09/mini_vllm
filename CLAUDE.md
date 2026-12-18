@@ -121,9 +121,10 @@ Flat modules at the repo root (no package, no HTTP API yet):
   K/V in paged_engine.py (paged_kernel_engine.py defers admission and truncates instead);
   only `<|im_end|>` stops generation; max_new_tokens=1 yields 2 tokens; run() never clears
   `completed`.
-- paged_kernel_engine.py is the fastest engine (vectorized slot-mapping K/V writes) and
-  the planned base for the GRPO rollout engine.
-- **Next:** CUDA graphs for the kernel engine's decode step, then GRPO rollout work
+- paged_kernel_engine.py is the fastest engine (vectorized slot-mapping K/V writes, and
+  decode replayed from CUDA graphs with `cuda_graphs=True`) and the planned base for the
+  GRPO rollout engine.
+- **Next:** batched prefill (now about half of a closed-loop run), then GRPO rollout work
   (sampling + per-token logprobs, n samples per prompt, prompt-block sharing).
 
 ## Hard "do NOT" list
