@@ -26,4 +26,4 @@ py-modules = ["engine", "scheduler", "kv_cache", "paged_engine", "paged_attentio
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["gpu: needs a CUDA GPU (run via `modal run bench/modal_tests.py`)"]
+markers = ["gpu: needs a CUDA GPU (run via `modal run bench/modal_run.py --job tests`)"]

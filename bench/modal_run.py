@@ -111,6 +111,8 @@ def run_job(job: str, specs: list):
 def main(job: str = "smoke"):
     from results_io import git_info, write_result
     git = git_info()
+    if job not in JOBS and job not in ("profile", "microbench", "tests"):
+        raise SystemExit(f"unknown job {job!r}")
     if not job.startswith("smoke") and git["dirty"]:
         raise SystemExit(f"refusing a non-smoke run from a dirty tree: {git['dirty_files']}")
     t = time.time()

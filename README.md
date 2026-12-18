@@ -72,7 +72,7 @@ section) made it the fastest engine here.
   open loop.
 - **Not measured.** The paged-gather engine was not run on the 1000-prompt workload: at about
   85 tok/s one run costs ~16 GPU-minutes, over this round's budget. Its number comes from the
-  legacy workload. GSM8K prompts are prepared in `bench/prompts/` but not benchmarked.
+  legacy workload.
 
 ## The core ideas
 
