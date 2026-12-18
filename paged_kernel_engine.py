@@ -226,7 +226,7 @@ def sample(logits, reqs):
 
     The logprob is log_softmax(logits / T) at the chosen token in fp32, T=1 for greedy rows:
     the quantity a policy-gradient trainer recomputes. Sampled rows draw one uniform each from
-    their own generator and invert the CDF of their top-p-truncated, renormalized distribution.
+    their own generator and invert the CDF (in vocab order) of their top-p-truncated distribution.
     Greedy rows (temperature 0) take argmax of the raw logits, exactly as before sampling existed.
     """
     dev = logits.device
@@ -238,13 +238,19 @@ def sample(logits, reqs):
         rows = torch.tensor(sampled, device=dev)
         top_p = torch.tensor([reqs[i].top_p for i in sampled], device=dev)
         u = torch.cat([torch.rand(1, generator=reqs[i].generator) for i in sampled]).to(dev)
-        sorted_logp, order = logp[rows].sort(-1, descending=True)
-        probs = sorted_logp.exp()
-        # keep the smallest prefix whose mass reaches top_p (the top token always survives)
-        probs = probs * ((probs.cumsum(-1) - probs) < top_p[:, None])
+        probs = logp[rows].exp()
+        if (top_p < 1).any():
+            # The nucleus is the smallest set of most likely tokens whose mass reaches top_p (the
+            # top token always survives). The sort only finds its smallest probability.
+            sp = probs.sort(-1, descending=True).values
+            kept = ((sp.cumsum(-1) - sp) < top_p[:, None]).sum(-1, keepdim=True)
+            probs = probs * (probs >= sp.gather(1, kept - 1))
+        # Invert the CDF in vocab order, not sorted order: then logit noise (bf16, batch shape)
+        # moves each token's interval by the noise, while in sorted order two near-tied tokens
+        # trading places would hand a draw to a different token.
         cdf = probs.cumsum(-1)
         k = torch.searchsorted(cdf, (u * cdf[:, -1])[:, None], right=True).clamp_(max=cdf.shape[-1] - 1)
-        ids[rows] = order.gather(1, k).squeeze(1)
+        ids[rows] = k.squeeze(1)
     return ids, logp.gather(1, ids[:, None]).squeeze(1)
 
 

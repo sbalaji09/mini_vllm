@@ -111,6 +111,26 @@ def test_sampler_greedy_rows_take_argmax_in_a_mixed_batch():
     assert torch.allclose(lp, torch.log_softmax(logits, -1).gather(1, ids[:, None]).squeeze(1))
 
 
+@pytest.mark.parametrize("top_p", [1.0, 0.95])
+def test_sampler_is_stable_under_tiny_logit_noise(top_p):
+    """bf16 noise between batch shapes moves logits by ~1e-2. Two near-tied tokens trading
+    places must not change what a given uniform draw picks: inverting the CDF in sorted order
+    did (the swap moved half the mass), inverting it in vocab order only moves boundaries by
+    the noise. Measured on GPU before the fix: 4 of 16 same-seed samples diverged at token 0
+    between B=128 and B=4 (bench_smoke_mismatch_20261218T234515Z.json)."""
+    from paged_kernel_engine import sample
+    # a negligible tail: every boundary after a nudged token moves by the nudge, so a heavy tail
+    # of tiny tokens flips draws in proportion to its mass (measured 1.25% with a -4 tail)
+    logits = torch.full((50,), -12.0)
+    logits[7], logits[30] = 2.0, 2.0 + 1e-3     # near-tie; the nudge swaps their sorted order
+    nudged = logits.clone()
+    nudged[7] += 2e-3
+    n = 4000
+    a, _ = sample(logits.expand(n, -1), _fake_reqs(n, 1.0, top_p, seed=11))
+    b, _ = sample(nudged.expand(n, -1), _fake_reqs(n, 1.0, top_p, seed=11))
+    assert (a != b).float().mean() < 0.01
+
+
 STORY = "Tell me a very short story about a cat."
 
 
