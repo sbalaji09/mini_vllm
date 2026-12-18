@@ -95,7 +95,8 @@ def token_logprobs(model, seqs, temperature=1.0):
     h = model.model(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
     logits = model.lm_head(h[pred]).float() / temperature
     targets = torch.cat([torch.tensor(o) for _, o in seqs]).to(dev)
-    return logits.log_softmax(-1).gather(1, targets[:, None]).squeeze(1)
+    # fused: autograd keeps the fp32 logits only, not a second [tokens, vocab] log_softmax
+    return -torch.nn.functional.cross_entropy(logits, targets, reduction="none")
 
 
 def clipped_pg_loss(lp, old_lp, adv, clip=0.2):
