@@ -375,3 +375,23 @@ def test_prompt_sharing_matches_separate_requests(measure):
     expanded = [p for p in prompts for _ in range(G)]
     _summarize_divergence(measure, _divergence_report(expanded, flat(sep_reqs), flat(sh_reqs)),
                           n_prompts=len(prompts), samples_per_prompt=G, cap=T2B_CAP)
+
+
+def test_seeded_sampling_reproduces_under_cuda_graphs(measure):
+    """Same prompts, same seeds, same configuration (graphs, batched prefill): identical tokens
+    and logprobs. Then the same requests at a different batch size, to measure (not assert)
+    how often bf16 batch-shape noise changes a sample."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts = _dolly(8)
+
+    def run(B):
+        eng = PagedKernelEngine(max_batch_size=B, num_blocks=2048)
+        reqs = [r for i, p in enumerate(prompts)
+                for r in eng.submit_group(p, 4, max_new_tokens=48, temperature=1.0, seed=i)]
+        eng.run()
+        return [(r.output_ids, r.logprobs) for r in reqs]
+
+    a, b, small = run(32), run(32), run(4)
+    assert a == b
+    first_div = [next((i for i, (x, y) in enumerate(zip(p[0], q[0])) if x != y), None) for p, q in zip(a, small)]
+    measure.update(sequences=len(a), identical_at_b4=sum(d is None for d in first_div), first_divergence_at_b4=first_div)
