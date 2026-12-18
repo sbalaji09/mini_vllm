@@ -188,6 +188,43 @@ def paging_section(path, doc):
     return "\n".join(lines)
 
 
+def mismatch_section(path, doc):
+    m = doc["mismatch"]
+    c, t, tm = m["config"], m["tokens"], m["timing"]
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · `{c['workload']}`, {c['n_prompts']} prompts × {c['group_size']} "
+             f"samples, B={c['max_batch_size']}, max_new_tokens={c['max_new_tokens']}, T={c['temperature']}, "
+             f"top_p={c['top_p']}, {t['output_tokens']} output tokens, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`. "
+             f"delta = engine logprob − teacher-forced HF logprob; ratio = exp(delta); "
+             f"rollout {tm['rollout_s']:.0f} s, recompute {tm['recompute_s']:.0f} s\n",
+             "| trainer | mean delta | mean \\|delta\\| | p50 | p90 | p99 | p99.9 | max | ratio p0.1% | p1% | p50% | p99% | p99.9% | ratio outside [0.8, 1.2] |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for name, s in m["trainer"].items():
+        a, r = s["abs_quantiles"], s["ratio_quantiles"]
+        lines.append(f"| {name} ({s['dtype'].removeprefix('torch.')}) | {s['mean']:.2e} | {s['mean_abs']:.2e} | "
+                     f"{a['0.5']:.1e} | {a['0.9']:.1e} | {a['0.99']:.1e} | {a['0.999']:.1e} | {s['max_abs']:.2e} | "
+                     f"{r['0.001']:.4f} | {r['0.01']:.4f} | {r['0.5']:.4f} | {r['0.99']:.4f} | {r['0.999']:.4f} | "
+                     f"{100 * s['frac_ratio_outside_clip']:.3f}% |")
+    lines += ["", "| trainer | slice | tokens | mean \\|delta\\| | p99 \\|delta\\| |", "|---|---|---|---|---|"]
+    for name, s in m["trainer"].items():
+        for kind in ("by_position", "by_source"):
+            for label, b in s[kind].items():
+                if b:
+                    lines.append(f"| {name} | {label} | {b['n']} | {b['mean_abs']:.2e} | {b['p99_abs']:.2e} |")
+    lines += ["", "| trainer | per-sequence summed delta: mean | mean \\|sum\\| | p50 \\|sum\\| | p90 | p99 | max \\|sum\\| |",
+              "|---|---|---|---|---|---|---|"]
+    for name, s in m["trainer"].items():
+        p, a = s["per_sequence_sum"], s["per_sequence_sum"]["abs_quantiles"]
+        lines.append(f"| {name} | {p['mean']:.2e} | {p['mean_abs']:.2e} | {a['0.5']:.1e} | {a['0.9']:.1e} | "
+                     f"{a['0.99']:.1e} | {p['max_abs']:.2e} |")
+    b = m["batch_composition"]
+    div = sorted(x for x in b["first_divergence_positions"] if x is not None)
+    lines += ["", f"**Batch composition**: the same {b['n_sequences']} seeded sequences at B={b['big_batch']} and "
+              f"B={b['small_batch']}. {b['n_identical']}/{b['n_sequences']} produce identical tokens; the rest first "
+              f"diverge at positions {div}. Over the {b['tokens_compared']}/{b['tokens_total']} tokens before each "
+              f"divergence, engine logprobs differ by mean {b['mean_abs']:.2e}, p99 {b['p99_abs']:.2e}, max {b['max_abs']:.2e}."]
+    return "\n".join(lines)
+
+
 def main():
     for title, prefix, render in [
         ("Legacy configuration", "bench_legacy", bench_table),
@@ -196,6 +233,7 @@ def main():
         ("Open loop, kernel engine admission policy", "bench_open_kernel", bench_table),
         ("Batch-size sweep", "bench_batch_sweep", bench_table),
         ("Prompt sharing, GRPO-shaped rollout", "bench_rl_sharing", bench_table),
+        ("Engine vs trainer logprob mismatch", "bench_mismatch", mismatch_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("GPU tests", "bench_tests", tests_section),

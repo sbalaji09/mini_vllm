@@ -8,6 +8,7 @@ Run the benchmark on a Modal L4 and write bench/results/<job>_<timestamp>.json l
     modal run bench/modal_run.py --job profile   # torch.profiler breakdown of paged_kernel
     modal run bench/modal_run.py --job tests     # pytest -m gpu (kernels, kernel engine)
     modal run bench/modal_run.py --job microbench  # Triton kernel vs gather+attend vs SDPA
+    modal run bench/modal_run.py --job mismatch  # engine vs teacher-forced HF logprobs (GRPO ratio bias)
 
 Non-smoke jobs refuse to run from a dirty tree, so every committed JSON maps to one commit.
 """
@@ -69,6 +70,9 @@ JOBS = {
     "smoke_sharing": [dict(workload="gsm8k_test", n=16, group_size=8, B=64, cap=64,
                            engines=("paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min4_shared"),
                            reps=1)],
+    # Engine-vs-trainer logprob mismatch on a GRPO-shaped rollout (sampled at T=1).
+    "mismatch": [dict(n_prompts=64, group_size=8, B=128, cap=256)],
+    "smoke_mismatch": [dict(n_prompts=8, group_size=4, B=128, cap=64)],
     "smoke_prefill": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=PREFILL_VARIANTS, reps=1)],
     "smoke": [
         dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),
@@ -90,6 +94,9 @@ def run_job(job: str, specs: list):
     if job == "profile":
         import profile_kernel_engine
         payload = {"profile": profile_kernel_engine.run()}
+    elif job in ("mismatch", "smoke_mismatch"):
+        import logprob_mismatch
+        payload = {"mismatch": logprob_mismatch.run(**specs[0])}
     elif job == "microbench":
         import kernel_microbench
         payload = {"microbench": kernel_microbench.run()}
