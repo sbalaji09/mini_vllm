@@ -130,8 +130,8 @@ Flat modules at the repo root (no package, no HTTP API yet):
   versions, config, raw per-request records). Re-run a benchmark with
   `modal run bench/modal_run.py --job <smoke|legacy|closed|open|profile|microbench|tests>`.
 - Known engine bugs, documented and deliberately not fixed yet (they are mine to fix):
-  paged-pool exhaustion leaks blocks or silently drops/overwrites K/V in paged_engine.py
-  and paged_kernel_engine.py; only `<|im_end|>` stops generation; max_new_tokens=1
+  paged-pool exhaustion leaks blocks or silently drops K/V in paged_engine.py
+  (paged_kernel_engine.py now defers admission and truncates instead); only `<|im_end|>` stops generation; max_new_tokens=1
   yields 2 tokens; run() never clears `completed`. Benchmarks size the pool so
   exhaustion cannot happen and assert no blocks leak.
 - **Next (mine):** the GRPO rollout work: sampling + per-token logprobs in scheduler.py

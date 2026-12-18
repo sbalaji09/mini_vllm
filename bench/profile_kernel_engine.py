@@ -39,7 +39,7 @@ def _wrap(module):
 # categories add up to the root call exactly. A node inside a CONTAINER is classified by its
 # own name; a node inside anything else inherits its parent's category.
 CONTAINERS = {
-    "decode_logits": "decode_logits inline: per-row K/V scatter loop, residual adds, reshapes",
+    "decode_logits": "decode_logits inline: K/V slot writes, residual adds, reshapes",
     "_decode_step": "step bookkeeping (cat, argmax, append_token, Python loop)",
     "_admit": "admit bookkeeping (argmax, list appends)",
 }
@@ -48,7 +48,7 @@ RULES = [  # (substring of the frame name, category), first match wins
     ("_block_tables_tensor", "block-table construction"),
     ("scatter_prompt", "python scatter (prefill: scatter_prompt)"),
     ("scatter_token", "python scatter (prefill: scatter_prompt)"),
-    ("kv_cache.py(56): physical", "decode_logits inline: per-row K/V scatter loop, residual adds, reshapes"),
+    ("kv_cache.py(56): physical", "decode_logits inline: K/V slot writes, residual adds, reshapes"),
     ("built-in method item", ".item() syncs"),
     ("torch/autograd/profiler.py", "profiler instrumentation"),
     ("_record_function", "profiler instrumentation"),
