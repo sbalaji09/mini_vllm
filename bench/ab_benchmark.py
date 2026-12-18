@@ -52,6 +52,10 @@ KERNEL_VARIANTS = {
     # ...and admission waits for 4 / 8 free slots so those batches are not size 1
     "paged_kernel_graphs_bp_min4": {"cuda_graphs": True, "prefill_batch_tokens": 8192, "min_admit": 4},
     "paged_kernel_graphs_bp_min8": {"cuda_graphs": True, "prefill_batch_tokens": 8192, "min_admit": 8},
+    # same engine, but the G samples of a prompt go in through submit_group: one prefill,
+    # shared prompt KV blocks ("share" is a harness flag, not an engine argument)
+    "paged_kernel_graphs_bp_min4_shared": {"cuda_graphs": True, "prefill_batch_tokens": 8192,
+                                           "min_admit": 4, "share": True},
 }
 ENGINES = ("static", "continuous", "paged_gather", *KERNEL_VARIANTS)
 
@@ -100,18 +104,22 @@ def make_engine(name, B, num_blocks):
         return PagedContinuousBatchingEngine(max_batch_size=B, num_blocks=num_blocks)
     if name in KERNEL_VARIANTS:
         from paged_kernel_engine import PagedKernelEngine
-        return PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks, **KERNEL_VARIANTS[name])
+        kw = {k: v for k, v in KERNEL_VARIANTS[name].items() if k != "share"}
+        return PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks, **kw)
     raise ValueError(name)
 
 
-def drive_continuous(eng, prompts, arrivals, cap):
+def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False):
+    """prompts/arrivals are per sequence; with group_size G, each run of G consecutive entries
+    is one prompt's samples. share=True submits each run as one group (submit_group)."""
     n = len(prompts)
     recs = [{"arrival": a, "first": None, "finish": None, "tokens": 0} for a in arrivals]
     idx_of, seen_done, nxt = {}, 0, 0
     # Where the wall clock goes. Both _admit and _decode_step end in a host sync (.item() /
     # .tolist()) in every engine, so these host timers measure finished GPU work.
     phases = {"admit_s": 0.0, "decode_retire_s": 0.0, "idle_s": 0.0, "steps": 0,
-              "admitting_steps": 0, "admitted": 0}
+              "admitting_steps": 0, "admitted": 0, "peak_kv_blocks_used": 0}
+    kv = getattr(eng, "kv", None)
     t0 = time.perf_counter()
 
     def stamp():
@@ -135,8 +143,13 @@ def drive_continuous(eng, prompts, arrivals, cap):
     while nxt < n or eng.waiting or eng.running:
         now = time.perf_counter() - t0
         while nxt < n and arrivals[nxt] <= now:
-            idx_of[eng.submit(prompts[nxt], max_new_tokens=cap).id] = nxt
-            nxt += 1
+            if share and group_size > 1:
+                for j, r in enumerate(eng.submit_group(prompts[nxt], group_size, max_new_tokens=cap)):
+                    idx_of[r.id] = nxt + j
+                nxt += group_size
+            else:
+                idx_of[eng.submit(prompts[nxt], max_new_tokens=cap).id] = nxt
+                nxt += 1
         if not eng.waiting and not eng.running:
             t = time.perf_counter()
             time.sleep(max(0.0, arrivals[nxt] - now))
@@ -145,6 +158,9 @@ def drive_continuous(eng, prompts, arrivals, cap):
         t = time.perf_counter()
         eng._admit()
         admitted = stamp()
+        if kv is not None:
+            used = kv.allocator.num_blocks - kv.allocator.num_free()
+            phases["peak_kv_blocks_used"] = max(phases["peak_kv_blocks_used"], used)
         t1 = time.perf_counter()
         eng._decode_step()
         eng._retire()
@@ -202,7 +218,7 @@ def summarize(recs):
     }
 
 
-def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks):
+def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks, group_size=1):
     """One measured run of one engine. Returns raw records plus summary."""
     if torch.cuda.is_available():
         # Start every run from an empty allocator cache. Engines run interleaved, and memory
@@ -221,7 +237,8 @@ def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks):
         eng = make_engine(engine, B, num_blocks)
         extra["engine_setup_s"] = time.perf_counter() - t_setup   # includes graph capture
         free0 = eng.kv.allocator.num_free() if hasattr(eng, "kv") else None
-        recs, extra["phases"] = drive_continuous(eng, prompts, arrivals, cap)
+        share = KERNEL_VARIANTS.get(engine, {}).get("share", False)
+        recs, extra["phases"] = drive_continuous(eng, prompts, arrivals, cap, group_size, share)
         if free0 is not None:
             free = eng.kv.allocator.num_free()
             assert free == free0, f"{engine} leaked {free0 - free} KV blocks"
@@ -237,22 +254,27 @@ def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks):
     return {"records": recs, "summary": summary, **extra}
 
 
-def bench(workload, n, B, cap, engines, reps, rates=(None,), seed=0, warmup=True):
+def bench(workload, n, B, cap, engines, reps, rates=(None,), seed=0, warmup=True, group_size=1):
     """Run every (rate, rep, engine) combination, engines interleaved within each rep so
-    warmup and drift favor none. rate=None is closed loop."""
-    prompts = load_prompts(workload, n)
-    ptoks = prompt_token_counts(prompts)
+    warmup and drift favor none. rate=None is closed loop. n is the number of prompts; with
+    group_size G each prompt is generated G times (n * G sequences), as in GRPO rollouts."""
+    G = group_size
+    uniq = load_prompts(workload, n)
+    uniq_toks = prompt_token_counts(uniq)
+    prompts = [p for p in uniq for _ in range(G)]
+    ptoks = [t for t in uniq_toks for _ in range(G)]
     num_blocks = num_blocks_for(ptoks, cap, B)
     if warmup:  # CUDA init, cuBLAS/Triton compilation, allocator growth: not charged to rep 0
+        w = B - B % G
         for e in engines:
-            run_one(e, prompts[:B], ptoks[:B], [0.0] * B, 8, B, num_blocks)
+            run_one(e, prompts[:w], ptoks[:w], [0.0] * w, 8, B, num_blocks, G)
     runs = []
     for rate in rates:
         for rep in range(reps):
-            arrivals = arrivals_for(n, rate, seed + rep)
+            arrivals = [a for a in arrivals_for(n, rate, seed + rep) for _ in range(G)]
             for e in engines:
                 t = time.perf_counter()
-                res = run_one(e, prompts, ptoks, arrivals, cap, B, num_blocks)
+                res = run_one(e, prompts, ptoks, arrivals, cap, B, num_blocks, G)
                 s = res["summary"]
                 print(f"[{workload} n={n} B={B} cap={cap} rate={rate} rep={rep}] {e:>12}: "
                       f"{s['throughput_tok_s']:.1f} tok/s, lat p50/p99 "
@@ -264,6 +286,7 @@ def bench(workload, n, B, cap, engines, reps, rates=(None,), seed=0, warmup=True
     config = {"workload": workload, "n": n, "max_batch_size": B, "max_new_tokens": cap,
               "engines": list(engines), "reps": reps, "rates_req_s": list(rates), "seed": seed,
               "num_blocks": num_blocks, "kv_block_size": 16, "warmup": warmup,
+              "group_size": G, "sequences": n * G,
               "dtype": "bfloat16" if torch.cuda.is_available() else "float32",
               "greedy": True}
     return {"config": config, "runs": runs}

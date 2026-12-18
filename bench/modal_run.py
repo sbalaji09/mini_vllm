@@ -59,6 +59,16 @@ JOBS = {
                     for b in (32, 64, 128)],
     "smoke_batch": [dict(workload="dolly15k", n=200, B=128, cap=128,
                          engines=("continuous", "paged_kernel_graphs_bp_min4"), reps=1)],
+    # GRPO-shaped rollout: 64 GSM8K prompts x 8 samples at B=128. Same engine either way;
+    # _shared submits each prompt's 8 samples as one group (one prefill, shared prompt blocks).
+    # Decoding is greedy, so a group's samples are identical: the decode work matches between
+    # the two engines, and only prefill and KV memory differ.
+    "rl_sharing": [dict(workload="gsm8k_test", n=64, group_size=8, B=128, cap=256,
+                        engines=("paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min4_shared"),
+                        reps=3)],
+    "smoke_sharing": [dict(workload="gsm8k_test", n=16, group_size=8, B=64, cap=64,
+                           engines=("paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min4_shared"),
+                           reps=1)],
     "smoke_prefill": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=PREFILL_VARIANTS, reps=1)],
     "smoke": [
         dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),

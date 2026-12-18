@@ -191,6 +191,7 @@ class Req:
     max_new_tokens: int = 64
     table: object = None
     prompt_ids: list = None       # tokenized once, kept if admission is deferred
+    siblings: list = field(default_factory=list)   # other samples of this prompt (submit_group)
     last_token: torch.Tensor = None
     output_ids: list = field(default_factory=list)
     finished: bool = False
@@ -217,6 +218,16 @@ class PagedKernelEngine:
         self.waiting.append(r)
         return r
 
+    def submit_group(self, prompt, n, max_new_tokens=64):
+        """n sequences continuing one prompt (n samples per prompt, as in GRPO). The prompt is
+        prefilled once; the n sequences share its KV blocks and are admitted together."""
+        if not 1 <= n <= self.max_batch_size:
+            raise ValueError(f"group of {n} can't fit max_batch_size={self.max_batch_size}")
+        reqs = [Req(next(self._ids), prompt, max_new_tokens) for _ in range(n)]
+        reqs[0].siblings = reqs[1:]
+        self.waiting.append(reqs[0])
+        return reqs
+
     def _prompt_ids(self, r):
         if r.prompt_ids is None:
             text = tok.apply_chat_template([{"role": "user", "content": r.prompt}],
@@ -233,15 +244,21 @@ class PagedKernelEngine:
             return
         # Take requests FIFO while slots and KV blocks last. Blocks are checked before any
         # prefill: a request that doesn't fit waits for retiring rows to free some.
-        batch, budget = [], self.kv.allocator.num_free()
-        while self.waiting and len(batch) < free_slots:
-            need = -(-len(self._prompt_ids(self.waiting[0])) // BLOCK_SIZE)
+        batch, budget, slots = [], self.kv.allocator.num_free(), 0
+        while self.waiting:
+            r = self.waiting[0]
+            p, n_seqs = len(self._prompt_ids(r)), 1 + len(r.siblings)
+            if slots + n_seqs > free_slots:
+                break
+            # the prompt's blocks once, plus a private copy of its partial last block per sibling
+            need = -(-p // BLOCK_SIZE) + len(r.siblings) * (p % BLOCK_SIZE != 0)
             if need > budget:
                 if not self.running and not batch:
                     raise RuntimeError(f"prompt of {len(self.waiting[0].prompt_ids)} tokens "
                                        "can never fit the KV pool")
                 break
             budget -= need
+            slots += n_seqs
             batch.append(self.waiting.pop(0))
         # Sorting by length keeps left padding small within each prefill forward.
         batch.sort(key=lambda r: len(r.prompt_ids))
@@ -270,14 +287,20 @@ class PagedKernelEngine:
             raise RuntimeError("KV pool short after the admission check")
         first = out.logits[:, -1, :].argmax(-1, keepdim=True)        # [n, 1]
         for i, (r, tid) in enumerate(zip(group, first.squeeze(1).tolist())):
-            r.table, r.last_token = tables[i], first[i:i + 1]
-            r.output_ids.append(tid)
-            if tid == EOS:
-                r.finished = True
-                r.table.free_all()
-                self.completed.append(r)
-            else:
-                self.running.append(r)
+            r.table = tables[i]
+            children = self.kv.fork(r.table, len(r.siblings)) if r.siblings else []
+            if children is None:
+                raise RuntimeError("KV pool short for a group after the admission check")
+            for seq, table in zip([r, *r.siblings], [r.table, *children]):
+                # Greedy decoding: every sample of a prompt starts from the same first token.
+                seq.table, seq.last_token = table, first[i:i + 1]
+                seq.output_ids.append(tid)
+                if tid == EOS:
+                    seq.finished = True
+                    seq.table.free_all()
+                    self.completed.append(seq)
+                else:
+                    self.running.append(seq)
 
     @torch.no_grad()
     def _decode_step(self):

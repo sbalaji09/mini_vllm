@@ -44,7 +44,8 @@ def bench_table(path, doc):
     lines = []
     for b in doc["benches"]:
         c = b["config"]
-        lines.append(f"Source: [`{rel(path)}`]({rel(path)}) · workload `{c['workload']}`, N={c['n']}, "
+        lines.append(f"Source: [`{rel(path)}`]({rel(path)}) · workload `{c['workload']}`, N={c['n']}"
+                     + (f" prompts × {c['group_size']} samples" if c.get("group_size", 1) > 1 else "") + ", "
                      f"B={c['max_batch_size']}, max_new_tokens={c['max_new_tokens']}, {c['reps']} reps, "
                      f"{c['dtype']}, greedy, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`\n")
         g = group(b["runs"])
@@ -194,6 +195,7 @@ def main():
         ("Open loop", "bench_open", bench_table),
         ("Open loop, kernel engine admission policy", "bench_open_kernel", bench_table),
         ("Batch-size sweep", "bench_batch_sweep", bench_table),
+        ("Prompt sharing, GRPO-shaped rollout", "bench_rl_sharing", bench_table),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("GPU tests", "bench_tests", tests_section),

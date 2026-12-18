@@ -135,3 +135,74 @@ def test_write_prompts_is_all_or_nothing():
     assert not pool.write_prompts(tables, _left_padded(caches), lens)
     assert [(t.block_ids, t.length) for t in tables] == [([], 0), ([], 0)]
     assert pool.allocator.num_free() == 4
+
+
+def test_refcounted_free_returns_block_only_at_zero():
+    alloc = BlockAllocator(2)
+    b = alloc.allocate()
+    alloc.share([b])
+    alloc.free([b])
+    assert alloc.num_free() == 1            # still referenced once
+    alloc.free([b])
+    assert alloc.num_free() == 2
+    with pytest.raises(AssertionError):
+        alloc.free([b])                     # double free
+
+
+@pytest.mark.parametrize("p", [16, 40])     # tail of 0 tokens and of 8 tokens
+def test_fork_shares_full_blocks_and_copies_the_tail(p):
+    pool = _fragmented_pool()
+    parent = pool.new_table()
+    assert pool.write_prompt(parent, _random_prompt(p))
+    free0 = pool.allocator.num_free()
+    children = pool.fork(parent, 3)
+    n_full, tail = divmod(p, BLOCK_SIZE)
+    assert pool.allocator.num_free() == free0 - (3 if tail else 0)
+    for c in children:
+        assert c.length == p
+        assert c.block_ids[:n_full] == parent.block_ids[:n_full]
+        if tail:
+            assert c.block_ids[-1] != parent.block_ids[-1]
+            for l in range(3):
+                src, dst = parent.block_ids[-1], c.block_ids[-1]
+                assert torch.equal(pool.k_pool[l][dst, :, :tail], pool.k_pool[l][src, :, :tail])
+                assert torch.equal(pool.v_pool[l][dst, :, :tail], pool.v_pool[l][src, :, :tail])
+    assert len({c.block_ids[-1] for c in children} | {parent.block_ids[-1]}) == (4 if tail else 1)
+
+
+def test_child_writes_never_touch_shared_blocks():
+    pool = _fragmented_pool()
+    parent = pool.new_table()
+    assert pool.write_prompt(parent, _random_prompt(40))
+    before = [x.clone() for x in pool.k_pool]
+    (child,) = pool.fork(parent, 1)
+    for _ in range(30):                       # grow the child past its copied tail block
+        assert child.append_token()
+        blk, off = child.physical(child.length - 1)
+        for l in range(3):
+            pool.k_pool[l][blk, :, off, :] = 99.0
+    for b in parent.block_ids:
+        for l in range(3):
+            assert torch.equal(pool.k_pool[l][b], before[l][b])
+
+
+def test_freeing_a_forked_group_in_any_order_returns_every_block():
+    pool = _fragmented_pool()
+    free0 = pool.allocator.num_free()
+    parent = pool.new_table()
+    assert pool.write_prompt(parent, _random_prompt(40))
+    children = pool.fork(parent, 4)
+    for c in children:
+        assert c.reserve(20)
+    for t in [children[1], parent, children[3], children[0], children[2]]:
+        t.free_all()
+    assert pool.allocator.num_free() == free0
+
+
+def test_fork_is_all_or_nothing_when_tail_blocks_run_out():
+    pool = PagedKVCache(4, 3, 2, 8)
+    parent = pool.new_table()
+    assert pool.write_prompt(parent, _random_prompt(40))      # 3 blocks, 1 free
+    assert pool.fork(parent, 2) is None                        # needs 2 tail copies
+    assert pool.allocator.num_free() == 1
+    assert pool.fork(parent, 1) is not None

@@ -14,6 +14,8 @@ class BlockAllocator:
         self.free_list = []
         for i in range(num_blocks):
             self.free_list.append(i)
+        # how many block tables hold each block; a block is free exactly when this is 0
+        self.refcount = [0] * num_blocks
 
     # returns how many physical blocks are currently free
     def num_free(self) -> int:
@@ -24,14 +26,23 @@ class BlockAllocator:
     def allocate(self) -> int:
         if len(self.free_list) == 0:
             return None
-        
-        return self.free_list.pop(0)
-    
-    # adds the given block_ids to the free pool
+        block = self.free_list.pop(0)
+        self.refcount[block] = 1
+        return block
+
+    # another table now also holds these blocks (prompt sharing)
+    def share(self, block_ids):
+        for b in block_ids:
+            assert self.refcount[b] > 0, f"sharing free block {b}"
+            self.refcount[b] += 1
+
+    # drops one reference to each block; a block returns to the pool when nobody holds it
     def free(self, block_ids):
-        # TODO (yours): return a list of physical block ids to the free pool.
-        for id in block_ids:
-            self.free_list.append(id)
+        for b in block_ids:
+            assert self.refcount[b] > 0, f"double free of block {b}"
+            self.refcount[b] -= 1
+            if self.refcount[b] == 0:
+                self.free_list.append(b)
 
 # represents an ordered list of physical block ids where it maps a sequence's logical to physical map
 class BlockTable:
@@ -121,6 +132,33 @@ class PagedKVCache:
             self.k_pool[l][block_id, :, offset, :] = k[l]
             self.v_pool[l][block_id, :, offset, :] = v[l]
         return True
+
+    # n new tables for sequences that continue from `table` (n samples of one prompt). They
+    # share its full blocks by reference; each gets a private copy of the partial last block.
+    # Tokens are only ever written to a table's last block, so a shared block is never
+    # written and no copy-on-write fault path is needed. Returns None, touching nothing, if
+    # the pool can't supply the tail copies.
+    def fork(self, table, n):
+        n_full, tail = divmod(table.length, BLOCK_SIZE)
+        if tail and n > self.allocator.num_free():
+            return None
+        children = []
+        for _ in range(n):
+            child = BlockTable(self.allocator)
+            child.block_ids = table.block_ids[:n_full]
+            self.allocator.share(child.block_ids)
+            if tail:
+                child.block_ids.append(self.allocator.allocate())
+            child.length = table.length
+            children.append(child)
+        if tail:
+            src = table.block_ids[n_full]
+            dst = torch.tensor([c.block_ids[-1] for c in children], device=self.k_pool[0].device)
+            for l in range(self.n_layers):
+                # clone: the source block is a view of the tensor being written
+                self.k_pool[l][dst] = self.k_pool[l][src].clone()
+                self.v_pool[l][dst] = self.v_pool[l][src].clone()
+        return children
 
     # writes a whole prompt's K/V (every layer) into the pool with one indexed write per
     # layer, instead of one copy per token per layer. Returns False, touching nothing,

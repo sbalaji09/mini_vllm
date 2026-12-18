@@ -309,3 +309,69 @@ def test_batched_prefill_engine_vs_serial(measure):
     assert b_eng.kv.allocator.num_free() == free0, "KV blocks leaked"
     _summarize_divergence(measure, _divergence_report(prompts, serial, batched),
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
+
+
+def _prompts_with_tail_and_without(n_scan=300):
+    """One dolly prompt whose token count is a multiple of 16 (nothing to copy at fork) and
+    one that isn't (a partial last block every sample gets its own copy of)."""
+    from engine import tok
+    with_tail = without = None
+    for p in _dolly(n_scan):
+        L = len(tok(tok.apply_chat_template([{"role": "user", "content": p}],
+                                            add_generation_prompt=True, tokenize=False))["input_ids"])
+        if L % 16 == 0 and without is None:
+            without = p
+        elif L % 16 and with_tail is None:
+            with_tail = p
+    assert with_tail and without
+    return [without, with_tail]
+
+
+def test_prompt_sharing_layout_and_block_count(measure):
+    from kv_cache import BLOCK_SIZE
+    from paged_kernel_engine import PagedKernelEngine
+    prompts, G = _prompts_with_tail_and_without(), 4
+    shared = PagedKernelEngine(max_batch_size=8, num_blocks=512)
+    separate = PagedKernelEngine(max_batch_size=8, num_blocks=512)
+    groups = [shared.submit_group(p, G, max_new_tokens=8) for p in prompts]
+    for p in prompts:
+        for _ in range(G):
+            separate.submit(p, max_new_tokens=8)
+    shared._admit()
+    separate._admit()
+    expected = 0
+    for g in groups:
+        p = g[0].table.length
+        n_full, tail = divmod(p, BLOCK_SIZE)
+        expected += -(-p // BLOCK_SIZE) + (G - 1) * (tail > 0)
+        for s in g[1:]:
+            assert s.table.block_ids[:n_full] == g[0].table.block_ids[:n_full]
+            assert (s.table.block_ids[-1] != g[0].table.block_ids[-1]) == (tail > 0)
+    used = lambda e: e.kv.allocator.num_blocks - e.kv.allocator.num_free()
+    measure.update(blocks_shared=used(shared), blocks_separate=used(separate),
+                   prompt_lengths=[g[0].table.length for g in groups])
+    assert used(shared) == expected
+    assert used(shared) < used(separate)
+
+
+def test_prompt_sharing_matches_separate_requests(measure):
+    """a = 4 separate submissions per prompt, b = submit_group(prompt, 4)."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts, G = _prompts_with_tail_and_without() + _dolly(2), 4
+    sep_eng = PagedKernelEngine(max_batch_size=16, num_blocks=1024, cuda_graphs=True,
+                                prefill_batch_tokens=8192, min_admit=4)
+    sep_reqs = [[sep_eng.submit(p, max_new_tokens=T2B_CAP) for _ in range(G)] for p in prompts]
+    sep_eng.run()
+    sh_eng = PagedKernelEngine(max_batch_size=16, num_blocks=1024, cuda_graphs=True,
+                               prefill_batch_tokens=8192, min_admit=4)
+    free0 = sh_eng.kv.allocator.num_free()
+    sh_reqs = [sh_eng.submit_group(p, G, max_new_tokens=T2B_CAP) for p in prompts]
+    sh_eng.run()
+    assert sh_eng.kv.allocator.num_free() == free0, "KV blocks leaked"
+    # greedy: every sample of a group runs the same tokens in the same batch
+    for g in sh_reqs:
+        assert all(s.output_ids == g[0].output_ids for s in g[1:])
+    flat = lambda groups: [r.output_ids for g in groups for r in g]
+    expanded = [p for p in prompts for _ in range(G)]
+    _summarize_divergence(measure, _divergence_report(expanded, flat(sep_reqs), flat(sh_reqs)),
+                          n_prompts=len(prompts), samples_per_prompt=G, cap=T2B_CAP)
