@@ -213,6 +213,16 @@ def run(B=32, workload="dolly15k"):
     decode_trace = _profiled(step, None)
     decode = {"rows": len(eng.running), "unprofiled_step": clean}
 
+    # same batch, same engine, decode step replayed from CUDA graphs
+    g_eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * 200, cuda_graphs=True)
+    for p in prompts:
+        g_eng.submit(p, max_new_tokens=big)
+    g_eng._admit()
+    for _ in range(5):
+        g_eng._decode_step()
+    graph_step = _timed(lambda _: g_eng._decode_step(), 30)
+    del g_eng
+
     # same batch through scheduler.py (HF SDPA, contiguous cache): context for the step time
     ref = ContinuousBatchingEngine(max_batch_size=B)
     for p in prompts:
@@ -240,5 +250,6 @@ def run(B=32, workload="dolly15k"):
     return {"config": {"B": B, "workload": workload, "dtype": "bfloat16"},
             "method": "host ms = exclusive Python-frame time per category from the profiler call tree; "
                       "scaled column = each category's share applied to the unprofiled median",
-            "decode_step": decode, "scheduler_decode_step_same_batch": scheduler_step,
+            "decode_step": decode, "graph_decode_step_same_batch": graph_step,
+            "scheduler_decode_step_same_batch": scheduler_step,
             "prefill": prefill, "traces_gz_b64": traces}

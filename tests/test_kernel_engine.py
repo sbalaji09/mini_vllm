@@ -225,7 +225,11 @@ def test_cuda_graph_logits_vs_eager(rows, measure):
         assert max_abs <= GRAPH_PADDED_MAX_ABS
 
 
-GRAPH_PADDED_MAX_ABS = float("inf")   # set from the first measured run
+# bench/results/bench_tests_20261218T054115Z.json measured 0.0 (bit-identical) for 6 rows padded
+# to 8. That isn't guaranteed: cuBLAS may pick a different GEMM kernel at another row count or
+# GPU. A padded batch may differ from eager by no more than the kernel engine's own measured
+# max logit error against HF bf16 (0.875), i.e. padding must cost no more than bf16 already does.
+GRAPH_PADDED_MAX_ABS = 0.875
 
 
 def test_small_pool_defers_admission_and_never_leaks(measure):
