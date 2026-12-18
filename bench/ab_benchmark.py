@@ -159,11 +159,12 @@ def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False):
         t = time.perf_counter()
         eng._admit()
         admitted = stamp()
-        if kv is not None:
-            used = kv.allocator.num_blocks - kv.allocator.num_free()
-            phases["peak_kv_blocks_used"] = max(phases["peak_kv_blocks_used"], used)
         t1 = time.perf_counter()
         eng._decode_step()
+        if kv is not None:
+            # after decode, before retire: the step's new blocks are held and nothing is freed yet
+            used = kv.allocator.num_blocks - kv.allocator.num_free()
+            phases["peak_kv_blocks_used"] = max(phases["peak_kv_blocks_used"], used)
         eng._retire()
         stamp()
         phases["admit_s"] += t1 - t
