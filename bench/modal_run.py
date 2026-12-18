@@ -52,6 +52,13 @@ JOBS = {
     # for the whole run, so P99 there depends on N and is reported as overload, not a steady state.
     "open": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=("static", "continuous"),
                   reps=3, rates=(1.5, 3.0, 4.5, 6.0))],
+    # Decode at B=32 is near GPU-bound, so B is the next lever. static is left out above
+    # B=32: its prefill builds full [B, L, vocab] logits, about 19 GB at B=64 on dolly15k.
+    "batch_sweep": [dict(workload="dolly15k", n=1000, B=b, cap=128,
+                         engines=("continuous", "paged_kernel_graphs_bp_min4"), reps=3)
+                    for b in (32, 64, 128)],
+    "smoke_batch": [dict(workload="dolly15k", n=200, B=128, cap=128,
+                         engines=("continuous", "paged_kernel_graphs_bp_min4"), reps=1)],
     "smoke_prefill": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=PREFILL_VARIANTS, reps=1)],
     "smoke": [
         dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),
