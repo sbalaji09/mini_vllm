@@ -109,24 +109,34 @@ Targeting inference-serving internships. Push me; correct me.
   paging manages — dovetails with Phase 2). Flag this; don't act on it yet.
 
 ## Repo layout
-miniserve/
-  engine.py        # model load + generation loop   <- current focus
-  scheduler.py     # Phase 1, empty
-  kv_cache.py      # Phase 2, empty
-  api.py           # later
-  bench/
-    load.py        # async load generator
-    metrics.py     # ttft / tpot / throughput / p50 / p99
+Flat modules at the repo root (no package, no HTTP API yet):
+  engine.py              # model load (module global), generate(), static_batch_generate()
+  scheduler.py           # continuous batching over a persistent contiguous KV cache
+  kv_cache.py            # BlockAllocator, BlockTable, PagedKVCache (16-token blocks)
+  paged_engine.py        # continuous batching through the paged cache (gather + HF forward)
+  paged_attention.py     # Triton kernels K0-K3 (softmax -> flash-decode -> paged -> batched+GQA)
+  paged_kernel_engine.py # continuous batching with decode attention through the K3 kernel
+  bench/                 # harness (ab_benchmark.py), Modal runner (modal_run.py), profiler,
+                         # microbench, prompt sets, report.py, results/ (raw JSON per run)
+  tests/                 # pytest: CPU tests locally, GPU tests via `modal run bench/modal_run.py --job tests`
+  pyproject.toml         # pinned deps; the Modal image installs from it
 
 ## Current state (where we are right now)
-- I understand prefill vs decode, the KV cache (cache K/V not Q because Q is used
-  once per step; K/V must persist for all future queries), and why decode is
-  memory-bound.
-- `engine.py` scaffold exists: model load + tokenization + timing harness written;
-  the PREFILL forward and the DECODE loop body are left as TODOs for me to fill.
-- **Next task (mine):** fill the two TODO blocks in `engine.py` and get coherent
-  text on CPU. Then write the naive static-batch baseline. Then design `metrics.py`.
-- Phases 1-3: not started.
+- Phases 0, 1, 2 and the Triton kernel work (decode attention through a paged pool,
+  wired into paged_kernel_engine.py) are built. All engines are greedy-only and are
+  driven from Python (submit()/run()); there is no HTTP/OpenAI API.
+- Phase 0 of the RL plan (reproducibility) is done: every README number is regenerated
+  by `python bench/report.py` from a committed JSON in bench/results/ (git SHA, GPU,
+  versions, config, raw per-request records). Re-run a benchmark with
+  `modal run bench/modal_run.py --job <smoke|legacy|closed|open|profile|microbench|tests>`.
+- Known engine bugs, documented and deliberately not fixed yet (they are mine to fix):
+  paged-pool exhaustion leaks blocks or silently drops/overwrites K/V in paged_engine.py
+  and paged_kernel_engine.py; only `<|im_end|>` stops generation; max_new_tokens=1
+  yields 2 tokens; run() never clears `completed`. Benchmarks size the pool so
+  exhaustion cannot happen and assert no blocks leak.
+- **Next (mine):** the GRPO rollout work: sampling + per-token logprobs in scheduler.py
+  first, then the trainer. Keep the same rule: I write the decode loop, scheduler,
+  KV cache and pager changes.
 
 ## Hard "do NOT" list
 - Do not write the decode loop, scheduler, KV cache, or pager for me.

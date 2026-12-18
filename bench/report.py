@@ -83,31 +83,84 @@ def ratio_lines(g, rate, engines):
         reps = [(r["summary"], base[r["rep"]]) for r in g[(rate, e)] if r["rep"] in base]
         tp = [s["throughput_tok_s"] / b["throughput_tok_s"] for s, b in reps]
         p99 = [b["latency_s"]["p99"] / s["latency_s"]["p99"] for s, b in reps]
-        out.append(f"{e} vs static: throughput {fmt(tp, 2)}×, latency P99 {fmt(p99, 2)}× lower")
+        out.append(f"{e} ÷ static throughput: {fmt(tp, 2)}× · static ÷ {e} P99 latency: {fmt(p99, 2)}× "
+                   f"(above 1 means {e} is better)")
     return "  \n".join(out)
+
+
+def _cat_table(block, unprof_ms):
+    prof, scaled = block["profiled"], block["host_ms_scaled_to_unprofiled"]
+    tot = sum(v for k, v in prof["host_ms_exclusive"].items() if k != "profiler instrumentation")
+    lines = ["| category | share of host time | ≈ ms of the unprofiled time | GPU kernel ms |",
+             "|---|---|---|---|"]
+    for k, v in prof["host_ms_exclusive"].items():
+        if k == "profiler instrumentation":
+            continue
+        lines.append(f"| {k} | {100 * v / tot:.0f}% | {scaled[k]:.1f} | {prof['gpu_kernel_ms'].get(k, 0.0):.2f} |")
+    return lines
 
 
 def profile_section(path, doc):
     p = doc["profile"]
     d = p["decode_step"]
-    lines = [f"Source: [`{rel(path)}`]({rel(path)}) (trace: `{rel(path).replace('.json', '.decode_step.trace.json.gz')}`)\n",
-             f"Decode step, B={d['rows']} rows: **{d['unprofiled_step']['median_ms']} ms** median unprofiled "
-             f"(scheduler.py, same batch: {p['scheduler_decode_step_same_batch']['median_ms']} ms). "
-             f"GPU busy {d['gpu_busy_ms']} ms of a {d['profiled_wall_ms']} ms profiled step; "
-             f"{d['gpu_kernel_launches']} kernel launches.\n",
-             "| host time (profiled step) | ms | share |", "|---|---|---|"]
-    tot = d["profiled_wall_ms"]
-    for k, v in d["host_ms_by_category"].items():
-        lines.append(f"| {k} | {v:.2f} | {100 * v / tot:.0f}% |")
-    lines += ["", "| GPU time by kernel class | ms |", "|---|---|"]
-    for k, v in d["gpu_ms_by_kernel_class"].items():
-        lines.append(f"| {k} | {v:.2f} |")
+    base = rel(path).replace(".json", "")
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}); traces `{base}.<decode_step|prefill_*>.trace.json.gz`. "
+             f"{p['method']}.\n",
+             f"**Decode step**, {d['rows']} rows: **{d['unprofiled_step']['median_ms']:.1f} ms** median "
+             f"(range {d['unprofiled_step']['min_ms']:.1f}–{d['unprofiled_step']['max_ms']:.1f}, "
+             f"{d['unprofiled_step']['iters']} steps). scheduler.py on the same batch: "
+             f"{p['scheduler_decode_step_same_batch']['median_ms']:.1f} ms. "
+             f"GPU kernels busy {d['profiled']['gpu_busy_ms']:.1f} ms per step across "
+             f"{d['profiled']['kernels']} launches, so the step is host-bound.\n"]
+    lines += _cat_table(d, d["unprofiled_step"]["median_ms"])
     for label, pf in p["prefill"].items():
-        lines += ["", f"Prefill (`_admit`, one request, {label.replace('_', ' ')}: {pf['prompt_tokens']} tokens): "
-                  f"**{pf['unprofiled_admit']['median_ms']} ms** median unprofiled.",
-                  "", "| host time | ms | share |", "|---|---|---|"]
-        for k, v in pf["host_ms_by_category"].items():
-            lines.append(f"| {k} | {v:.2f} | {100 * v / pf['profiled_wall_ms']:.0f}% |")
+        lines += ["", f"**Prefill** (`_admit` of one request, {label.replace('_', ' ')}, "
+                  f"{pf['prompt_tokens']} tokens): **{pf['unprofiled_admit']['median_ms']:.1f} ms** median.\n"]
+        lines += _cat_table(pf, pf["unprofiled_admit"]["median_ms"])
+    return "\n".join(lines)
+
+
+def microbench_section(path, doc):
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · R=64 sequences, 12 q-heads / 2 kv-heads, "
+             f"head_dim 128, lengths ≤ 512; median of 5 × 50 calls\n",
+             "| dtype | Triton kernel (ms) | gather+attend (ms) | SDPA, contiguous, enable_gqa (ms) | "
+             "SDPA, contiguous, KV pre-expanded (ms) | vs gather+attend | vs best SDPA |",
+             "|---|---|---|---|---|---|---|"]
+    for dt, r in doc["microbench"]["results"].items():
+        lines.append(f"| {dt} | {r['kernel']['median_ms']:.3f} | {r['gather_attend']['median_ms']:.2f} | "
+                     f"{r['sdpa_contiguous_enable_gqa']['median_ms']:.3f} | "
+                     f"{r['sdpa_contiguous_kv_expanded']['median_ms']:.3f} | "
+                     f"{r['speedup_vs_gather_attend']:.0f}× | {r['speedup_vs_best_sdpa_contiguous']:.1f}× |")
+    return "\n".join(lines)
+
+
+def measurements_section(path, doc):
+    m = doc["pytest"]["measurements"]
+    lines = [f"Source: [`{rel(path)}`]({rel(path)})\n",
+             "| check | measured | tolerance |", "|---|---|---|"]
+    for k, label in [("test_k0_softmax", "K0 softmax, fp32"), ("test_k1_flash_decode", "K1 flash-decode, fp32"),
+                     ("test_k2_paged_decode", "K2 paged, fp32"), ("test_k3_batched_gqa_fp32", "K3 batched+GQA, fp32")]:
+        lines.append(f"| {label} | max abs err {m[k]['max_abs']:.1e} | atol {m[k]['atol']:g} |")
+    b = m["test_k3_bf16_vs_fp32_reference"]
+    lines.append(f"| K3 bf16 vs fp32 math on the same inputs | max abs {b['kernel']['max_abs']:.4f} "
+                 f"(bf16 SDPA: {b['sdpa_bf16']['max_abs']:.4f}); max elementwise rel "
+                 f"{b['kernel_max_elementwise_rel']:.5f} | rel ≤ 2⁻⁷; abs ≤ 1.25× SDPA's |")
+    c = m["test_k3_bf16_tolerance_catches_a_wrong_block"]
+    lines.append(f"| negative control: one wrong block-table entry | rel {c['max_elementwise_rel_with_wrong_block']:.1f} | must exceed 2⁻⁷ |")
+    lg = m["test_decode_logits_vs_hf"]
+    e, mn, t1 = lg["max_abs_logit_err"], lg["mean_abs_logit_err"], lg["top1_agreement"]
+    lines.append(f"| decode logits, {lg['n_prompts']} prompts × {lg['n_steps']} steps: kernel vs HF bf16 | "
+                 f"max {e['kernel_vs_hf16']:.3f}, mean {mn['kernel_vs_hf16']:.4f}, top-1 {100 * t1['top1_kernel_eq_hf16']:.1f}% | (reported) |")
+    lines.append(f"| … kernel vs fp32 / HF bf16 vs fp32 | max {e['kernel_vs_fp32']:.3f} / {e['hf16_vs_fp32']:.3f}; "
+                 f"mean {mn['kernel_vs_fp32']:.4f} / {mn['hf16_vs_fp32']:.4f}; top-1 {100 * t1['top1_kernel_eq_fp32']:.2f}% / "
+                 f"{100 * t1['top1_hf16_eq_fp32']:.2f}% | kernel ≤ 1.25× HF bf16's error; top-1 ≥ HF bf16's − 2 pts |")
+    t = m["test_t2b_kernel_engine_vs_scheduler"]
+    div = [r for r in t["per_prompt"] if r["first_divergence"] is not None]
+    lines.append(f"| T2b greedy, kernel engine vs scheduler.py, {t['n_prompts']} prompts, B={t['batch']}, cap {t['cap']} | "
+                 f"{t['identical']}/{t['n_prompts']} identical; {t['tokens_before_first_divergence']}/{t['tokens_compared']} "
+                 f"tokens before first divergence; divergences at positions "
+                 f"{sorted(r['first_divergence'] for r in div)} with reference logit gaps "
+                 f"{sorted({r.get('ref_logit_gap') for r in div})} | gap ≤ 2 bf16 ulps of the logit |")
     return "\n".join(lines)
 
 
@@ -137,7 +190,9 @@ def main():
         ("Closed loop, N=1000", "bench_closed", bench_table),
         ("Open loop", "bench_open", bench_table),
         ("Kernel engine profile", "bench_profile", profile_section),
+        ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("GPU tests", "bench_tests", tests_section),
+        ("Numerical checks (GPU)", "bench_tests", measurements_section),
         ("CPU tests", "tests_cpu", tests_section),
         ("Paging accounting", "paging_experiment", paging_section),
     ]:
