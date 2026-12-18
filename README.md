@@ -24,6 +24,7 @@ triton 3.7.0, transformers 5.10.2.
 | Full generation through the kernel (`paged_kernel_engine.py`), same 1000 prompts | 570.1 ± 2.6 tok/s eager. 866.9 ± 4.8 tok/s with the decode step replayed from CUDA graphs. The engine started at 212.7 tok/s before its K/V writes were vectorized | [closed](bench/results/bench_closed_20261218T065144Z.json), [profile](bench/results/bench_profile_20261218T054219Z.json) |
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× static**, P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
+| GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Kernel numerics | fp32 max error ≤ 3.6e-7. bf16 within one bf16 ulp of fp32 math. Over 192 decode steps, the kernel engine's logit error vs fp32 equals HF bf16's own (max 1.09, top-1 99.48% for both) | [tests](bench/results/bench_tests_20261218T054417Z.json) |
 
 What changed from the previous version of this README: the 1.50× throughput claim holds on
@@ -243,9 +244,41 @@ the run again. This run's host was faster than the earlier ones (B=32 here: 1,07
 tok/s), which is why ratios are only compared within one file. A first attempt at this sweep
 was killed by Modal mid-run (SIGTERM) and retried on a new host; its numbers were discarded.
 
+**Prompt-block sharing.** GRPO generates G samples per prompt, and all G start from the same
+prompt K/V. `engine.submit_group(prompt, n)` prefills the prompt once and forks the result:
+`PagedKVCache.fork` gives each sample a block table that points at the prompt's full blocks
+and a private copy of its partial last block. The allocator counts references, so a shared
+block returns to the pool when the last sample holding it retires, and freeing a block twice
+raises. Tokens are only ever written into a table's last block, which is always private, so no
+sample can write into a shared block and no copy-on-write path is needed. vLLM's prefix sharing
+works the same way, with hashing to find shared prefixes across unrelated requests.
+
+On a GRPO-shaped rollout ([sharing](bench/results/bench_rl_sharing_20261218T212357Z.json)), 64 GSM8K prompts × 8 samples at B=128 with a 256-token
+cap, 3 runs:
+
+| | 8 separate submissions | `submit_group(prompt, 8)` |
+|---|---|---|
+| output tok/s | 3,445.8 ± 52.4 | 3,700.2 ± 30.1 |
+| time in admission (prefill) | 3.90 s | 1.76 s |
+| time in decode | 30.6 s | 30.2 s |
+| peak KV blocks in use | 2,337 | 1,743 |
+
+The throughput gain is small because on this workload prefill was only about 11% of the run:
+GSM8K prompts are short (about 90 tokens) and the answers long. The memory saving is the larger
+effect. A prompt is about a quarter of each sequence, and 7 of its 8 copies are gone, so peak KV
+use drops by 25%, which leaves room for more concurrent samples under a fixed KV budget.
+
+Decoding is still greedy, so a group's 8 samples are identical here. That keeps decode work equal
+on both sides of the comparison, and it makes a strict test: every shared sample matched its
+separately submitted copy token for token over 16 sequences, and two prompts (one with a partial
+last block, one without) used 10 KV blocks shared against 28 separate ([tests](bench/results/bench_tests_20261218T211934Z.json)). CPU tests
+cover reference counting, the fork layout and tail copy, that a sample growing past its copied
+block never touches the shared ones, and that any free order returns every block.
+
 ## Honest limitations
 
-- Greedy decoding only. No sampling, no logprobs.
+- Greedy decoding only. No sampling, no logprobs. A group's samples are therefore identical;
+  RL needs sampling before `submit_group` produces useful rollouts.
 - No HTTP API. Callers use the Python engine directly.
 - The engines are host-bound. Python work per step, not GPU time, limits throughput.
 - No preemption. When the paged pool runs out, `paged_kernel_engine.py` delays admission
@@ -408,6 +441,16 @@ Source: [`bench/results/bench_batch_sweep_20261218T201545Z.json`](bench/results/
 | paged_kernel_graphs_bp_min4 | 2018.1 ± 0.5 | 23.95 ± 0.01 | 21.48 ± 0.01 | 39.15 ± 0.01 | 41.52 ± 0.01 | 41.75 ± 0.01 | 16.80 ± 0.01 | 37.95 ± 0.01 | 8541 ± 0 |
 
 
+### Prompt sharing, GRPO-shaped rollout
+
+Source: [`bench/results/bench_rl_sharing_20261218T212357Z.json`](bench/results/bench_rl_sharing_20261218T212357Z.json) · workload `gsm8k_test`, N=64 prompts × 8 samples, B=128, max_new_tokens=256, 3 reps, bfloat16, greedy, NVIDIA L4, git `8ba10fd`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs_bp_min4 | 3445.8 ± 52.4 | 14.83 ± 0.23 | 19.04 ± 0.34 | 33.53 ± 0.51 | 34.53 ± 0.52 | 34.53 ± 0.52 | 10.32 ± 0.18 | 27.74 ± 0.47 | 6010 ± 0 |
+| paged_kernel_graphs_bp_min4_shared | 3700.2 ± 30.1 | 16.04 ± 0.13 | 16.71 ± 0.13 | 30.92 ± 0.25 | 31.93 ± 0.26 | 31.93 ± 0.26 | 8.62 ± 0.07 | 25.28 ± 0.18 | 5420 ± 0 |
+
+
 ### Kernel engine profile
 
 Source: [`bench/results/bench_profile_20261218T054219Z.json`](bench/results/bench_profile_20261218T054219Z.json); traces `bench/results/bench_profile_20261218T054219Z.<decode_step|prefill_*>.trace.json.gz`. host ms = exclusive Python-frame time per category from the profiler call tree; scaled column = each category's share applied to the unprofiled median.
@@ -454,29 +497,31 @@ Source: [`bench/results/bench_microbench_20261218T010752Z.json`](bench/results/b
 
 ### GPU tests
 
-Source: [`bench/results/bench_tests_20261218T071316Z.json`](bench/results/bench_tests_20261218T071316Z.json)
+Source: [`bench/results/bench_tests_20261218T211934Z.json`](bench/results/bench_tests_20261218T211934Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 14.239 |
+| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 14.417 |
 | `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.002 |
-| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.357 |
-| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.751 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.846 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.75 |
-| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 7.294 |
-| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.528 |
-| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.095 |
-| `tests/test_kernels.py::test_k0_softmax` | passed | 0.129 |
-| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.349 |
-| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.248 |
-| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.247 |
+| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.933 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 13.592 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.942 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.787 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 7.564 |
+| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.469 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.557 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.58 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 4.029 |
+| `tests/test_kernels.py::test_k0_softmax` | passed | 0.115 |
+| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.344 |
+| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.245 |
+| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.245 |
 | `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.017 |
-| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.008 |
+| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.009 |
 
 ### Numerical checks (GPU)
 
-Source: [`bench/results/bench_tests_20261218T071316Z.json`](bench/results/bench_tests_20261218T071316Z.json)
+Source: [`bench/results/bench_tests_20261218T211934Z.json`](bench/results/bench_tests_20261218T211934Z.json)
 
 | check | measured | tolerance |
 |---|---|---|

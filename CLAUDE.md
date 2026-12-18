@@ -128,8 +128,10 @@ Flat modules at the repo root (no package, no HTTP API yet):
   fastest configuration measured; it is opt-in, the default still prefills one at a time.
 - Batch size: the kernel engine scales to 2,018 tok/s at B=128 (1.88x its B=32 rate);
   scheduler.py gets slower as B grows. At B=128 prefill is half the run again.
-- **Next:** GRPO rollout work (sampling + per-token logprobs, n samples per prompt,
-  prompt-block sharing). Prompt-block sharing also cuts prefill, now half the run at B=128.
+- Prompt-block sharing is in:  prefills once and forks refcounted
+  blocks (+7.4% tok/s, -25% peak KV on 64 GSM8K prompts x 8 samples at B=128).
+- **Next:** sampling (temperature/top-p, per-request seeded generator) and per-token
+  logprobs in paged_kernel_engine.py, so a group's samples differ; then the GRPO trainer.
 
 ## Hard "do NOT" list
 - Do not put a number in the README without a committed raw result behind it.
