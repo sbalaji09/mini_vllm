@@ -108,20 +108,29 @@ def drive_continuous(eng, prompts, arrivals, cap):
     n = len(prompts)
     recs = [{"arrival": a, "first": None, "finish": None, "tokens": 0} for a in arrivals]
     idx_of, seen_done, nxt = {}, 0, 0
+    # Where the wall clock goes. Both _admit and _decode_step end in a host sync (.item() /
+    # .tolist()) in every engine, so these host timers measure finished GPU work.
+    phases = {"admit_s": 0.0, "decode_retire_s": 0.0, "idle_s": 0.0, "steps": 0,
+              "admitting_steps": 0, "admitted": 0}
     t0 = time.perf_counter()
 
     def stamp():
         nonlocal seen_done
         t = time.perf_counter() - t0
+        new_first = 0
         for r in eng.running:
             rec = recs[idx_of[r.id]]
             if rec["first"] is None:
                 rec["first"] = t
+                new_first += 1
         for r in eng.completed[seen_done:]:
             rec = recs[idx_of[r.id]]
-            rec["first"] = t if rec["first"] is None else rec["first"]
+            if rec["first"] is None:
+                rec["first"] = t
+                new_first += 1
             rec["finish"], rec["tokens"] = t, len(r.output_ids)
         seen_done = len(eng.completed)
+        return new_first
 
     while nxt < n or eng.waiting or eng.running:
         now = time.perf_counter() - t0
@@ -129,14 +138,23 @@ def drive_continuous(eng, prompts, arrivals, cap):
             idx_of[eng.submit(prompts[nxt], max_new_tokens=cap).id] = nxt
             nxt += 1
         if not eng.waiting and not eng.running:
+            t = time.perf_counter()
             time.sleep(max(0.0, arrivals[nxt] - now))
+            phases["idle_s"] += time.perf_counter() - t
             continue
+        t = time.perf_counter()
         eng._admit()
-        stamp()
+        admitted = stamp()
+        t1 = time.perf_counter()
         eng._decode_step()
         eng._retire()
         stamp()
-    return recs
+        phases["admit_s"] += t1 - t
+        phases["decode_retire_s"] += time.perf_counter() - t1
+        phases["steps"] += 1
+        phases["admitting_steps"] += admitted > 0
+        phases["admitted"] += admitted
+    return recs, phases
 
 
 def drive_static(prompts, arrivals, cap, B):
@@ -203,7 +221,7 @@ def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks):
         eng = make_engine(engine, B, num_blocks)
         extra["engine_setup_s"] = time.perf_counter() - t_setup   # includes graph capture
         free0 = eng.kv.allocator.num_free() if hasattr(eng, "kv") else None
-        recs = drive_continuous(eng, prompts, arrivals, cap)
+        recs, extra["phases"] = drive_continuous(eng, prompts, arrivals, cap)
         if free0 is not None:
             free = eng.kv.allocator.num_free()
             assert free == free0, f"{engine} leaked {free0 - free} KV blocks"
