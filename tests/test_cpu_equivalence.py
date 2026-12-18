@@ -118,6 +118,7 @@ def test_admission_reserves_each_sequences_whole_answer(p, kw):
     decode step's block (round 2) admitted both groups and cut every sample to 1-2 tokens."""
     from paged_kernel_engine import PagedKernelEngine
     one_group = 2 + 4 * 2 if p == 47 else 3 + 4 * 1
+    # the largest pool that can't hold both groups: an undercounting budget admits both
 
     def run(num_blocks):
         eng = PagedKernelEngine(max_batch_size=8, num_blocks=num_blocks, **kw)
@@ -128,7 +129,7 @@ def test_admission_reserves_each_sequences_whole_answer(p, kw):
         assert eng.kv.allocator.num_free() == num_blocks
         return [r.output_ids for g in groups for r in g]
 
-    assert run(one_group) == run(64)
+    assert run(2 * one_group - 1) == run(64)
 
 
 @pytest.mark.parametrize("px", [46, 47])
@@ -151,9 +152,24 @@ def test_admission_keeps_blocks_running_rows_may_still_grow_into(px):
     assert run(6) == run(64)
 
 
-def test_request_that_can_never_fit_raises():
+def test_request_that_can_never_fit_raises_and_is_dropped():
     from paged_kernel_engine import PagedKernelEngine
     eng = PagedKernelEngine(max_batch_size=2, num_blocks=4)
     eng.submit("x", max_new_tokens=64)
     with pytest.raises(RuntimeError, match="can never fit"):
         eng.run()
+    ok = eng.submit("Hi.", max_new_tokens=2)
+    eng.run()
+    assert len(ok.output_ids) == 2
+
+
+@pytest.mark.parametrize("p", [32, 31])
+def test_max_new_tokens_one_on_a_block_boundary(p):
+    """One new token needs no decode step, so no block beyond the prompt's (round-2 review: the
+    extra decode step that max_new_tokens=1 used to run crashed on a full last block)."""
+    from paged_kernel_engine import PagedKernelEngine
+    eng = PagedKernelEngine(max_batch_size=2, num_blocks=2)
+    r = eng.submit("x", max_new_tokens=1)
+    r.prompt_ids = list(range(1000, 1000 + p))
+    eng.run()
+    assert len(r.output_ids) == 1 and eng.kv.allocator.num_free() == 2

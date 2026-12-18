@@ -284,6 +284,7 @@ class PagedKernelEngine:
             need = shared + n_seqs * (_blocks(p + r.max_new_tokens - 1) - shared)
             if need > budget:
                 if not self.running and not batch:
+                    self.waiting.pop(0)   # drop it, so the next run() isn't stuck behind it
                     raise RuntimeError(f"{n_seqs} x ({p} prompt + {r.max_new_tokens} new) tokens "
                                        "can never fit the KV pool")
                 break
@@ -325,7 +326,7 @@ class PagedKernelEngine:
                 # Greedy decoding: every sample of a prompt starts from the same first token.
                 seq.table, seq.last_token = table, first[i:i + 1]
                 seq.output_ids.append(tid)
-                if tid == EOS:
+                if tid == EOS or seq.max_new_tokens <= 1:
                     seq.finished = True
                     seq.table.free_all()
                     self.completed.append(seq)
