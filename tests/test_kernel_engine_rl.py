@@ -88,10 +88,13 @@ def test_sampler_draws_the_truncated_tempered_distribution():
     to the top-p nucleus and renormalized; tokens outside it never appear; the returned
     logprob is log_softmax(logits/T) at the drawn token."""
     from paged_kernel_engine import sample
-    logits = torch.tensor([2.0, 1.0, 0.5, 0.0, -1.0, -3.0])
+    sorted_logits = torch.tensor([2.0, 1.0, 0.5, 0.0, -1.0, -3.0])
     T, top_p, n = 0.7, 0.8, 20_000
-    p = torch.softmax(logits / T, -1)
-    nucleus = (p.cumsum(-1) - p) < top_p            # logits are sorted, so this is the nucleus
+    p = torch.softmax(sorted_logits / T, -1)
+    nucleus_sorted = (p.cumsum(-1) - p) < top_p
+    # shuffled into vocab order, so "the k most likely" and "the first k ids" differ
+    perm = torch.tensor([3, 5, 0, 4, 1, 2])
+    logits, p, nucleus = sorted_logits[perm], p[perm], nucleus_sorted[perm]
     want = torch.where(nucleus, p, 0) / p[nucleus].sum()
     ids, lp = sample(logits.expand(n, -1), _fake_reqs(n, T, top_p))
     freq = torch.bincount(ids, minlength=6).float() / n
@@ -99,6 +102,30 @@ def test_sampler_draws_the_truncated_tempered_distribution():
     assert (freq - want).abs().max() < 0.012, (freq, want)
     assert freq[~nucleus].sum() == 0
     assert torch.allclose(lp, torch.log_softmax(logits / T, -1)[ids])
+
+
+def test_full_distribution_rows_ignore_other_rows_top_p():
+    """A top_p=1 row's draws must not depend on whether another row in the batch uses top-p
+    (a nucleus pass applied to every row cut the fp32 tail of a broad distribution)."""
+    from paged_kernel_engine import sample
+    n, V = 500, 151_936
+    logits = torch.randn(V, generator=torch.Generator().manual_seed(2)) * 0.5   # broad: long tail
+    alone, _ = sample(logits.expand(n, -1), _fake_reqs(n, 1.0, 1.0, seed=3))
+    mixed_reqs = _fake_reqs(n, 1.0, 1.0, seed=3) + _fake_reqs(1, 1.0, 0.5, seed=99)
+    mixed, _ = sample(logits.expand(n + 1, -1), mixed_reqs)
+    assert torch.equal(alone, mixed[:n])
+
+
+def test_draw_at_the_top_of_the_cdf_stays_in_the_nucleus(monkeypatch):
+    """u * total can round up to total; the draw must still land on a token with mass, not on
+    the clamp to the last (padded, zero-mass) vocab id. u = 1.0 stands in for that rounding."""
+    import paged_kernel_engine as pke
+    real_rand = torch.rand
+    monkeypatch.setattr(pke.torch, "rand", lambda *a, **k: torch.ones(1, dtype=k.get("dtype", torch.float32)))
+    logits = torch.tensor([3.0, -5.0, 2.5, -6.0, -7.0])
+    ids, _ = pke.sample(logits[None], _fake_reqs(1, 1.0, 0.9))
+    monkeypatch.setattr(pke.torch, "rand", real_rand)
+    assert ids.item() in (0, 2), ids
 
 
 def test_sampler_greedy_rows_take_argmax_in_a_mixed_batch():

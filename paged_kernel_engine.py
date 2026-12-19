@@ -225,9 +225,13 @@ def sample(logits, reqs):
     temperature / top_p / generator. Returns ([R] long ids, [R] fp32 logprobs) on logits' device.
 
     The logprob is log_softmax(logits / T) at the chosen token in fp32, T=1 for greedy rows:
-    the quantity a policy-gradient trainer recomputes. Sampled rows draw one uniform each from
-    their own generator and invert the CDF (in vocab order) of their top-p-truncated distribution.
-    Greedy rows (temperature 0) take argmax of the raw logits, exactly as before sampling existed.
+    the quantity a policy-gradient trainer recomputes. With top_p < 1 it is the full tempered
+    distribution's logprob, not the nucleus's (the sampling probability is higher by 1/nucleus
+    mass), so a GRPO rollout samples with top_p = 1.
+    Sampled rows draw one float64 uniform each from their own generator and invert the CDF, in
+    vocab order, of their distribution (top-p rows: restricted to the nucleus; tokens tied with
+    its smallest probability are kept). Greedy rows (temperature 0) take argmax of the raw
+    logits, exactly as before sampling existed.
     """
     dev = logits.device
     temps = torch.tensor([r.temperature if r.temperature > 0 else 1.0 for r in reqs], device=dev)
@@ -237,20 +241,26 @@ def sample(logits, reqs):
     if sampled:
         rows = torch.tensor(sampled, device=dev)
         top_p = torch.tensor([reqs[i].top_p for i in sampled], device=dev)
-        u = torch.cat([torch.rand(1, generator=reqs[i].generator) for i in sampled]).to(dev)
-        probs = logp[rows].exp()
-        if (top_p < 1).any():
-            # The nucleus is the smallest set of most likely tokens whose mass reaches top_p (the
-            # top token always survives). The sort only finds its smallest probability.
-            sp = probs.sort(-1, descending=True).values
-            kept = ((sp.cumsum(-1) - sp) < top_p[:, None]).sum(-1, keepdim=True)
-            probs = probs * (probs >= sp.gather(1, kept - 1))
+        u = torch.cat([torch.rand(1, generator=reqs[i].generator, dtype=torch.float64) for i in sampled]).to(dev)
+        # float64: an fp32 CDF over 151,936 tokens can't resolve tokens below ~1e-7 of mass
+        probs = logp[rows].double().exp()
+        nucleus = top_p < 1
+        if nucleus.any():
+            # Only top-p rows: the nucleus is the smallest set of most likely tokens whose mass
+            # reaches top_p (the top token always survives). The sort only finds its smallest
+            # probability.
+            sub = probs[nucleus]
+            sp = sub.sort(-1, descending=True).values
+            kept = ((sp.cumsum(-1) - sp) < top_p[nucleus, None]).sum(-1, keepdim=True)
+            probs[nucleus] = sub * (sub >= sp.gather(1, kept - 1))
         # Invert the CDF in vocab order, not sorted order: then logit noise (bf16, batch shape)
         # moves each token's interval by the noise, while in sorted order two near-tied tokens
         # trading places would hand a draw to a different token.
         cdf = probs.cumsum(-1)
-        k = torch.searchsorted(cdf, (u * cdf[:, -1])[:, None], right=True).clamp_(max=cdf.shape[-1] - 1)
-        ids[rows] = k.squeeze(1)
+        k = torch.searchsorted(cdf, (u * cdf[:, -1])[:, None], right=True)
+        # u * total rounding up to total would run past the end; stop at the last token with mass
+        last = (probs > 0).long().cumsum(-1).argmax(-1, keepdim=True)
+        ids[rows] = torch.minimum(k, last).squeeze(1)
     return ids, logp.gather(1, ids[:, None]).squeeze(1)
 
 
