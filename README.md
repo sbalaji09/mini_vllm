@@ -26,6 +26,7 @@ triton 3.7.0, transformers 5.10.2.
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1) | Mean \|Δ\| 0.0126 nats vs a bf16 trainer, 0.0115 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.25% of tokens | [mismatch](bench/results/bench_mismatch_20261218T235435Z.json) |
+| GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine | Held-out accuracy (500 test problems, greedy): strict 0.322 → **0.752**, mostly format. Lenient (last number right) 0.698 → **0.758**: 62 problems fixed, 32 broken, McNemar z = 3.1. 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
 | Kernel numerics | fp32 max error ≤ 3.6e-7. bf16 within one bf16 ulp of fp32 math. Over 192 decode steps, the kernel engine's logit error vs fp32 equals HF bf16's own (max 1.09, top-1 99.48% for both) | [tests](bench/results/bench_tests_20261218T054417Z.json) |
 
 What changed from the previous version of this README: the 1.50× throughput claim holds on
@@ -301,6 +302,24 @@ the outlier: it comes from the prefill forward, and its mismatch is about 4× a 
 (0.048 vs 0.012 mean). The GRPO loss uses the engine's logprobs as the behaviour policy, so the
 clipped ratio absorbs this instead of assuming the two agree.
 
+**GRPO on GSM8K.** The engine is the rollout engine for a GRPO loop on one L4 (`grpo.py`,
+`bench/grpo_run.py`). Each step samples 8 answers for each of 32 train problems at T=1, scores
+them by exact match of the final `#### <number>` line, normalizes rewards within each group, and
+takes one AdamW step on a token-level clipped policy-gradient loss, no KL term. The policy is the
+model plus LoRA (rank 32 on every projection). Full fine-tuning with fp32 Adam state doesn't fit
+next to the engine. The CUDA graphs hold the weight tensors by address, so after each step the
+LoRA update is merged in place into those tensors (from a saved copy of the base weights, so
+small updates don't round away in bf16). The trainer's forward adds a term that is exactly zero
+in value and carries the LoRA gradient, so it computes logprobs with the very weights the engine
+sampled with. A GPU test checks that graphed logits after a merge equal eager ones and that the
+engine's samples track the merged weights ([tests](bench/results/bench_tests_20261218T235431Z.json)).
+Over 60 steps (64 GPU-minutes, about 49 s per step, peak 15 GB) held-out strict accuracy on 500
+fixed test problems went from 0.322 to 0.752 and lenient accuracy (last number in the answer)
+from 0.698 to 0.758 ([grpo](bench/results/bench_grpo_20261219T010259Z.json)). Most of the strict gain is the answer format: 45.6% of answers used
+it at step 0, 98.2% at step 60. The lenient gain is real but small. On the same 500 problems,
+62 went from wrong to right and 32 from right to wrong (McNemar z = 3.1). By step 50, 19 of 32
+groups gave all 8 samples the same reward, so most of the batch carried no gradient.
+
 ## Honest limitations
 
 - Sampled trajectories are reproducible for a fixed configuration only; a different batch
@@ -480,6 +499,36 @@ Source: [`bench/results/bench_rl_sharing_20261218T212357Z.json`](bench/results/b
 | paged_kernel_graphs_bp_min4 | 3445.8 ± 52.4 | 14.83 ± 0.23 | 19.04 ± 0.34 | 33.53 ± 0.51 | 34.53 ± 0.52 | 34.53 ± 0.52 | 10.32 ± 0.18 | 27.74 ± 0.47 | 6010 ± 0 |
 | paged_kernel_graphs_bp_min4_shared | 3700.2 ± 30.1 | 16.04 ± 0.13 | 16.71 ± 0.13 | 30.92 ± 0.25 | 31.93 ± 0.26 | 31.93 ± 0.26 | 8.62 ± 0.07 | 25.28 ± 0.18 | 5420 ± 0 |
 
+
+### GRPO on GSM8K
+
+Source: [`bench/results/bench_grpo_20261219T010259Z.json`](bench/results/bench_grpo_20261219T010259Z.json) · 60 steps × 32 GSM8K train prompts × 8 samples (T=1), max_new_tokens=512, LoRA r=32 α=32 on q/k/v/o/gate/up/down, AdamW lr=2e-05, clip 0.2, no KL, NVIDIA L4, git `63d262e`, 64 GPU-min. Eval: greedy on 500 fixed GSM8K test problems; strict = final line `#### <number>` and the number is right, lenient = last number in the answer is right.
+
+| step | strict acc | lenient acc | format rate | mean answer tokens | hit cap |
+|---|---|---|---|---|---|
+| 0 | 0.322 | 0.698 | 0.456 | 185 | 1 |
+| 10 | 0.690 | 0.712 | 0.966 | 208 | 4 |
+| 20 | 0.716 | 0.716 | 0.984 | 202 | 5 |
+| 30 | 0.720 | 0.720 | 0.990 | 218 | 4 |
+| 40 | 0.742 | 0.742 | 0.992 | 221 | 3 |
+| 50 | 0.742 | 0.746 | 0.984 | 234 | 4 |
+| 60 | 0.752 | 0.758 | 0.982 | 213 | 4 |
+
+Strict, step 0 to 60 on the same problems: 227 wrong became right, 12 right became wrong (McNemar z = 13.9).  
+Lenient, step 0 to 60 on the same problems: 62 wrong became right, 32 right became wrong (McNemar z = 3.1).  
+
+| steps | train reward | groups with one reward | answer tokens | engine−trainer mean \|Δlogp\| | tokens clipped | grad norm | rollout s | train s | peak GPU GB |
+|---|---|---|---|---|---|---|---|---|---|
+| 0–5 | 0.429 | 4.7/32 | 167 | 0.0110 | 0.23% | 0.102 | 19.0 | 33.5 | 14.4 |
+| 6–11 | 0.613 | 5.0/32 | 177 | 0.0102 | 0.21% | 0.097 | 20.0 | 35.2 | 14.4 |
+| 12–17 | 0.691 | 9.8/32 | 177 | 0.0098 | 0.20% | 0.101 | 19.8 | 29.5 | 14.5 |
+| 18–23 | 0.727 | 11.5/32 | 192 | 0.0088 | 0.25% | 0.098 | 20.3 | 30.2 | 14.4 |
+| 24–29 | 0.760 | 14.8/32 | 212 | 0.0080 | 0.29% | 0.102 | 21.7 | 27.0 | 14.5 |
+| 30–35 | 0.803 | 16.0/32 | 209 | 0.0070 | 0.28% | 0.099 | 21.5 | 25.2 | 14.4 |
+| 36–41 | 0.814 | 14.3/32 | 206 | 0.0070 | 0.29% | 0.102 | 21.7 | 27.1 | 15.0 |
+| 42–47 | 0.829 | 18.3/32 | 224 | 0.0075 | 0.31% | 0.107 | 22.7 | 22.7 | 14.5 |
+| 48–53 | 0.822 | 19.5/32 | 218 | 0.0068 | 0.33% | 0.110 | 22.9 | 20.9 | 14.5 |
+| 54–59 | 0.842 | 18.0/32 | 209 | 0.0068 | 0.39% | 0.114 | 21.6 | 22.3 | 14.4 |
 
 ### Engine vs trainer logprob mismatch
 
