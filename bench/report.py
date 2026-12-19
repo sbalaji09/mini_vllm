@@ -237,6 +237,16 @@ def grpo_section(path, doc):
     for e in evals:
         lines.append(f"| {e['step']} | {e['strict_acc']:.3f} | {e['lenient_acc']:.3f} | {e['format_rate']:.3f} | "
                      f"{e['mean_output_tokens']:.0f} | {e['hit_cap']} |")
+    first, last = evals[0], evals[-1]
+    if "records" in first and "records" in last:
+        before = {r["id"]: r for r in first["records"]}
+        lines.append("")
+        for key in ("strict", "lenient"):
+            fixed = sum(1 for r in last["records"] if r[key] and not before[r["id"]][key])
+            broke = sum(1 for r in last["records"] if not r[key] and before[r["id"]][key])
+            z = (fixed - broke) / (fixed + broke) ** 0.5 if fixed + broke else 0.0
+            lines.append(f"{key.capitalize()}, step {first['step']} to {last['step']} on the same problems: {fixed} "
+                         f"wrong became right, {broke} right became wrong (McNemar z = {z:.1f}).  ")
     lines += ["", "| steps | train reward | groups with one reward | answer tokens | engine−trainer mean \\|Δlogp\\| | "
               "tokens clipped | grad norm | rollout s | train s | peak GPU GB |", "|---|---|---|---|---|---|---|---|---|---|"]
     k = max(1, len(log) // 10)
