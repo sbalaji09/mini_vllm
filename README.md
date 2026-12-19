@@ -317,8 +317,8 @@ Over 60 steps (64 GPU-minutes, about 49 s per step, peak 15 GB) held-out strict 
 fixed test problems went from 0.322 to 0.752 and lenient accuracy (last number in the answer)
 from 0.698 to 0.758 ([grpo](bench/results/bench_grpo_20261219T010259Z.json)). Most of the strict gain is the answer format: 45.6% of answers used
 it at step 0, 98.2% at step 60. The lenient gain is real but small. On the same 500 problems,
-62 went from wrong to right and 32 from right to wrong (McNemar z = 3.1). By step 50, 19 of 32
-groups gave all 8 samples the same reward, so most of the batch carried no gradient.
+62 went from wrong to right and 32 from right to wrong (McNemar z = 3.1). Over steps 48 to 59 about 19 of 32
+groups per step gave all 8 samples the same reward, so most of the batch carried no gradient.
 
 ## Honest limitations
 
