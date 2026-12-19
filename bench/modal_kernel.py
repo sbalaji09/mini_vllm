@@ -5,16 +5,17 @@ Run:  modal run bench/modal_kernel.py
 Each ladder step adds a check here; K0 = the row-softmax warm-up that proves the
 Triton toolchain + Modal loop work before we write the hard attention kernel.
 """
+import os
+
 import modal
 
 app = modal.App("mini-vllm-kernel")
 
-# torch on Linux+CUDA bundles triton; pin transformers off (not needed for the
-# standalone kernel). triton listed explicitly to be safe.
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .pip_install("torch", "triton")
-    .add_local_file("paged_attention.py", "/root/paged_attention.py")
+    .pip_install_from_pyproject(os.path.join(ROOT, "pyproject.toml"))
+    .add_local_file(os.path.join(ROOT, "paged_attention.py"), "/root/paged_attention.py")
 )
 
 

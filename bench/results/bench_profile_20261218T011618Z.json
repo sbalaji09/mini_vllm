@@ -1,0 +1,251 @@
+{
+ "name": "bench_profile",
+ "written_utc": "20261218T011618Z",
+ "git": {
+  "sha": "958983952b29506e978c4d03bdabb45f7ccab4cd",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "profile",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6"
+ },
+ "container_s": 522.5846672058105,
+ "profile": {
+  "config": {
+   "B": 32,
+   "workload": "dolly15k",
+   "dtype": "bfloat16"
+  },
+  "method": "host ms = exclusive Python-frame time per category from the profiler call tree; scaled column = each category's share applied to the unprofiled median",
+  "decode_step": {
+   "rows": 32,
+   "unprofiled_step": {
+    "median_ms": 77.738,
+    "min_ms": 75.819,
+    "max_ms": 82.718,
+    "iters": 30
+   },
+   "profiled": {
+    "root_ms": 178.563,
+    "host_ms_exclusive": {
+     "decode_logits inline: per-row K/V scatter loop, residual adds, reshapes": 102.156,
+     "model compute, host side (projections, RoPE, norms, MLP, lm_head)": 55.214,
+     "triton attention kernel (launch path)": 5.552,
+     "step bookkeeping (cat, argmax, append_token, Python loop)": 5.519,
+     "block-table construction": 3.755,
+     "profiler instrumentation": 2.913,
+     ".item() syncs": 1.827,
+     "step metadata (positions, seq_lens tensors)": 1.241,
+     "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": 0.386
+    },
+    "gpu_kernel_ms": {
+     "model compute, host side (projections, RoPE, norms, MLP, lm_head)": 16.026,
+     "decode_logits inline: per-row K/V scatter loop, residual adds, reshapes": 3.022,
+     "triton attention kernel (launch path)": 2.755,
+     "step bookkeeping (cat, argmax, append_token, Python loop)": 0.054,
+     "block-table construction": 0.001
+    },
+    "gpu_busy_ms": 21.858,
+    "kernels": 2962,
+    "top_aten_ops_by_category": {
+     "step bookkeeping (cat, argmax, append_token, Python loop)": {
+      "aten::as_strided": 64,
+      "aten::select": 32,
+      "aten::slice": 32,
+      "aten::cat": 1
+     },
+     "step metadata (positions, seq_lens tensors)": {
+      "aten::empty": 2,
+      "aten::to": 2,
+      "aten::_to_copy": 2,
+      "aten::empty_strided": 2
+     },
+     "block-table construction": {
+      "aten::copy_": 64,
+      "aten::as_strided": 63,
+      "aten::empty": 33,
+      "aten::to": 32
+     },
+     "model compute, host side (projections, RoPE, norms, MLP, lm_head)": {
+      "aten::as_strided": 375,
+      "aten::view": 284,
+      "aten::mul": 256,
+      "aten::transpose": 198
+     },
+     "decode_logits inline: per-row K/V scatter loop, residual adds, reshapes": {
+      "aten::as_strided": 7281,
+      "aten::select": 7197,
+      "aten::copy_": 1792,
+      "aten::view": 112
+     },
+     "triton attention kernel (launch path)": {
+      "aten::empty_like": 28,
+      "aten::empty_strided": 28
+     },
+     ".item() syncs": {
+      "aten::item": 32,
+      "aten::_local_scalar_dense": 32
+     }
+    }
+   },
+   "host_ms_scaled_to_unprofiled": {
+    "decode_logits inline: per-row K/V scatter loop, residual adds, reshapes": 44.47,
+    "model compute, host side (projections, RoPE, norms, MLP, lm_head)": 24.04,
+    "triton attention kernel (launch path)": 2.42,
+    "step bookkeeping (cat, argmax, append_token, Python loop)": 2.4,
+    "block-table construction": 1.63,
+    ".item() syncs": 0.8,
+    "step metadata (positions, seq_lens tensors)": 0.54,
+    "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": 0.17
+   }
+  },
+  "scheduler_decode_step_same_batch": {
+   "median_ms": 55.4,
+   "min_ms": 54.375,
+   "max_ms": 60.007,
+   "iters": 30
+  },
+  "prefill": {
+   "median_prompt": {
+    "prompt_tokens": 46,
+    "unprofiled_admit": {
+     "median_ms": 125.442,
+     "min_ms": 124.873,
+     "max_ms": 126.999,
+     "iters": 10
+    },
+    "profiled": {
+     "root_ms": 248.723,
+     "host_ms_exclusive": {
+      "python scatter (prefill: scatter_prompt)": 161.58,
+      "HF prefill forward (model(...))": 81.382,
+      "admit bookkeeping (argmax, list appends)": 3.348,
+      "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": 1.528,
+      "profiler instrumentation": 0.768,
+      ".item() syncs": 0.117
+     },
+     "gpu_kernel_ms": {
+      "HF prefill forward (model(...))": 17.54,
+      "python scatter (prefill: scatter_prompt)": 4.922,
+      "admit bookkeeping (argmax, list appends)": 0.008
+     },
+     "gpu_busy_ms": 22.47,
+     "kernels": 3894,
+     "top_aten_ops_by_category": {
+      "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": {
+       "aten::empty": 2,
+       "aten::to": 2,
+       "aten::lift_fresh": 2,
+       "aten::detach_": 2
+      },
+      "admit bookkeeping (argmax, list appends)": {
+       "aten::select": 3,
+       "aten::as_strided": 3,
+       "aten::to": 1,
+       "aten::_to_copy": 1
+      },
+      "HF prefill forward (model(...))": {
+       "aten::as_strided": 600,
+       "aten::transpose": 422,
+       "aten::view": 398,
+       "aten::mul": 256
+      },
+      "python scatter (prefill: scatter_prompt)": {
+       "aten::select": 12880,
+       "aten::as_strided": 12880,
+       "aten::copy_": 2576,
+       "aten::stack": 92
+      },
+      ".item() syncs": {
+       "aten::item": 2,
+       "aten::_local_scalar_dense": 2
+      }
+     }
+    },
+    "host_ms_scaled_to_unprofiled": {
+     "python scatter (prefill: scatter_prompt)": 81.49,
+     "HF prefill forward (model(...))": 41.04,
+     "admit bookkeeping (argmax, list appends)": 1.69,
+     "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": 0.77,
+     ".item() syncs": 0.06
+    }
+   },
+   "longest_prompt": {
+    "prompt_tokens": 583,
+    "unprofiled_admit": {
+     "median_ms": 1047.844,
+     "min_ms": 1044.699,
+     "max_ms": 1473.888,
+     "iters": 10
+    },
+    "profiled": {
+     "root_ms": 2317.176,
+     "host_ms_exclusive": {
+      "python scatter (prefill: scatter_prompt)": 2189.092,
+      "HF prefill forward (model(...))": 117.143,
+      "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": 7.017,
+      "admit bookkeeping (argmax, list appends)": 2.553,
+      "profiler instrumentation": 1.261,
+      ".item() syncs": 0.109
+     },
+     "gpu_kernel_ms": {
+      "python scatter (prefill: scatter_prompt)": 62.408,
+      "HF prefill forward (model(...))": 37.294,
+      "admit bookkeeping (argmax, list appends)": 0.008
+     },
+     "gpu_busy_ms": 99.71,
+     "kernels": 34956,
+     "top_aten_ops_by_category": {
+      "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": {
+       "aten::empty": 2,
+       "aten::to": 2,
+       "aten::lift_fresh": 2,
+       "aten::detach_": 2
+      },
+      "admit bookkeeping (argmax, list appends)": {
+       "aten::select": 3,
+       "aten::as_strided": 3,
+       "aten::to": 1,
+       "aten::_to_copy": 1
+      },
+      "HF prefill forward (model(...))": {
+       "aten::as_strided": 600,
+       "aten::transpose": 422,
+       "aten::view": 398,
+       "aten::mul": 256
+      },
+      "python scatter (prefill: scatter_prompt)": {
+       "aten::select": 163240,
+       "aten::as_strided": 163240,
+       "aten::copy_": 32648,
+       "aten::stack": 1166
+      },
+      ".item() syncs": {
+       "aten::item": 2,
+       "aten::_local_scalar_dense": 2
+      }
+     }
+    },
+    "host_ms_scaled_to_unprofiled": {
+     "python scatter (prefill: scatter_prompt)": 989.92,
+     "HF prefill forward (model(...))": 52.97,
+     "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": 3.17,
+     "admit bookkeeping (argmax, list appends)": 1.15,
+     ".item() syncs": 0.05
+    }
+   }
+  }
+ },
+ "local_wall_s": 529.9110488891602
+}

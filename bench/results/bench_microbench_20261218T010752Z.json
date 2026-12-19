@@ -1,0 +1,102 @@
+{
+ "name": "bench_microbench",
+ "written_utc": "20261218T010752Z",
+ "git": {
+  "sha": "958983952b29506e978c4d03bdabb45f7ccab4cd",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "microbench",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6"
+ },
+ "container_s": 19.557106018066406,
+ "microbench": {
+  "config": {
+   "R": 64,
+   "n_q_heads": 12,
+   "n_kv_heads": 2,
+   "head_dim": 128,
+   "max_len": 512,
+   "seq_len_seed": 1,
+   "block_size": 16
+  },
+  "results": {
+   "float32": {
+    "kernel": {
+     "median_ms": 0.15906866000001685,
+     "min_ms": 0.15731030000001311,
+     "max_ms": 0.1701441400000192,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "gather_attend": {
+     "median_ms": 15.933792800000006,
+     "min_ms": 15.773194259999991,
+     "max_ms": 16.18578037999999,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "sdpa_contiguous_enable_gqa": {
+     "median_ms": 5.294032840000007,
+     "min_ms": 5.289249560000009,
+     "max_ms": 5.298235580000004,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "sdpa_contiguous_kv_expanded": {
+     "median_ms": 1.6814390200000062,
+     "min_ms": 1.660493439999975,
+     "max_ms": 1.7146613000000244,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "speedup_vs_gather_attend": 100.16927784516648,
+    "speedup_vs_best_sdpa_contiguous": 10.570523571392556
+   },
+   "bfloat16": {
+    "kernel": {
+     "median_ms": 0.2207590600000131,
+     "min_ms": 0.22061748000002268,
+     "max_ms": 0.2229176000000166,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "gather_attend": {
+     "median_ms": 13.815308819999998,
+     "min_ms": 13.687992800000046,
+     "max_ms": 14.961635459999982,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "sdpa_contiguous_enable_gqa": {
+     "median_ms": 5.722045639999962,
+     "min_ms": 5.720013179999981,
+     "max_ms": 5.726113159999997,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "sdpa_contiguous_kv_expanded": {
+     "median_ms": 0.7998008199999873,
+     "min_ms": 0.7961899599999356,
+     "max_ms": 0.8007863800000337,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "speedup_vs_gather_attend": 62.58093697263966,
+    "speedup_vs_best_sdpa_contiguous": 3.6229580792740275
+   }
+  }
+ },
+ "local_wall_s": 23.74800705909729
+}

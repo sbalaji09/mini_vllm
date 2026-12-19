@@ -14,6 +14,8 @@ class BlockAllocator:
         self.free_list = []
         for i in range(num_blocks):
             self.free_list.append(i)
+        # how many block tables hold each block; a block is free exactly when this is 0
+        self.refcount = [0] * num_blocks
 
     # returns how many physical blocks are currently free
     def num_free(self) -> int:
@@ -24,14 +26,23 @@ class BlockAllocator:
     def allocate(self) -> int:
         if len(self.free_list) == 0:
             return None
-        
-        return self.free_list.pop(0)
-    
-    # adds the given block_ids to the free pool
+        block = self.free_list.pop(0)
+        self.refcount[block] = 1
+        return block
+
+    # another table now also holds these blocks (prompt sharing)
+    def share(self, block_ids):
+        for b in block_ids:
+            assert self.refcount[b] > 0, f"sharing free block {b}"
+            self.refcount[b] += 1
+
+    # drops one reference to each block; a block returns to the pool when nobody holds it
     def free(self, block_ids):
-        # TODO (yours): return a list of physical block ids to the free pool.
-        for id in block_ids:
-            self.free_list.append(id)
+        for b in block_ids:
+            assert self.refcount[b] > 0, f"double free of block {b}"
+            self.refcount[b] -= 1
+            if self.refcount[b] == 0:
+                self.free_list.append(b)
 
 # represents an ordered list of physical block ids where it maps a sequence's logical to physical map
 class BlockTable:
@@ -52,6 +63,17 @@ class BlockTable:
         self.length += 1
         return True
 
+    # accounts for n new tokens at once. All-or-nothing: if the pool can't supply every
+    # block needed, nothing is allocated and the table is unchanged.
+    def reserve(self, n: int) -> bool:
+        needed = -(-(self.length + n) // BLOCK_SIZE) - len(self.block_ids)
+        if needed > self.allocator.num_free():
+            return False
+        for _ in range(needed):
+            self.block_ids.append(self.allocator.allocate())
+        self.length += n
+        return True
+
     # translates a logical token position to its physical storage in the cache
     def physical(self, logical_pos: int):
         block_id = self.block_ids[logical_pos // BLOCK_SIZE]
@@ -67,6 +89,14 @@ class BlockTable:
         self.allocator.free(self.block_ids)
         self.block_ids = []
         self.length = 0
+
+# (block, offset) of each row's last token, computed on the block tables' device with no
+# per-row Python. block_tables: [R, max_blocks] int, seq_lens: [R] int (lengths include
+# the token being written).
+def last_token_slots(block_tables, seq_lens):
+    pos = seq_lens.long() - 1
+    rows = torch.arange(pos.shape[0], device=pos.device)
+    return block_tables[rows, pos // BLOCK_SIZE].long(), pos % BLOCK_SIZE
 
 # physical KV storage as fixed blocks
 class PagedKVCache:
@@ -101,6 +131,68 @@ class PagedKVCache:
         for l in range(self.n_layers):
             self.k_pool[l][block_id, :, offset, :] = k[l]
             self.v_pool[l][block_id, :, offset, :] = v[l]
+        return True
+
+    # n new tables for sequences that continue from `table` (n samples of one prompt). They
+    # share its full blocks by reference; each gets a private copy of the partial last block.
+    # Tokens are only ever written to a table's last block, so a shared block is never
+    # written and no copy-on-write fault path is needed. Returns None, touching nothing, if
+    # the pool can't supply the tail copies.
+    def fork(self, table, n):
+        n_full, tail = divmod(table.length, BLOCK_SIZE)
+        if tail and n > self.allocator.num_free():
+            return None
+        children = []
+        for _ in range(n):
+            child = BlockTable(self.allocator)
+            child.block_ids = table.block_ids[:n_full]
+            self.allocator.share(child.block_ids)
+            if tail:
+                child.block_ids.append(self.allocator.allocate())
+            child.length = table.length
+            children.append(child)
+        if tail:
+            src = table.block_ids[n_full]
+            dst = torch.tensor([c.block_ids[-1] for c in children], device=self.k_pool[0].device)
+            for l in range(self.n_layers):
+                # clone: the source block is a view of the tensor being written
+                self.k_pool[l][dst] = self.k_pool[l][src].clone()
+                self.v_pool[l][dst] = self.v_pool[l][src].clone()
+        return children
+
+    # writes a whole prompt's K/V (every layer) into the pool with one indexed write per
+    # layer, instead of one copy per token per layer. Returns False, touching nothing,
+    # if the pool can't hold the prompt.
+    def write_prompt(self, table, prompt_cache) -> bool:
+        return self.write_prompts([table], prompt_cache, [prompt_cache.layers[0].keys.shape[-2]])
+
+    # writes a batch of prompts from one left-padded prefill: row i's real tokens are the last
+    # lengths[i] positions of prompt_cache's [B, H, L, D] tensors. One gather and one indexed
+    # write per layer for the whole batch. All-or-nothing: if any table can't reserve its
+    # blocks, every reservation made here is undone and nothing is written.
+    def write_prompts(self, tables, prompt_cache, lengths) -> bool:
+        before = [(len(t.block_ids), t.length) for t in tables]
+        for i, (t, p) in enumerate(zip(tables, lengths)):
+            if not t.reserve(p):
+                for u, (n_blocks, length) in zip(tables[:i], before):
+                    self.allocator.free(u.block_ids[n_blocks:])
+                    del u.block_ids[n_blocks:]
+                    u.length = length
+                return False
+        L = prompt_cache.layers[0].keys.shape[-2]
+        rows, src, blk, off = [], [], [], []
+        for i, (t, p, (_, start)) in enumerate(zip(tables, lengths, before)):
+            dst = torch.arange(start, start + p)
+            rows.append(torch.full((p,), i))
+            src.append(torch.arange(L - p, L))
+            blk.append(torch.tensor(t.block_ids)[dst // BLOCK_SIZE])
+            off.append(dst % BLOCK_SIZE)
+        dev = self.k_pool[0].device
+        rows, src, blk, off = (torch.cat(x).to(dev) for x in (rows, src, blk, off))
+        for l in range(self.n_layers):
+            # Index tensors around a slice put the indexed dim first: both sides are [N, H, D].
+            self.k_pool[l][blk, :, off, :] = prompt_cache.layers[l].keys[rows, :, src, :]
+            self.v_pool[l][blk, :, off, :] = prompt_cache.layers[l].values[rows, :, src, :]
         return True
 
     # rebuilds contiguous left-padded KV tensors from paged storage

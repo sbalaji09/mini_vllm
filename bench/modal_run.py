@@ -1,83 +1,130 @@
 """
-Run the Phase 1 HEADLINE benchmark (bench/ab_benchmark.py) on a Modal L4 GPU.
+Run the benchmark on a Modal L4 and write bench/results/<job>_<timestamp>.json locally.
 
-This is the experiment the whole project is built to run: does continuous
-batching actually sustain higher throughput than static batching? On CPU it
-LOST (~0.8x) because CPU is compute-bound. The L4 is the memory-bound regime
-where decode reloads the weights from HBM every step regardless of batch size,
-so batching amortizes that load -- and the thesis should finally hold.
+    modal run bench/modal_run.py --job smoke     # small; estimates per-engine cost
+    modal run bench/modal_run.py --job legacy    # the README's old config: n=100, B=16, cap=128
+    modal run bench/modal_run.py --job closed    # N=1000 real prompts, all at t=0
+    modal run bench/modal_run.py --job open      # N per rate, Poisson arrivals, rate sweep
+    modal run bench/modal_run.py --job profile   # torch.profiler breakdown of paged_kernel
+    modal run bench/modal_run.py --job tests     # pytest -m gpu (kernels, kernel engine)
+    modal run bench/modal_run.py --job microbench  # Triton kernel vs gather+attend vs SDPA
 
-Prereqs (local, one-time):
-    pip install modal
-    modal token new
-
-Run (from the repo root):
-    modal run bench/modal_run.py
-    modal run bench/modal_run.py --n 200 --b 32 --cap 128
+Non-smoke jobs refuse to run from a dirty tree, so every committed JSON maps to one commit.
 """
+import os, sys, time
+
 import modal
 
-app = modal.App("mini-vllm-bench")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bench"))
 
-# Image: CUDA torch (default PyPI wheel) + transformers pinned to match local,
-# since the engine depends on the 5.x DynamicCache API (cache.layers[i].keys).
-# The three add_local_* lines ship your source into the container at /root.
+app = modal.App("mini-vllm-bench")
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .pip_install("torch", "transformers==5.10.2")
-    .add_local_file("engine.py", "/root/engine.py")
-    .add_local_file("scheduler.py", "/root/scheduler.py")
-    .add_local_file("kv_cache.py", "/root/kv_cache.py")
-    .add_local_file("paged_engine.py", "/root/paged_engine.py")
-    .add_local_dir("bench", "/root/bench")
+    .pip_install_from_pyproject(os.path.join(ROOT, "pyproject.toml"), optional_dependencies=["test"])
+    .add_local_dir(ROOT, "/root/mini_vllm",
+                   ignore=[".venv", ".git", "**/__pycache__", "bench/results", ".pytest_cache"])
 )
-
-# Persist the HF model download (~3GB) across runs so we fetch it only once.
 hf_cache = modal.Volume.from_name("mini-vllm-hf-cache", create_if_missing=True)
 
+# paged_kernel_graphs_bp_min8 lost to min4 in bench_smoke_prefill_20261218T070826Z.json
+# (fewer, bigger prefills, but more decode steps with idle slots), so full runs use min4.
+ALL = ("static", "continuous", "paged_gather", "paged_kernel", "paged_kernel_graphs",
+       "paged_kernel_graphs_bp", "paged_kernel_graphs_bp_min4")
+PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
+                    "paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min8")
+# Sizes come from the smoke run's measured speeds, to stay inside a ~2 GPU-hour budget.
+# paged_gather is left out of the N=1000 run: at ~85 tok/s one rep alone costs ~16 GPU-min,
+# and its README claim was made on the legacy config, which runs it 3 times.
+JOBS = {
+    "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL, reps=3)],
+    "closed": [dict(workload="dolly15k", n=1000, B=32, cap=128,
+                    engines=("static", "continuous", "paged_kernel_graphs", "paged_kernel_graphs_bp",
+                             "paged_kernel_graphs_bp_min4"), reps=3)],
+    # Does waiting for free slots (min_admit) cost TTFT under load? Rates straddle the graph
+    # engine's closed-loop capacity (about 10 req/s).
+    "open_kernel": [dict(workload="dolly15k", n=200, B=32, cap=128,
+                         engines=("paged_kernel_graphs", "paged_kernel_graphs_bp_min4"),
+                         reps=3, rates=(3.0, 6.0, 9.0, 12.0))],
+    # Rates straddle capacity (closed loop, B=32, bench_closed_20261218T013937Z.json): static
+    # 3.53 req/s, continuous 4.52 req/s.
+    # N=200 per rate x 3 reps keeps the sweep near 34 GPU-min; above capacity the queue grows
+    # for the whole run, so P99 there depends on N and is reported as overload, not a steady state.
+    "open": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=("static", "continuous"),
+                  reps=3, rates=(1.5, 3.0, 4.5, 6.0))],
+    # Decode at B=32 is near GPU-bound, so B is the next lever. static is left out above
+    # B=32: its prefill builds full [B, L, vocab] logits, about 19 GB at B=64 on dolly15k.
+    "batch_sweep": [dict(workload="dolly15k", n=1000, B=b, cap=128,
+                         engines=("continuous", "paged_kernel_graphs_bp_min4"), reps=3)
+                    for b in (32, 64, 128)],
+    "smoke_batch": [dict(workload="dolly15k", n=200, B=128, cap=128,
+                         engines=("continuous", "paged_kernel_graphs_bp_min4"), reps=1)],
+    # GRPO-shaped rollout: 64 GSM8K prompts x 8 samples at B=128. Same engine either way;
+    # _shared submits each prompt's 8 samples as one group (one prefill, shared prompt blocks).
+    # Decoding is greedy, so a group's samples are identical: the decode work matches between
+    # the two engines, and only prefill and KV memory differ.
+    "rl_sharing": [dict(workload="gsm8k_test", n=64, group_size=8, B=128, cap=256,
+                        engines=("paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min4_shared"),
+                        reps=3)],
+    "smoke_sharing": [dict(workload="gsm8k_test", n=16, group_size=8, B=64, cap=64,
+                           engines=("paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min4_shared"),
+                           reps=1)],
+    "smoke_prefill": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=PREFILL_VARIANTS, reps=1)],
+    "smoke": [
+        dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),
+        dict(workload="dolly15k", n=64, B=32, cap=256, engines=("continuous",), reps=1),
+        dict(workload="dolly15k", n=32, B=16, cap=128,
+             engines=("static", "continuous", "paged_gather", "paged_kernel"), reps=1),
+        dict(workload="dolly15k", n=64, B=32, cap=128,
+             engines=("static", "continuous", "paged_gather", "paged_kernel"), reps=1),
+    ],
+}
 
-@app.function(
-    gpu="L4",
-    image=image,
-    volumes={"/root/.cache/huggingface": hf_cache},
-    timeout=1800,
-)
-def run_bench(n: int, b: int, cap: int):
-    import sys, torch
-    sys.path.insert(0, "/root/bench")   # ab_benchmark self-adds /root for engine/scheduler
-    import ab_benchmark as ab
 
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "n/a"
-    print(f"device={dev}  gpu={gpu}")
-
-    prompts = [ab.WORKLOAD[i % len(ab.WORKLOAD)] for i in range(n)]
-
-    # warmup: run one small batch so CUDA init / kernel autotune isn't charged
-    # to the first measured run.
-    ab.bench_continuous(prompts[:b], b, 8)
-
-    stat = ab.bench_chunked_static(prompts, b, cap)
-    cont = ab.bench_continuous(prompts, b, cap)
-    paged = ab.bench_paged(prompts, b, cap, num_blocks=max(512, b * 16))
-
-    print(f"\nworkload={n} reqs, capacity B={b}, max_new_tokens={cap}\n")
-    ab.print_row(stat)
-    ab.print_row(cont)
-    ab.print_row(paged)
-    ab.print_breakdown(cont)
-    if cont["throughput_tok_s"] and stat["throughput_tok_s"]:
-        print(f"\ncontinuous / static throughput = "
-              f"{cont['throughput_tok_s'] / stat['throughput_tok_s']:.2f}x")
-    if cont["throughput_tok_s"] and paged["throughput_tok_s"]:
-        print(f"paged per-op cost: continuous / paged = "
-              f"{cont['throughput_tok_s'] / paged['throughput_tok_s']:.2f}x slower "
-              f"(the per-step gather; a CUDA kernel would remove it)")
-
-    hf_cache.commit()   # persist the downloaded weights for next run
-    return {"static": stat, "continuous": cont, "paged": paged}
+@app.function(gpu="L4", image=image, volumes={"/root/.cache/huggingface": hf_cache}, timeout=4 * 3600)
+def run_job(job: str, specs: list):
+    t_start = time.time()
+    sys.path.insert(0, "/root/mini_vllm")
+    sys.path.insert(0, "/root/mini_vllm/bench")
+    from results_io import env_info
+    if job == "profile":
+        import profile_kernel_engine
+        payload = {"profile": profile_kernel_engine.run()}
+    elif job == "microbench":
+        import kernel_microbench
+        payload = {"microbench": kernel_microbench.run()}
+    elif job == "tests":
+        import json, subprocess
+        proc = subprocess.run(["python", "-m", "pytest", "-m", "gpu", "-rA", "-p", "no:cacheprovider"],
+                              cwd="/root/mini_vllm", capture_output=True, text=True,
+                              env={**os.environ, "MINIVLLM_TEST_JSON": "/tmp/tests.json"})
+        with open("/tmp/tests.json") as f:
+            payload = {"pytest": json.load(f), "pytest_output_tail": proc.stdout[-8000:] + proc.stderr[-4000:]}
+    else:
+        import ab_benchmark as ab
+        payload = {"benches": [ab.bench(**spec) for spec in specs]}
+    hf_cache.commit()
+    return {"job": job, "env": env_info(), "container_s": time.time() - t_start, **payload}
 
 
 @app.local_entrypoint()
-def main(n: int = 100, b: int = 16, cap: int = 128):
-    run_bench.remote(n, b, cap)
+def main(job: str = "smoke"):
+    from results_io import git_info, write_result
+    git = git_info()
+    if job not in JOBS and job not in ("profile", "microbench", "tests"):
+        raise SystemExit(f"unknown job {job!r}")
+    if not job.startswith("smoke") and git["dirty"]:
+        raise SystemExit(f"refusing a non-smoke run from a dirty tree: {git['dirty_files']}")
+    t = time.time()
+    out = run_job.remote(job, JOBS.get(job, []))
+    out["local_wall_s"] = time.time() - t
+    traces = out.get("profile", {}).pop("traces_gz_b64", {})
+    if traces:
+        from profile_kernel_engine import attach_attribution
+        attach_attribution(out["profile"], traces)
+    path = write_result(f"bench_{job}", out, git=git)
+    import base64
+    for label, b64 in traces.items():
+        with open(path.replace(".json", f".{label}.trace.json.gz"), "wb") as f:
+            f.write(base64.b64decode(b64))
+    print(f"wrote {path} (container {out['container_s'] / 60:.1f} GPU-min)")

@@ -1,0 +1,88 @@
+{
+ "name": "bench_microbench",
+ "written_utc": "20261218T010416Z",
+ "git": {
+  "sha": "0ae5a57f8273b2cf29827b39fdaaa7349c721c3c",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "microbench",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6"
+ },
+ "container_s": 18.582927465438843,
+ "microbench": {
+  "config": {
+   "R": 64,
+   "n_q_heads": 12,
+   "n_kv_heads": 2,
+   "head_dim": 128,
+   "max_len": 512,
+   "seq_len_seed": 1,
+   "block_size": 16
+  },
+  "results": {
+   "float32": {
+    "kernel": {
+     "median_ms": 0.16034528000002268,
+     "min_ms": 0.1597457000000091,
+     "max_ms": 0.17862256000000798,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "gather_attend": {
+     "median_ms": 16.360606339999997,
+     "min_ms": 16.299621160000015,
+     "max_ms": 16.727921499999994,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "sdpa_contiguous": {
+     "median_ms": 5.3056726199999815,
+     "min_ms": 5.29799606000001,
+     "max_ms": 5.35369106000001,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "speedup_vs_gather_attend": 102.03360111378197,
+    "speedup_vs_sdpa_contiguous": 33.08904771003694
+   },
+   "bfloat16": {
+    "kernel": {
+     "median_ms": 0.2213668999999996,
+     "min_ms": 0.21956798000001498,
+     "max_ms": 0.22426316000000668,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "gather_attend": {
+     "median_ms": 13.599867840000002,
+     "min_ms": 13.420354040000007,
+     "max_ms": 14.560350039999967,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "sdpa_contiguous": {
+     "median_ms": 5.724160339999997,
+     "min_ms": 5.714586659999981,
+     "max_ms": 5.731036880000033,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "speedup_vs_gather_attend": 61.4358688674776,
+    "speedup_vs_sdpa_contiguous": 25.858248636087907
+   }
+  }
+ },
+ "local_wall_s": 22.89475107192993
+}

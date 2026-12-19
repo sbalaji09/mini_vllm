@@ -1,0 +1,76 @@
+{
+ "name": "tests_cpu",
+ "written_utc": "20261218T010100Z",
+ "git": {
+  "sha": "b8144ceee2c23dcd15cdac278a7e8cf68b52d1c6",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "env": {
+  "python": "3.13.7",
+  "platform": "macOS-26.2-arm64-arm-64bit-Mach-O",
+  "torch": "2.12.0",
+  "cuda": null,
+  "gpu": null,
+  "triton": null,
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6"
+ },
+ "exit_status": 0,
+ "outcomes": {
+  "tests/test_cpu_equivalence.py::test_paged_engine_b2[1]": {
+   "outcome": "passed",
+   "duration_s": 2.556
+  },
+  "tests/test_cpu_equivalence.py::test_paged_engine_b2[4]": {
+   "outcome": "passed",
+   "duration_s": 5.194
+  },
+  "tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]": {
+   "outcome": "passed",
+   "duration_s": 2.392
+  },
+  "tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]": {
+   "outcome": "passed",
+   "duration_s": 4.999
+  },
+  "tests/test_kernel_engine.py::test_t2a_single_decode_step": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_decode_logits_vs_hf": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernels.py::test_k0_softmax": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernels.py::test_k1_flash_decode": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernels.py::test_k2_paged_decode": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernels.py::test_k3_batched_gqa_fp32": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernels.py::test_k3_bf16_vs_fp32_reference": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_kv_cache_a1_b1": {
+   "outcome": "passed",
+   "duration_s": 0.006
+  }
+ },
+ "measurements": {}
+}

@@ -1,0 +1,15 @@
+{
+  "source_url": "https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/bdd27f4d94b9c1f951818a7da7fd7aeea5dbff1a/databricks-dolly-15k.jsonl",
+  "source_sha256": "2df9083338b4abd6bceb5635764dab5d833b393b55759dffb0959b6fcbf794ec",
+  "source_rows": 15011,
+  "kept_after_filter": 14882,
+  "filter": "chat-templated prompt <= 1024 tokens (Qwen2.5 tokenizer)",
+  "sample": "random.Random(0).sample(kept, 1000)",
+  "n": 1000,
+  "prompt_tokens": {
+    "min": 33,
+    "p50": 45,
+    "max": 987,
+    "mean": 110.2
+  }
+}

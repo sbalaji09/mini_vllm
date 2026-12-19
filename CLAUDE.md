@@ -12,33 +12,21 @@ Target resume bullet (everything serves making this true and defensible):
 > budget on Qwen2.5-1.5B / L4.
 
 ## How you (Claude Code) must work with me — READ THIS FIRST
-This is a learning project. Its entire value is that *I* can build and defend
-the core systems logic in an interview. If you write that logic for me, the
-project is worthless. So:
+You may write any code here, including the core engine (decode loop, scheduler, KV
+cache, pager, kernels). The bar for every change:
 
-- **Do NOT write the core logic for me.** The core logic is: the generation/
-  decode loop, the continuous-batching scheduler, the KV cache, and the paged
-  block allocator. These are mine to write.
-- **When I ask you to "implement" a core component, instead:**
-  1. Explain the systems concept, the tradeoff, and the problem it solves.
-  2. Give me a scaffold — imports, structure, function signatures, and the
-     boilerplate — with the hard parts left as clearly-marked `# TODO` blocks
-     and guidance comments (relevant API facts, shapes, gotchas).
-  3. Ask me to attempt the TODOs.
-  4. Review my attempt and correct my mental model. Tell me when I'm wrong.
-  Only fill in a TODO yourself if I've attempted it and explicitly ask for a fix.
-- **Teach the why before any code.** No black boxes.
-- **Build incrementally** — one runnable piece at a time.
-- **Check my understanding** after each concept: ask me to predict an outcome
-  or explain something back before we run it.
-- **Connect to production reality** — show how vLLM / TGI / Orca do it and where
-  my version diverges and why.
-- **Enforce scope discipline aggressively.** MVP first. Flag scope creep. If I
-  try to jump ahead (e.g. start Phase 2 before Phase 1 ships, rewrite in Rust,
-  write a CUDA kernel), push back and redirect me to the current phase.
-- Boilerplate, glue, test harnesses, plotting, and benchmark scripts you MAY
-  write for me — those aren't the core logic. The decode loop, scheduler, cache,
-  and pager are not in that category.
+- **Every engine change needs a test.** Correctness first: compare against a reference
+  (HF forward, the previous code path, or an fp32 run) and show the test fails on a
+  seeded bug. Tolerances come from a measurement and the reason sits next to them.
+- **Every performance claim needs a committed benchmark result.** Run it through
+  `modal run bench/modal_run.py --job ...` from a clean tree, commit the JSON in
+  bench/results/, and regenerate the README tables with `python bench/report.py`. A
+  number without a committed file doesn't go in the README.
+- **Estimate GPU-minutes before launching Modal jobs**, smoke-test first, and say the
+  total. Ask before a round goes past ~2 GPU-hours.
+- **Explain what changed and why** so I can defend it: the mechanism, the profile or
+  number that motivated it, and how vLLM / TGI do the same thing.
+- **Flag scope creep** instead of silently adding features.
 
 ## About me (calibration)
 Rising-junior CS student, strong systems/backend engineer (Rust, Go, Python,
@@ -109,29 +97,44 @@ Targeting inference-serving internships. Push me; correct me.
   paging manages — dovetails with Phase 2). Flag this; don't act on it yet.
 
 ## Repo layout
-miniserve/
-  engine.py        # model load + generation loop   <- current focus
-  scheduler.py     # Phase 1, empty
-  kv_cache.py      # Phase 2, empty
-  api.py           # later
-  bench/
-    load.py        # async load generator
-    metrics.py     # ttft / tpot / throughput / p50 / p99
+Flat modules at the repo root (no package, no HTTP API yet):
+  engine.py              # model load (module global), generate(), static_batch_generate()
+  scheduler.py           # continuous batching over a persistent contiguous KV cache
+  kv_cache.py            # BlockAllocator, BlockTable, PagedKVCache (16-token blocks)
+  paged_engine.py        # continuous batching through the paged cache (gather + HF forward)
+  paged_attention.py     # Triton kernels K0-K3 (softmax -> flash-decode -> paged -> batched+GQA)
+  paged_kernel_engine.py # continuous batching with decode attention through the K3 kernel
+  bench/                 # harness (ab_benchmark.py), Modal runner (modal_run.py), profiler,
+                         # microbench, prompt sets, report.py, results/ (raw JSON per run)
+  tests/                 # pytest: CPU tests locally, GPU tests via `modal run bench/modal_run.py --job tests`
+  pyproject.toml         # pinned deps; the Modal image installs from it
 
 ## Current state (where we are right now)
-- I understand prefill vs decode, the KV cache (cache K/V not Q because Q is used
-  once per step; K/V must persist for all future queries), and why decode is
-  memory-bound.
-- `engine.py` scaffold exists: model load + tokenization + timing harness written;
-  the PREFILL forward and the DECODE loop body are left as TODOs for me to fill.
-- **Next task (mine):** fill the two TODO blocks in `engine.py` and get coherent
-  text on CPU. Then write the naive static-batch baseline. Then design `metrics.py`.
-- Phases 1-3: not started.
+- Phases 0, 1, 2 and the Triton kernel work (decode attention through a paged pool,
+  wired into paged_kernel_engine.py) are built. All engines are greedy-only and are
+  driven from Python (submit()/run()); there is no HTTP/OpenAI API.
+- Phase 0 of the RL plan (reproducibility) is done: every README number is regenerated
+  by `python bench/report.py` from a committed JSON in bench/results/ (git SHA, GPU,
+  versions, config, raw per-request records). Re-run a benchmark with
+  `modal run bench/modal_run.py --job <smoke|legacy|closed|open|profile|microbench|tests>`.
+- Known engine bugs, not fixed yet: paged-pool exhaustion leaks blocks or silently drops
+  K/V in paged_engine.py (paged_kernel_engine.py defers admission and reserves each sequence's full growth instead);
+  only `<|im_end|>` stops generation; max_new_tokens=1 yields 2 tokens (scheduler.py, paged_engine.py); run() never clears
+  `completed`.
+- paged_kernel_engine.py is the fastest engine (vectorized slot-mapping K/V writes, and
+  decode replayed from CUDA graphs with `cuda_graphs=True`) and the planned base for the
+  GRPO rollout engine.
+- Batched prefill + admission policy (`prefill_batch_tokens=8192, min_admit=4`) is the
+  fastest configuration measured; it is opt-in, the default still prefills one at a time.
+- Batch size: the kernel engine scales to 2,018 tok/s at B=128 (1.88x its B=32 rate);
+  scheduler.py gets slower as B grows. At B=128 prefill is half the run again.
+- Prompt-block sharing is in: `submit_group(prompt, n)` prefills once and forks refcounted
+  blocks (+7.4% tok/s, -25% peak KV on 64 GSM8K prompts x 8 samples at B=128).
+- **Next:** sampling (temperature/top-p, per-request seeded generator) and per-token
+  logprobs in paged_kernel_engine.py, so a group's samples differ; then the GRPO trainer.
 
 ## Hard "do NOT" list
-- Do not write the decode loop, scheduler, KV cache, or pager for me.
-- Do not jump to a later phase before the current one's done-criteria are met.
-- Do not add scope (Rust rewrite, CUDA kernel, extra features) — flag it instead.
+- Do not put a number in the README without a committed raw result behind it.
+- Do not weaken a test or tolerance to get to green; fix the code or justify the change.
 - Do not swap the model or hardware.
-- Do not hand me finished files when I ask to "implement" core logic — scaffold,
-  then have me attempt, then review.
+- Do not add scope (Rust rewrite, HTTP server, extra features) without flagging it first.

@@ -1,0 +1,212 @@
+"""
+Render the README's result tables from the committed JSONs in bench/results/.
+
+    python bench/report.py            # markdown on stdout
+
+Uses the newest file of each kind. Every table names the file it came from, so every number
+in the README traces back to a committed raw result.
+"""
+import glob, json, os, statistics
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RES = os.path.join(ROOT, "bench", "results")
+
+
+def latest(prefix):
+    # the digit keeps "bench_open" from also matching "bench_open_kernel_..."
+    files = sorted(glob.glob(os.path.join(RES, f"{prefix}_[0-9]*.json")))
+    return (files[-1], json.load(open(files[-1]))) if files else (None, None)
+
+
+def rel(path):
+    return os.path.relpath(path, ROOT)
+
+
+def ms(xs):
+    m = statistics.mean(xs)
+    s = statistics.stdev(xs) if len(xs) > 1 else 0.0
+    return m, s
+
+
+def fmt(xs, nd=1):
+    m, s = ms(xs)
+    return f"{m:.{nd}f} ± {s:.{nd}f}" if len(xs) > 1 else f"{m:.{nd}f}"
+
+
+def group(runs):
+    out = {}
+    for r in runs:
+        out.setdefault((r["rate_req_s"], r["engine"]), []).append(r)
+    return out
+
+
+def bench_table(path, doc):
+    lines = []
+    for b in doc["benches"]:
+        c = b["config"]
+        lines.append(f"Source: [`{rel(path)}`]({rel(path)}) · workload `{c['workload']}`, N={c['n']}"
+                     + (f" prompts × {c['group_size']} samples" if c.get("group_size", 1) > 1 else "") + ", "
+                     f"B={c['max_batch_size']}, max_new_tokens={c['max_new_tokens']}, {c['reps']} reps, "
+                     f"{c['dtype']}, greedy, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`\n")
+        g = group(b["runs"])
+        rates = sorted({k[0] for k in g}, key=lambda x: -1 if x is None else x)
+        for rate in rates:
+            if rate is not None:
+                lines.append(f"\n**Offered load {rate} req/s** (Poisson)\n")
+            lines.append("| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |")
+            lines.append("|---|---|---|---|---|---|---|---|---|---|")
+            for e in c["engines"]:
+                rs = g.get((rate, e))
+                if not rs:
+                    continue
+                S = [r["summary"] for r in rs]
+                lines.append(
+                    f"| {e} | {fmt([s['throughput_tok_s'] for s in S])} | {fmt([s['throughput_req_s'] for s in S], 2)} | "
+                    f"{fmt([s['latency_s']['p50'] for s in S], 2)} | {fmt([s['latency_s']['p90'] for s in S], 2)} | "
+                    f"{fmt([s['latency_s']['p99'] for s in S], 2)} | {fmt([s['latency_s']['max'] for s in S], 2)} | "
+                    f"{fmt([s['ttft_s']['p50'] for s in S], 2)} | {fmt([s['ttft_s']['p99'] for s in S], 2)} | "
+                    f"{fmt([s['peak_mem_mb'] for s in S], 0)} |")
+            ratios = ratio_lines(g, rate, c["engines"])
+            if ratios:
+                lines.append("\n" + ratios)
+        lines.append("")
+    return "\n".join(lines)
+
+
+def ratio_lines(g, rate, engines):
+    """Per-rep ratios vs static (same rep, same arrivals), then mean ± std over reps."""
+    base = {r["rep"]: r["summary"] for r in g.get((rate, "static"), [])}
+    if not base:
+        return ""
+    out = []
+    for e in engines:
+        if e == "static" or (rate, e) not in g:
+            continue
+        reps = [(r["summary"], base[r["rep"]]) for r in g[(rate, e)] if r["rep"] in base]
+        tp = [s["throughput_tok_s"] / b["throughput_tok_s"] for s, b in reps]
+        p99 = [b["latency_s"]["p99"] / s["latency_s"]["p99"] for s, b in reps]
+        out.append(f"{e} ÷ static throughput: {fmt(tp, 2)}× · static ÷ {e} P99 latency: {fmt(p99, 2)}× "
+                   f"(above 1 means {e} is better)")
+    return "  \n".join(out)
+
+
+def _cat_table(block, unprof_ms):
+    prof, scaled = block["profiled"], block["host_ms_scaled_to_unprofiled"]
+    tot = sum(v for k, v in prof["host_ms_exclusive"].items() if k != "profiler instrumentation")
+    lines = ["| category | share of host time | ≈ ms of the unprofiled time | GPU kernel ms |",
+             "|---|---|---|---|"]
+    for k, v in prof["host_ms_exclusive"].items():
+        if k == "profiler instrumentation":
+            continue
+        lines.append(f"| {k} | {100 * v / tot:.0f}% | {scaled[k]:.1f} | {prof['gpu_kernel_ms'].get(k, 0.0):.2f} |")
+    return lines
+
+
+def profile_section(path, doc):
+    p = doc["profile"]
+    d = p["decode_step"]
+    base = rel(path).replace(".json", "")
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}); traces `{base}.<decode_step|prefill_*>.trace.json.gz`. "
+             f"{p['method']}.\n",
+             f"**Decode step**, {d['rows']} rows: **{d['unprofiled_step']['median_ms']:.1f} ms** median "
+             f"(range {d['unprofiled_step']['min_ms']:.1f} to {d['unprofiled_step']['max_ms']:.1f}, "
+             f"{d['unprofiled_step']['iters']} steps). scheduler.py on the same batch: "
+             f"{p['scheduler_decode_step_same_batch']['median_ms']:.1f} ms. "
+             + (f"Same engine replaying CUDA graphs: {p['graph_decode_step_same_batch']['median_ms']:.1f} ms. "
+                if "graph_decode_step_same_batch" in p else "") +
+             f"GPU kernels busy {d['profiled']['gpu_busy_ms']:.1f} ms per step across "
+             f"{d['profiled']['kernels']} launches, so the step is host-bound.\n"]
+    lines += _cat_table(d, d["unprofiled_step"]["median_ms"])
+    for label, pf in p["prefill"].items():
+        lines += ["", f"**Prefill** (`_admit` of one request, {label.replace('_', ' ')}, "
+                  f"{pf['prompt_tokens']} tokens): **{pf['unprofiled_admit']['median_ms']:.1f} ms** median.\n"]
+        lines += _cat_table(pf, pf["unprofiled_admit"]["median_ms"])
+    return "\n".join(lines)
+
+
+def microbench_section(path, doc):
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · R=64 sequences, 12 q-heads / 2 kv-heads, "
+             f"head_dim 128, lengths ≤ 512; median of 5 × 50 calls\n",
+             "| dtype | Triton kernel (ms) | gather+attend (ms) | SDPA, contiguous, enable_gqa (ms) | "
+             "SDPA, contiguous, KV pre-expanded (ms) | vs gather+attend | vs best SDPA |",
+             "|---|---|---|---|---|---|---|"]
+    for dt, r in doc["microbench"]["results"].items():
+        lines.append(f"| {dt} | {r['kernel']['median_ms']:.3f} | {r['gather_attend']['median_ms']:.2f} | "
+                     f"{r['sdpa_contiguous_enable_gqa']['median_ms']:.3f} | "
+                     f"{r['sdpa_contiguous_kv_expanded']['median_ms']:.3f} | "
+                     f"{r['speedup_vs_gather_attend']:.0f}× | {r['speedup_vs_best_sdpa_contiguous']:.1f}× |")
+    return "\n".join(lines)
+
+
+def measurements_section(path, doc):
+    m = doc["pytest"]["measurements"]
+    lines = [f"Source: [`{rel(path)}`]({rel(path)})\n",
+             "| check | measured | tolerance |", "|---|---|---|"]
+    for k, label in [("test_k0_softmax", "K0 softmax, fp32"), ("test_k1_flash_decode", "K1 flash-decode, fp32"),
+                     ("test_k2_paged_decode", "K2 paged, fp32"), ("test_k3_batched_gqa_fp32", "K3 batched+GQA, fp32")]:
+        lines.append(f"| {label} | max abs err {m[k]['max_abs']:.1e} | atol {m[k]['atol']:g} |")
+    b = m["test_k3_bf16_vs_fp32_reference"]
+    lines.append(f"| K3 bf16 vs fp32 math on the same inputs | max abs {b['kernel']['max_abs']:.4f} "
+                 f"(bf16 SDPA: {b['sdpa_bf16']['max_abs']:.4f}); max elementwise rel "
+                 f"{b['kernel_max_elementwise_rel']:.5f} | rel ≤ 2⁻⁷; abs ≤ 1.25× SDPA's |")
+    c = m["test_k3_bf16_tolerance_catches_a_wrong_block"]
+    lines.append(f"| negative control: one wrong block-table entry | rel {c['max_elementwise_rel_with_wrong_block']:.1f} | must exceed 2⁻⁷ |")
+    lg = m["test_decode_logits_vs_hf"]
+    e, mn, t1 = lg["max_abs_logit_err"], lg["mean_abs_logit_err"], lg["top1_agreement"]
+    lines.append(f"| decode logits, {lg['n_prompts']} prompts × {lg['n_steps']} steps: kernel vs HF bf16 | "
+                 f"max {e['kernel_vs_hf16']:.3f}, mean {mn['kernel_vs_hf16']:.4f}, top-1 {100 * t1['top1_kernel_eq_hf16']:.1f}% | (reported) |")
+    lines.append(f"| … kernel vs fp32 / HF bf16 vs fp32 | max {e['kernel_vs_fp32']:.3f} / {e['hf16_vs_fp32']:.3f}; "
+                 f"mean {mn['kernel_vs_fp32']:.4f} / {mn['hf16_vs_fp32']:.4f}; top-1 {100 * t1['top1_kernel_eq_fp32']:.2f}% / "
+                 f"{100 * t1['top1_hf16_eq_fp32']:.2f}% | kernel ≤ 1.25× HF bf16's error; top-1 ≥ HF bf16's − 2 pts |")
+    t = m["test_t2b_kernel_engine_vs_scheduler"]
+    div = [r for r in t["per_prompt"] if r["first_divergence"] is not None]
+    lines.append(f"| T2b greedy, kernel engine vs scheduler.py, {t['n_prompts']} prompts, B={t['batch']}, cap {t['cap']} | "
+                 f"{t['identical']}/{t['n_prompts']} identical; {t['tokens_before_first_divergence']}/{t['tokens_compared']} "
+                 f"tokens before first divergence; divergences at positions "
+                 f"{sorted(r['first_divergence'] for r in div)} with reference logit gaps "
+                 f"{sorted({r.get('ref_logit_gap') for r in div})} | gap ≤ 2 bf16 ulps of the logit |")
+    return "\n".join(lines)
+
+
+def tests_section(path, doc):
+    lines = [f"Source: [`{rel(path)}`]({rel(path)})\n", "| test | outcome | seconds |", "|---|---|---|"]
+    tests = doc["pytest"]["outcomes"] if "pytest" in doc else doc["outcomes"]
+    for k, v in tests.items():
+        lines.append(f"| `{k}` | {v['outcome']} | {v['duration_s']} |")
+    return "\n".join(lines)
+
+
+def paging_section(path, doc):
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · {doc['config']['kind']}; "
+             f"{doc['config']['n_sequences']} sequences, budget {doc['config']['n_blocks']} blocks × 16 tokens\n",
+             "| mix | contiguous concurrent | paged concurrent | ratio | contiguous util | paged util |",
+             "|---|---|---|---|---|---|"]
+    for m in doc["mixes"]:
+        lines.append(f"| {m['label']} | {m['contiguous']['concurrent']} | {m['paged']['concurrent']} | "
+                     f"{m['concurrency_ratio']:.2f}× | {100 * m['contiguous']['utilization']:.1f}% | "
+                     f"{100 * m['paged']['utilization']:.1f}% |")
+    return "\n".join(lines)
+
+
+def main():
+    for title, prefix, render in [
+        ("Legacy configuration", "bench_legacy", bench_table),
+        ("Closed loop, N=1000", "bench_closed", bench_table),
+        ("Open loop", "bench_open", bench_table),
+        ("Open loop, kernel engine admission policy", "bench_open_kernel", bench_table),
+        ("Batch-size sweep", "bench_batch_sweep", bench_table),
+        ("Prompt sharing, GRPO-shaped rollout", "bench_rl_sharing", bench_table),
+        ("Kernel engine profile", "bench_profile", profile_section),
+        ("Kernel microbenchmark", "bench_microbench", microbench_section),
+        ("GPU tests", "bench_tests", tests_section),
+        ("Numerical checks (GPU)", "bench_tests", measurements_section),
+        ("CPU tests", "tests_cpu", tests_section),
+        ("Paging accounting", "paging_experiment", paging_section),
+    ]:
+        path, doc = latest(prefix)
+        if doc:
+            print(f"### {title}\n\n{render(path, doc)}\n")
+
+
+if __name__ == "__main__":
+    main()

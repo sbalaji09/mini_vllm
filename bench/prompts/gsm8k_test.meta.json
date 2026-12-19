@@ -1,0 +1,15 @@
+{
+  "source_url": "https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/test.jsonl",
+  "source_sha256": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
+  "source_rows": 1319,
+  "kept_after_filter": 1319,
+  "filter": "chat-templated prompt <= 1024 tokens (Qwen2.5 tokenizer)",
+  "sample": "random.Random(0).sample(kept, 1000)",
+  "n": 1000,
+  "prompt_tokens": {
+    "min": 54,
+    "p50": 87,
+    "max": 217,
+    "mean": 90.5
+  }
+}

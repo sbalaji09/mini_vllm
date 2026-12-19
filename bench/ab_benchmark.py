@@ -1,197 +1,300 @@
 """
-Phase 1 HEADLINE benchmark: continuous batching vs (fair) chunked static
-batching on the SAME varied-length workload at the SAME capacity B.
+Static vs continuous vs paged-gather vs paged-kernel, measured the same way.
 
-Reports throughput (output tok/s), P50/P99 TTFT, P50/P99 end-to-end latency,
-and peak GPU memory -- the "Nx throughput at fixed P99" head-to-head.
+Two arrival modes:
+  closed: all N requests arrive at t=0 (the original methodology).
+  open:   Poisson arrivals at a fixed request rate (requests/s).
 
-The metric helpers (percentile / summarize) are factored out so the later
-QPS-sweep harness can reuse them unchanged.
+Every engine is driven by the harness, not by its own run(): the continuous engines are
+stepped with the same _admit -> _decode_step -> _retire sequence their step() uses, and the
+harness stamps each request when its first token exists (after _admit) and when it is retired.
+One clock, one stamping rule, for every engine. The static baseline takes whatever has
+arrived (up to B) whenever it is idle and runs it lockstep to completion; a request's latency
+ends when its batch returns (non-streaming), its first token when the batch's prefill ends.
 
-Run:  python bench/ab_benchmark.py
-NOTE: on CPU this validates the harness only. Continuous batching is a
-memory-bound GPU win; on CPU it may tie or LOSE (compute-bound + the per-step
-cache-copy churn in _decode_step_batched). Run on the L4 for the real number.
+Local smoke run (CPU, tiny):  python bench/ab_benchmark.py
+GPU runs go through:          modal run bench/modal_run.py --help
 """
-import sys, os, time
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import gc, json, math, os, random, sys, time
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import numpy as np
 import torch
-from engine import static_batch_generate
-from scheduler import ContinuousBatchingEngine  # noqa: E402
 
-
-# Varied NATURAL lengths: short factual prompts finish fast (early EOS),
-# open-ended ones run long. That spread is what creates head-of-line blocking
-# -- the exact thing continuous batching removes. Uniform lengths hide the win.
-# Mix spans one-word answers -> short facts -> paragraphs -> long essays so the
-# output-length distribution (and thus the P99 tail) is realistic.
-WORKLOAD = [
-    # very short (early EOS)
+# The original 16 hand-written prompts, kept so the README's old configuration can be re-run.
+LEGACY_WORKLOAD = [
     "What is 2+2?",
     "Name the capital of France.",
     "Give me a one-word answer: is the sky blue?",
     "What color is grass? One word.",
     "Reply with just 'yes' or 'no': is water wet?",
-    # short
     "List three primary colors.",
     "Name two programming languages.",
     "What does CPU stand for?",
-    # medium
     "Explain what a KV cache is in two sentences.",
     "Write a short paragraph about why the sky is blue.",
     "Summarize what an operating system does, briefly.",
     "In a few sentences, what is a hash map?",
-    # long (run toward the cap)
     "Describe, step by step and in detail, how a CPU executes one instruction.",
     "Explain the difference between prefill and decode in LLM inference, in detail.",
     "Write a detailed explanation of how virtual memory and page tables work.",
     "Give a thorough, multi-paragraph overview of how TCP establishes a connection.",
 ]
 
+# Kernel-engine configurations benchmarked as separate engines.
+KERNEL_VARIANTS = {
+    "paged_kernel": {},
+    "paged_kernel_graphs": {"cuda_graphs": True},
+    # batched prefill: every request admitted in a step shares prefill forwards
+    "paged_kernel_graphs_bp": {"cuda_graphs": True, "prefill_batch_tokens": 8192},
+    # ...and admission waits for 4 / 8 free slots so those batches are not size 1
+    "paged_kernel_graphs_bp_min4": {"cuda_graphs": True, "prefill_batch_tokens": 8192, "min_admit": 4},
+    "paged_kernel_graphs_bp_min8": {"cuda_graphs": True, "prefill_batch_tokens": 8192, "min_admit": 8},
+    # same engine, but the G samples of a prompt go in through submit_group: one prefill,
+    # shared prompt KV blocks ("share" is a harness flag, not an engine argument)
+    "paged_kernel_graphs_bp_min4_shared": {"cuda_graphs": True, "prefill_batch_tokens": 8192,
+                                           "min_admit": 4, "share": True},
+}
+ENGINES = ("static", "continuous", "paged_gather", *KERNEL_VARIANTS)
 
-# ---- reusable metric helpers (the QPS sweep will import these) ----
 
-def percentile(xs, p):
-    if not xs:
-        return None
-    s = sorted(xs)
-    k = max(0, min(len(s) - 1, int(round((p / 100.0) * (len(s) - 1)))))
-    return s[k]
+def load_prompts(workload, n):
+    if workload == "legacy":
+        return [LEGACY_WORKLOAD[i % len(LEGACY_WORKLOAD)] for i in range(n)]
+    with open(os.path.join(ROOT, "bench", "prompts", f"{workload}.jsonl")) as f:
+        prompts = [json.loads(line)["prompt"] for line in f]
+    assert n <= len(prompts), f"{workload} has {len(prompts)} prompts, asked for {n}"
+    return prompts[:n]
 
 
-def summarize(name, ttfts, latencies, total_tokens, wall_clock, peak_mem):
+def prompt_token_counts(prompts):
+    from engine import tok
+    def n(p):
+        text = tok.apply_chat_template([{"role": "user", "content": p}],
+                                       add_generation_prompt=True, tokenize=False)
+        return len(tok(text)["input_ids"])
+    return [n(p) for p in prompts]
+
+
+def arrivals_for(n, rate, seed):
+    if rate is None:
+        return [0.0] * n
+    rng, t, out = random.Random(seed), 0.0, []
+    for _ in range(n):
+        t += rng.expovariate(rate)
+        out.append(t)
+    return out
+
+
+def num_blocks_for(prompt_tokens, cap, B):
+    # Enough blocks for B sequences at the longest prompt + cap at once, so the paged engines
+    # never hit pool exhaustion (their known leak/corruption paths). Checked after each run.
+    from kv_cache import BLOCK_SIZE
+    return B * math.ceil((max(prompt_tokens) + cap + 1) / BLOCK_SIZE) + 8
+
+
+def make_engine(name, B, num_blocks):
+    if name == "continuous":
+        from scheduler import ContinuousBatchingEngine
+        return ContinuousBatchingEngine(max_batch_size=B)
+    if name == "paged_gather":
+        from paged_engine import PagedContinuousBatchingEngine
+        return PagedContinuousBatchingEngine(max_batch_size=B, num_blocks=num_blocks)
+    if name in KERNEL_VARIANTS:
+        from paged_kernel_engine import PagedKernelEngine
+        kw = {k: v for k, v in KERNEL_VARIANTS[name].items() if k != "share"}
+        return PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks, **kw)
+    raise ValueError(name)
+
+
+def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False):
+    """prompts/arrivals are per sequence; with group_size G, each run of G consecutive entries
+    is one prompt's samples. share=True submits each run as one group (submit_group)."""
+    n = len(prompts)
+    recs = [{"arrival": a, "first": None, "finish": None, "tokens": 0} for a in arrivals]
+    idx_of, seen_done, nxt = {}, 0, 0
+    # Where the wall clock goes. Both _admit and _decode_step end in a host sync (.item() /
+    # .tolist()) in every engine, so these host timers measure finished GPU work.
+    phases = {"admit_s": 0.0, "decode_retire_s": 0.0, "idle_s": 0.0, "steps": 0,
+              "admitting_steps": 0, "admitted": 0, "peak_kv_blocks_used": 0}
+    kv = getattr(eng, "kv", None)
+    t0 = time.perf_counter()
+
+    def stamp():
+        nonlocal seen_done
+        t = time.perf_counter() - t0
+        new_first = 0
+        for r in eng.running:
+            rec = recs[idx_of[r.id]]
+            if rec["first"] is None:
+                rec["first"] = t
+                new_first += 1
+        for r in eng.completed[seen_done:]:
+            rec = recs[idx_of[r.id]]
+            if rec["first"] is None:
+                rec["first"] = t
+                new_first += 1
+            rec["finish"], rec["tokens"] = t, len(r.output_ids)
+        seen_done = len(eng.completed)
+        return new_first
+
+    while nxt < n or eng.waiting or eng.running:
+        now = time.perf_counter() - t0
+        while nxt < n and arrivals[nxt] <= now:
+            if share and group_size > 1:
+                for j, r in enumerate(eng.submit_group(prompts[nxt], group_size, max_new_tokens=cap)):
+                    idx_of[r.id] = nxt + j
+                nxt += group_size
+            else:
+                idx_of[eng.submit(prompts[nxt], max_new_tokens=cap).id] = nxt
+                nxt += 1
+        if not eng.waiting and not eng.running:
+            t = time.perf_counter()
+            time.sleep(max(0.0, arrivals[nxt] - now))
+            phases["idle_s"] += time.perf_counter() - t
+            continue
+        t = time.perf_counter()
+        eng._admit()
+        admitted = stamp()
+        if kv is not None:
+            used = kv.allocator.num_blocks - kv.allocator.num_free()
+            phases["peak_kv_blocks_used"] = max(phases["peak_kv_blocks_used"], used)
+        t1 = time.perf_counter()
+        eng._decode_step()
+        eng._retire()
+        stamp()
+        phases["admit_s"] += t1 - t
+        phases["decode_retire_s"] += time.perf_counter() - t1
+        phases["steps"] += 1
+        phases["admitting_steps"] += admitted > 0
+        phases["admitted"] += admitted
+    return recs, phases
+
+
+def drive_static(prompts, arrivals, cap, B):
+    from engine import static_batch_generate
+    n = len(prompts)
+    recs = [{"arrival": a, "first": None, "finish": None, "tokens": 0} for a in arrivals]
+    queue, nxt = [], 0
+    t0 = time.perf_counter()
+    while nxt < n or queue:
+        now = time.perf_counter() - t0
+        while nxt < n and arrivals[nxt] <= now:
+            queue.append(nxt)
+            nxt += 1
+        if not queue:
+            time.sleep(max(0.0, arrivals[nxt] - now))
+            continue
+        batch, queue = queue[:B], queue[B:]
+        start = time.perf_counter() - t0
+        out = static_batch_generate([prompts[i] for i in batch], max_new_tokens=cap)
+        end = time.perf_counter() - t0
+        for j, i in enumerate(batch):
+            recs[i].update(first=start + out["ttft_s"], finish=end, tokens=len(out["output_ids"][j]))
+    return recs
+
+
+def pct(xs):
+    a = np.asarray(xs, dtype=float)
+    return {"p50": float(np.percentile(a, 50)), "p90": float(np.percentile(a, 90)),
+            "p99": float(np.percentile(a, 99)), "max": float(a.max())}
+
+
+def summarize(recs):
+    errors = sum(1 for r in recs if r["finish"] is None or r["tokens"] < 1)
+    assert errors == 0, f"{errors} requests never finished or produced no tokens"
+    span = max(r["finish"] for r in recs) - min(r["arrival"] for r in recs)
+    total = sum(r["tokens"] for r in recs)
+    tpot = [(r["finish"] - r["first"]) / (r["tokens"] - 1) for r in recs if r["tokens"] > 1]
     return {
-        "system": name,
-        "requests": len(latencies),
-        "wall_clock_s": round(wall_clock, 3),
-        "throughput_tok_s": round(total_tokens / wall_clock, 2) if wall_clock else None,
-        "ttft_p50": round(percentile(ttfts, 50), 3),
-        "ttft_p99": round(percentile(ttfts, 99), 3),
-        "latency_p50": round(percentile(latencies, 50), 3),
-        "latency_p99": round(percentile(latencies, 99), 3),
-        "peak_mem_mb": round(peak_mem / 1e6, 1) if peak_mem else None,
+        "requests": len(recs), "errors": errors, "output_tokens": total,
+        "span_s": span, "throughput_tok_s": total / span, "throughput_req_s": len(recs) / span,
+        "ttft_s": pct([r["first"] - r["arrival"] for r in recs]),
+        "latency_s": pct([r["finish"] - r["arrival"] for r in recs]),
+        "tpot_s": pct(tpot) if tpot else None,
+        "output_tokens_per_request": pct([r["tokens"] for r in recs]),
     }
 
 
-def _reset_mem():
+def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks, group_size=1):
+    """One measured run of one engine. Returns raw records plus summary."""
     if torch.cuda.is_available():
+        # Start every run from an empty allocator cache. Engines run interleaved, and memory
+        # the previous one freed (CUDA-graph pools in particular) can sit in the cache in
+        # fragments, so static's ~9 GB prefill-logits allocation hit OOM at 9 GB "reserved but
+        # unallocated" (bench_closed run on 2026-12-18 05:5x UTC, not committed).
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
+    extra = {}
+    if engine == "static":
+        recs = drive_static(prompts, arrivals, cap, B)
+    else:
+        t_setup = time.perf_counter()
+        eng = make_engine(engine, B, num_blocks)
+        extra["engine_setup_s"] = time.perf_counter() - t_setup   # includes graph capture
+        free0 = eng.kv.allocator.num_free() if hasattr(eng, "kv") else None
+        share = KERNEL_VARIANTS.get(engine, {}).get("share", False)
+        recs, extra["phases"] = drive_continuous(eng, prompts, arrivals, cap, group_size, share)
+        if free0 is not None:
+            free = eng.kv.allocator.num_free()
+            assert free == free0, f"{engine} leaked {free0 - free} KV blocks"
+            extra["kv_blocks_free_after"] = free
+        if getattr(eng, "timers", False):
+            extra["engine_timers_s"] = {"prefill": eng.t_prefill, "decode_fwd": eng.t_decode_fwd,
+                                        "cache_mgmt": eng.t_cache_mgmt}
+    for r, p in zip(recs, prompt_tokens):
+        r["prompt_tokens"] = p
+    summary = summarize(recs)
+    summary["peak_mem_mb"] = (torch.cuda.max_memory_allocated() / 1e6
+                              if torch.cuda.is_available() else None)
+    return {"records": recs, "summary": summary, **extra}
 
 
-def _peak_mem():
-    return torch.cuda.max_memory_allocated() if torch.cuda.is_available() else None
-
-
-# ---- the two systems under test ----
-
-def bench_continuous(prompts, B, cap):
-    _reset_mem()
-    eng = ContinuousBatchingEngine(max_batch_size=B)
-    t0 = time.perf_counter()
-    for p in prompts:
-        eng.submit(p, max_new_tokens=cap)      # all "arrive" at ~t0
-    completed = eng.run()
-    wall = time.perf_counter() - t0
-    # TTFT/latency are measured from each request's own arrival stamp, so they
-    # already include queueing delay for requests admitted in later waves.
-    ttfts = [r.t_first - r.t_arrival for r in completed]
-    lats = [r.t_done - r.t_arrival for r in completed]
-    total = sum(len(r.output_ids) for r in completed)
-    s = summarize("continuous", ttfts, lats, total, wall, _peak_mem())
-    # timing breakdown: where did the wall-clock actually go?
-    s["t_prefill"] = round(eng.t_prefill, 3)
-    s["t_decode_fwd"] = round(eng.t_decode_fwd, 3)
-    s["t_cache_mgmt"] = round(eng.t_cache_mgmt, 3)
-    return s
-
-
-def bench_chunked_static(prompts, B, cap):
-    # FAIR baseline: process in groups of B, each group padded-to-max and run
-    # lockstep until the group's SLOWEST finishes, then the next group. No
-    # mid-group admission -- that single restriction is what continuous lifts.
-    _reset_mem()
-    ttfts, lats, total = [], [], 0
-    t0 = time.perf_counter()
-    for i in range(0, len(prompts), B):
-        chunk = prompts[i:i + B]
-        chunk_start = time.perf_counter()
-        r = static_batch_generate(chunk, max_new_tokens=cap)
-        done_at = time.perf_counter()
-        total += r["out_tokens"]
-        # every request in a chunk shares the chunk's prefill (TTFT) and its
-        # lockstep completion time (latency)
-        for _ in chunk:
-            ttfts.append((chunk_start - t0) + r["ttft_s"])
-            lats.append(done_at - t0)
-    wall = time.perf_counter() - t0
-    return summarize("chunked_static", ttfts, lats, total, wall, _peak_mem())
-
-
-def bench_paged(prompts, B, cap, num_blocks=512):
-    # Phase 2 Level B: same continuous-batching schedule, but K/V in the paged
-    # store with a per-step gather. EXPECTED to be slower than `continuous` --
-    # the gather is a full re-copy every step that a CUDA kernel would remove.
-    # This measures that per-op cost; it is the honest caveat, quantified.
-    from paged_engine import PagedContinuousBatchingEngine
-    _reset_mem()
-    eng = PagedContinuousBatchingEngine(max_batch_size=B, num_blocks=num_blocks)
-    t0 = time.perf_counter()
-    for p in prompts:
-        eng.submit(p, max_new_tokens=cap)
-    completed = eng.run()
-    wall = time.perf_counter() - t0
-    ttfts = [r.t_first - r.t_arrival for r in completed]
-    lats = [r.t_done - r.t_arrival for r in completed]
-    total = sum(len(r.output_ids) for r in completed)
-    return summarize("paged (L-B)", ttfts, lats, total, wall, _peak_mem())
-
-
-def print_row(s):
-    print(f"{s['system']:>16} | reqs {s['requests']:>3} | "
-          f"wall {s['wall_clock_s']:>7}s | tok/s {str(s['throughput_tok_s']):>7} | "
-          f"TTFT p50/p99 {s['ttft_p50']}/{s['ttft_p99']}s | "
-          f"lat p50/p99 {s['latency_p50']}/{s['latency_p99']}s | "
-          f"peakMB {s['peak_mem_mb']}")
-
-
-def print_breakdown(s):
-    # only the continuous summary carries the timing breakdown
-    tp, td, tc = s.get("t_prefill"), s.get("t_decode_fwd"), s.get("t_cache_mgmt")
-    if tp is None:
-        return
-    tot = tp + td + tc
-    pct = (lambda x: f"{100 * x / tot:.0f}%") if tot else (lambda x: "n/a")
-    print(f"    where continuous spent its time: "
-          f"prefill {tp}s ({pct(tp)}) | "
-          f"decode_fwd {td}s ({pct(td)}) | "
-          f"cache_mgmt {tc}s ({pct(tc)})")
+def bench(workload, n, B, cap, engines, reps, rates=(None,), seed=0, warmup=True, group_size=1):
+    """Run every (rate, rep, engine) combination, engines interleaved within each rep so
+    warmup and drift favor none. rate=None is closed loop. n is the number of prompts; with
+    group_size G each prompt is generated G times (n * G sequences), as in GRPO rollouts."""
+    G = group_size
+    uniq = load_prompts(workload, n)
+    uniq_toks = prompt_token_counts(uniq)
+    prompts = [p for p in uniq for _ in range(G)]
+    ptoks = [t for t in uniq_toks for _ in range(G)]
+    num_blocks = num_blocks_for(ptoks, cap, B)
+    if warmup:  # CUDA init, cuBLAS/Triton compilation, allocator growth: not charged to rep 0
+        w = B - B % G
+        for e in engines:
+            run_one(e, prompts[:w], ptoks[:w], [0.0] * w, 8, B, num_blocks, G)
+    runs = []
+    for rate in rates:
+        for rep in range(reps):
+            arrivals = [a for a in arrivals_for(n, rate, seed + rep) for _ in range(G)]
+            for e in engines:
+                t = time.perf_counter()
+                res = run_one(e, prompts, ptoks, arrivals, cap, B, num_blocks, G)
+                s = res["summary"]
+                print(f"[{workload} n={n} B={B} cap={cap} rate={rate} rep={rep}] {e:>12}: "
+                      f"{s['throughput_tok_s']:.1f} tok/s, lat p50/p99 "
+                      f"{s['latency_s']['p50']:.2f}/{s['latency_s']['p99']:.2f}s, "
+                      f"ttft p99 {s['ttft_s']['p99']:.2f}s ({time.perf_counter() - t:.0f}s)",
+                      flush=True)
+                runs.append({"engine": e, "mode": "closed" if rate is None else "open",
+                             "rate_req_s": rate, "rep": rep, "arrival_seed": seed + rep, **res})
+    config = {"workload": workload, "n": n, "max_batch_size": B, "max_new_tokens": cap,
+              "engines": list(engines), "reps": reps, "rates_req_s": list(rates), "seed": seed,
+              "num_blocks": num_blocks, "kv_block_size": 16, "warmup": warmup,
+              "group_size": G, "sequences": n * G,
+              "dtype": "bfloat16" if torch.cuda.is_available() else "float32",
+              "greedy": True}
+    return {"config": config, "runs": runs}
 
 
 if __name__ == "__main__":
-    N = 8        # bump to 100+ on GPU for stable P99
-    B = 4        # capacity (max concurrent sequences) -- SAME for all systems
-    CAP = 32     # max_new_tokens cap; real length variance comes from early EOS
-    NUM_BLOCKS = 128   # paged budget for this small CPU run (bump on GPU)
-
-    prompts = [WORKLOAD[i % len(WORKLOAD)] for i in range(N)]
-
-    stat = bench_chunked_static(prompts, B, CAP)
-    cont = bench_continuous(prompts, B, CAP)
-    paged = bench_paged(prompts, B, CAP, num_blocks=NUM_BLOCKS)
-
-    print(f"\nworkload={N} reqs, capacity B={B}, max_new_tokens={CAP}\n")
-    print_row(stat)
-    print_row(cont)
-    print_row(paged)
-    print_breakdown(cont)
-
-    if cont["throughput_tok_s"] and stat["throughput_tok_s"]:
-        print(f"\ncontinuous / static throughput = "
-              f"{cont['throughput_tok_s'] / stat['throughput_tok_s']:.2f}x")
-    if cont["throughput_tok_s"] and paged["throughput_tok_s"]:
-        print(f"paged per-op cost: continuous / paged = "
-              f"{cont['throughput_tok_s'] / paged['throughput_tok_s']:.2f}x slower "
-              f"(the gather; a CUDA kernel would remove it)")
-    if not torch.cuda.is_available():
-        print("\n[CPU run = harness validation only. Run on the L4 for the real numbers.]")
+    # CPU smoke run: validates the harness end to end. Numbers are meaningless on CPU.
+    out = bench("legacy", n=6, B=3, cap=8, engines=("static", "continuous", "paged_gather"),
+                reps=1, rates=(None, 2.0), warmup=False)
+    print(json.dumps([{k: r[k] for k in ("engine", "mode", "rate_req_s")} |
+                      {"tok_s": round(r["summary"]["throughput_tok_s"], 1)} for r in out["runs"]]))

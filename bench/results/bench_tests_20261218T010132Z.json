@@ -1,0 +1,335 @@
+{
+ "name": "bench_tests",
+ "written_utc": "20261218T010132Z",
+ "git": {
+  "sha": "7e82daee59d2a1f86b955ec2e38b973e418caa27",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "tests",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6"
+ },
+ "container_s": 70.64562177658081,
+ "pytest": {
+  "exit_status": 0,
+  "outcomes": {
+   "tests/test_kernel_engine.py::test_t2a_single_decode_step": {
+    "outcome": "passed",
+    "duration_s": 16.258
+   },
+   "tests/test_kernel_engine.py::test_decode_logits_vs_hf": {
+    "outcome": "passed",
+    "duration_s": 0.002
+   },
+   "tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler": {
+    "outcome": "passed",
+    "duration_s": 22.887
+   },
+   "tests/test_kernels.py::test_k0_softmax": {
+    "outcome": "passed",
+    "duration_s": 0.107
+   },
+   "tests/test_kernels.py::test_k1_flash_decode": {
+    "outcome": "passed",
+    "duration_s": 0.359
+   },
+   "tests/test_kernels.py::test_k2_paged_decode": {
+    "outcome": "passed",
+    "duration_s": 0.257
+   },
+   "tests/test_kernels.py::test_k3_batched_gqa_fp32": {
+    "outcome": "passed",
+    "duration_s": 0.27
+   },
+   "tests/test_kernels.py::test_k3_bf16_vs_fp32_reference": {
+    "outcome": "passed",
+    "duration_s": 0.268
+   }
+  },
+  "measurements": {
+   "test_decode_logits_vs_hf": {
+    "n_prompts": 6,
+    "n_steps": 32,
+    "n_comparisons": 192,
+    "max_abs_logit_err": {
+     "kernel_vs_hf16": 0.875,
+     "kernel_vs_fp32": 1.088149070739746,
+     "hf16_vs_fp32": 1.088149070739746
+    },
+    "mean_abs_logit_err": {
+     "kernel_vs_hf16": 0.04639053782254147,
+     "kernel_vs_fp32": 0.0532633883995004,
+     "hf16_vs_fp32": 0.05149102909490466
+    },
+    "top1_agreement": {
+     "top1_kernel_eq_hf16": 1.0,
+     "top1_kernel_eq_fp32": 0.9947916666666666,
+     "top1_hf16_eq_fp32": 0.9947916666666666
+    }
+   },
+   "test_t2b_kernel_engine_vs_scheduler": {
+    "n_prompts": 24,
+    "batch": 8,
+    "cap": 64,
+    "identical": 16,
+    "per_prompt": [
+     {
+      "prompt": 0,
+      "sched_len": 61,
+      "kernel_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 1,
+      "sched_len": 41,
+      "kernel_len": 41,
+      "first_divergence": null
+     },
+     {
+      "prompt": 2,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 3,
+      "sched_len": 26,
+      "kernel_len": 26,
+      "first_divergence": null
+     },
+     {
+      "prompt": 4,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 5,
+      "sched_len": 17,
+      "kernel_len": 17,
+      "first_divergence": null
+     },
+     {
+      "prompt": 6,
+      "sched_len": 64,
+      "kernel_len": 42,
+      "first_divergence": 6,
+      "sched_token": 7691,
+      "kernel_token": 4157,
+      "ref_logit_gap": 0.125,
+      "ref_top1": 7691
+     },
+     {
+      "prompt": 7,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 8,
+      "sched_len": 20,
+      "kernel_len": 20,
+      "first_divergence": null
+     },
+     {
+      "prompt": 9,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 10,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": 3,
+      "sched_token": 17847,
+      "kernel_token": 7881,
+      "ref_logit_gap": 0.0,
+      "ref_top1": 7881
+     },
+     {
+      "prompt": 11,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": 23,
+      "sched_token": 1447,
+      "kernel_token": 279,
+      "ref_logit_gap": 0.125,
+      "ref_top1": 1447
+     },
+     {
+      "prompt": 12,
+      "sched_len": 60,
+      "kernel_len": 60,
+      "first_divergence": null
+     },
+     {
+      "prompt": 13,
+      "sched_len": 44,
+      "kernel_len": 44,
+      "first_divergence": null
+     },
+     {
+      "prompt": 14,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 15,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 16,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": 44,
+      "sched_token": 12021,
+      "kernel_token": 49485,
+      "ref_logit_gap": 0.125,
+      "ref_top1": 12021
+     },
+     {
+      "prompt": 17,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 18,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 19,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": 49,
+      "sched_token": 5990,
+      "kernel_token": 1265,
+      "ref_logit_gap": 0.125,
+      "ref_top1": 5990
+     },
+     {
+      "prompt": 20,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": 31,
+      "sched_token": 646,
+      "kernel_token": 374,
+      "ref_logit_gap": 0.0,
+      "ref_top1": 374
+     },
+     {
+      "prompt": 21,
+      "sched_len": 19,
+      "kernel_len": 19,
+      "first_divergence": null
+     },
+     {
+      "prompt": 22,
+      "sched_len": 64,
+      "kernel_len": 64,
+      "first_divergence": 58,
+      "sched_token": 387,
+      "kernel_token": 264,
+      "ref_logit_gap": 0.125,
+      "ref_top1": 27800
+     },
+     {
+      "prompt": 23,
+      "sched_len": 62,
+      "kernel_len": 61,
+      "first_divergence": 14,
+      "sched_token": 39412,
+      "kernel_token": 283,
+      "ref_logit_gap": 0.125,
+      "ref_top1": 39412
+     }
+    ],
+    "tokens_compared": 1287,
+    "tokens_before_first_divergence": 1028
+   },
+   "test_k0_softmax": {
+    "max_abs": 7.450580596923828e-09,
+    "mean_abs": 1.4499838829618028e-10,
+    "max_abs_over_max_ref": 9.177225064102916e-08,
+    "dtype": "float32",
+    "atol": 1e-05
+   },
+   "test_k1_flash_decode": {
+    "max_abs": 6.705522537231445e-08,
+    "mean_abs": 1.6894773580133915e-08,
+    "max_abs_over_max_ref": 2.629719382060358e-07,
+    "dtype": "float32",
+    "atol": 0.001
+   },
+   "test_k2_paged_decode": {
+    "max_abs": 7.450580596923828e-08,
+    "mean_abs": 1.648004399612546e-08,
+    "max_abs_over_max_ref": 2.921910424511509e-07,
+    "dtype": "float32",
+    "atol": 0.001
+   },
+   "test_k3_batched_gqa_fp32": {
+    "max_abs": 3.5762786865234375e-07,
+    "mean_abs": 3.176700147378142e-08,
+    "max_abs_over_max_ref": 3.6938929975239835e-07,
+    "dtype": "float32",
+    "atol": 0.001
+   },
+   "test_k3_bf16_vs_fp32_reference": {
+    "kernel": {
+     "max_abs": 0.007367372512817383,
+     "mean_abs": 0.00021603854838758707,
+     "max_abs_over_max_ref": 0.002104963575090681
+    },
+    "sdpa_bf16": {
+     "max_abs": 0.008257627487182617,
+     "mean_abs": 0.0002819052606355399,
+     "max_abs_over_max_ref": 0.0023593221391950336
+    },
+    "kernel_max_elementwise_rel": 0.0038724797777831554,
+    "kernel_max_abs_by_seq_len": {
+     "1": 0.0,
+     "2": 0.007367372512817383,
+     "15": 0.0034418106079101562,
+     "16": 0.0035306215286254883,
+     "17": 0.0037654638290405273,
+     "31": 0.003325819969177246,
+     "64": 0.0017189979553222656,
+     "100": 0.001930832862854004,
+     "255": 0.0008861422538757324,
+     "256": 0.0008852481842041016,
+     "257": 0.0009659528732299805,
+     "511": 0.0007962584495544434,
+     "1000": 0.0009690821170806885,
+     "1024": 0.0004325658082962036,
+     "1500": 0.0004459470510482788,
+     "2048": 0.0002397671341896057
+    },
+    "output_dtype": "torch.bfloat16",
+    "shape": {
+     "R": 16,
+     "n_q_heads": 12,
+     "n_kv_heads": 2,
+     "head_dim": 128
+    }
+   }
+  }
+ },
+ "pytest_output_tail": "============================= test session starts ==============================\nplatform linux -- Python 3.11.12, pytest-9.2.0, pluggy-1.7.0\nrootdir: /root/mini_vllm\nconfigfile: pyproject.toml\ntestpaths: tests\nplugins: anyio-4.16.0\ncollected 13 items / 5 deselected / 8 selected\n\ntests/test_kernel_engine.py ...                                          [ 37%]\ntests/test_kernels.py .....                                              [100%]\n\n==================================== PASSES ====================================\n_________________________ test_t2a_single_decode_step __________________________\n----------------------------- Captured stdout call -----------------------------\nT2a: next-token match=True | max logit abs err 1.562e-01\nT2a OK \u2014 custom kernel decode step matches the model.\n----------------------------- Captured stderr call -----------------------------\nWarning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.\n\nLoading weights:   0%|          | 0/338 [00:00<?, ?it/s]\nLoading weights:  15%|\u2588\u258c        | 52/338 [00:00<00:00, 453.33it/s]\nLoading weights:  29%|\u2588\u2588\u2589       | 98/338 [00:00<00:00, 322.68it/s]\nLoading weights:  41%|\u2588\u2588\u2588\u2588      | 139/338 [00:00<00:00, 332.64it/s]\nLoading weights:  55%|\u2588\u2588\u2588\u2588\u2588\u258c    | 186/338 [00:00<00:00, 364.40it/s]\nLoading weights:  66%|\u2588\u2588\u2588\u2588\u2588\u2588\u258b   | 224/338 [00:00<00:00, 344.32it/s]\nLoading weights:  78%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a  | 262/338 [00:00<00:00, 332.24it/s]\nLoading weights:  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 298/338 [00:00<00:00, 327.90it/s]\nLoading weights: 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 338/338 [00:00<00:00, 350.27it/s]\n------------------------------ Captured log call -------------------------------\nWARNING  huggingface_hub.utils._http:_http.py:993 Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.\n___________________________ test_decode_logits_vs_hf ___________________________\n---------------------------- Captured stderr setup -----------------------------\n\nLoading weights:   0%|          | 0/338 [00:00<?, ?it/s]\nLoading weights:   0%|          | 1/338 [00:00<01:38,  3.43it/s]\nLoading weights:  58%|\u2588\u2588\u2588\u2588\u2588\u258a    | 195/338 [00:00<00:00, 613.60it/s]\nLoading weights:  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 296/338 [00:00<00:00, 634.02it/s]\nLoading weights: 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 338/338 [00:00<00:00, 549.32it/s]\n=========================== short test summary info ============================\nPASSED tests/test_kernel_engine.py::test_t2a_single_decode_step\nPASSED tests/test_kernel_engine.py::test_decode_logits_vs_hf\nPASSED tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler\nPASSED tests/test_kernels.py::test_k0_softmax\nPASSED tests/test_kernels.py::test_k1_flash_decode\nPASSED tests/test_kernels.py::test_k2_paged_decode\nPASSED tests/test_kernels.py::test_k3_batched_gqa_fp32\nPASSED tests/test_kernels.py::test_k3_bf16_vs_fp32_reference\n================== 8 passed, 5 deselected in 65.09s (0:01:05) ==================\n",
+ "local_wall_s": 75.8339409828186
+}

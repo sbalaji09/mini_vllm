@@ -1,0 +1,98 @@
+{
+ "name": "paging_experiment",
+ "written_utc": "20261218T010032Z",
+ "git": {
+  "sha": "e00a83e3f7e7b1b860e2d9d4d27a7e762b65f2a7",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "config": {
+  "n_sequences": 1000,
+  "seed": 0,
+  "short_len": [
+   20,
+   80
+  ],
+  "long_len": [
+   300,
+   512
+  ],
+  "n_blocks": 512,
+  "admission": "FIFO until the first sequence that does not fit",
+  "kind": "accounting simulation: no model, final lengths only"
+ },
+ "mixes": [
+  {
+   "label": "10% long",
+   "n_blocks": 512,
+   "block_size": 16,
+   "n_sequences_offered": 1000,
+   "lengths": {
+    "min": 20,
+    "max": 510,
+    "mean": 86.321
+   },
+   "contiguous": {
+    "concurrent": 16,
+    "used_slots": 1343,
+    "reserved_slots": 8160,
+    "utilization": 0.16458333333333333
+   },
+   "paged": {
+    "concurrent": 86,
+    "used_slots": 7400,
+    "reserved_slots": 8032,
+    "utilization": 0.9213147410358565
+   },
+   "concurrency_ratio": 5.375
+  },
+  {
+   "label": "30% long",
+   "n_blocks": 512,
+   "block_size": 16,
+   "n_sequences_offered": 1000,
+   "lengths": {
+    "min": 20,
+    "max": 512,
+    "mean": 149.536
+   },
+   "contiguous": {
+    "concurrent": 16,
+    "used_slots": 3221,
+    "reserved_slots": 8192,
+    "utilization": 0.3931884765625
+   },
+   "paged": {
+    "concurrent": 48,
+    "used_slots": 7397,
+    "reserved_slots": 7744,
+    "utilization": 0.9551911157024794
+   },
+   "concurrency_ratio": 3.0
+  },
+  {
+   "label": "50% long",
+   "n_blocks": 512,
+   "block_size": 16,
+   "n_sequences_offered": 1000,
+   "lengths": {
+    "min": 20,
+    "max": 512,
+    "mean": 220.878
+   },
+   "contiguous": {
+    "concurrent": 16,
+    "used_slots": 3792,
+    "reserved_slots": 8192,
+    "utilization": 0.462890625
+   },
+   "paged": {
+    "concurrent": 32,
+    "used_slots": 7835,
+    "reserved_slots": 8096,
+    "utilization": 0.9677618577075099
+   },
+   "concurrency_ratio": 2.0
+  }
+ ]
+}

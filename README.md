@@ -1,120 +1,614 @@
 # mini-vLLM
 
-A from-scratch, benchmarked LLM **inference server**. I serve a small off-the-shelf model
-(Qwen2.5-1.5B-Instruct) but write the serving layer myself — the generation loop, a
-continuous-batching scheduler, a paged KV cache, and a custom Triton PagedAttention GPU
-kernel. The model is not the point; the systems around it are.
+A from-scratch LLM inference engine around Qwen2.5-1.5B-Instruct. I use HuggingFace for the
+weights and the layer modules, and I wrote the serving layer: the generation loop, a
+continuous-batching scheduler, a paged KV cache with a block allocator, and a Triton
+PagedAttention decode kernel. It is a Python-callable engine (`engine.submit(prompt)`,
+`engine.run()`). There is no HTTP or OpenAI-compatible API.
 
-Everything below was **measured** on an NVIDIA L4 (24 GB) via Modal, bf16. Where a number has
-a caveat, it's stated — including the places where the naive approach *lost*.
+Every number below comes from a committed JSON in [`bench/results/`](bench/results/). Each
+file records the git SHA, GPU, library versions, every config parameter, and the raw
+per-request records. `python bench/report.py` regenerates the tables in this README from those
+files. GPU runs are on one NVIDIA L4 on Modal, bf16, greedy decoding, torch 2.12.0+cu130,
+triton 3.7.0, transformers 5.10.2.
 
-## Headline results
+## Results at a glance
 
-| Component | Result | Notes |
+| What | Result | Source |
 |---|---|---|
-| **Continuous batching** vs static | **1.50× throughput, ~1.5× lower P99** | 346 vs 231 tok/s; P99 15.0s vs 22.2s, equal memory |
-| **Paged KV cache** vs pad-to-max | **3× (up to ~5×) concurrency**, util **40%→95%** | sequences sustained under a fixed KV budget |
-| **Triton PagedAttention kernel** | numerically exact (~1e-7 vs torch); **~99× faster** per-op than the gather it replaces | caveat below |
-| End-to-end generation **through the kernel** | coherent text, per-step logits match HF SDPA to ~0.15 (bf16) | the full loop closed |
+| Continuous vs static batching, 1000 Dolly prompts, all arriving at once, B=32 | 387.6 ± 1.7 vs 298.1 ± 1.3 output tok/s, **1.30×**. P99 latency 216 s vs 277 s, 1.28× lower | [closed](bench/results/bench_closed_20261218T075054Z.json) |
+| Same comparison on the original 16-prompt workload, N=100, B=16 | 255.6 vs 158.6 tok/s, **1.61 ± 0.02×**. P99 latency 1.58× lower | [legacy](bench/results/bench_legacy_20261218T072021Z.json) |
+| Continuous vs static under Poisson arrivals, 4 rates | P99 latency 1.8× to 2.0× lower at every rate. Throughput 1.25× and 1.29× once load exceeds static's capacity | [open](bench/results/bench_open_20261218T013632Z.json) |
+| Paged vs pad-to-max KV allocation (accounting simulation, no model) | 2.0×, 3.0× and 5.4× more concurrent sequences for 50%, 30% and 10% long sequences. Utilization 46.3%, 39.3%, 16.5% becomes 96.8%, 95.5%, 92.1% | [paging](bench/results/paging_experiment_20261218T010032Z.json) |
+| Triton paged decode kernel vs the per-sequence gather it replaces (microbenchmark) | 0.159 vs 15.9 ms, **100×** (fp32). Against SDPA on an already-contiguous cache in bf16, 3.6× | [microbench](bench/results/bench_microbench_20261218T010752Z.json) |
+| Full generation through the kernel (`paged_kernel_engine.py`), same 1000 prompts | 570.1 ± 2.6 tok/s eager. 866.9 ± 4.8 tok/s with the decode step replayed from CUDA graphs. The engine started at 212.7 tok/s before its K/V writes were vectorized | [closed](bench/results/bench_closed_20261218T065144Z.json), [profile](bench/results/bench_profile_20261218T054219Z.json) |
+| Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× static**, P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
+| Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
+| GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
+| Kernel numerics | fp32 max error ≤ 3.6e-7. bf16 within one bf16 ulp of fp32 math. Over 192 decode steps, the kernel engine's logit error vs fp32 equals HF bf16's own (max 1.09, top-1 99.48% for both) | [tests](bench/results/bench_tests_20261218T054417Z.json) |
+
+What changed from the previous version of this README: the 1.50× throughput claim holds on
+its original workload (1.59×) and shrinks to 1.29× on 1000 real prompts. The absolute
+tok/s numbers came in about 30% lower than the June run for every engine, so the ratios hold
+while the absolute numbers do not. "Equal memory" only held on the short legacy prompts:
+on Dolly, static batching pads every batch to its longest prompt and peaks at 13.8 GB
+against 6.1 GB for continuous. The "~0.15 logit error" was one decode step; across 192 steps
+the maximum is 0.875 against HF bf16. The kernel engine first measured 0.56× the contiguous
+engine; vectorizing its K/V writes and replaying its decode step from CUDA graphs (next
+section) made it the fastest engine here.
+
+## Methodology and caveats
+
+- **Workloads.** `dolly15k`: 1000 prompts sampled with seed 0 from databricks-dolly-15k
+  (CC BY-SA 3.0, human-written instructions), prompts up to 1024 tokens. With a 128-token cap,
+  outputs run from 3 tokens to the cap, median 98, and 41% hit the cap. `legacy`: the original 16
+  hand-written prompts cycled to N=100. [`bench/make_prompts.py`](bench/make_prompts.py)
+  rebuilds the prompt files byte for byte from pinned source revisions; the `.meta.json` next
+  to each file records the source sha256.
+- **Closed loop** means all N requests arrive at t=0. Latency then mostly measures queueing,
+  and P99 is close to the total run time. **Open loop** means Poisson arrivals at a fixed rate,
+  200 requests per rate. Static's capacity on this workload is about 3.5 req/s and
+  continuous's about 4.5 req/s, so the 4.5 and 6.0 req/s points are overload. Their P99 grows
+  with N and is not a steady-state number.
+- **Equal capacity.** Every engine gets the same maximum batch B. Static batching takes
+  whatever has arrived (up to B) whenever it is idle and runs it to completion. A static
+  request finishes when its batch returns.
+- **One clock for every engine.** The harness steps each continuous engine through the same
+  admit, decode, retire sequence its own `step()` uses and stamps first-token and finish times
+  itself, so all engines are measured the same way.
+- **Repetitions.** 3 runs per configuration, engines interleaved within each run, mean ±
+  standard deviation across runs. The run-to-run spread is under 1% in closed loop.
+- **Correctness during benchmarks.** Every run asserts that all requests finished with at
+  least one token and that the paged engines returned every KV block to the pool.
+- **Host-bound, so the CPU matters.** The engines spend most of each step in Python, not on
+  the GPU (an eager kernel-engine decode step is 42 ms with 19 ms of GPU work). Absolute tok/s
+  therefore depends on the host CPU Modal assigns, which the sandbox does not report. This is
+  the likely reason for the ~30% gap from the June numbers. That is an inference, not
+  measured.
+- **Open loop predates one change.** The open-loop run is from before `scheduler.py` stopped
+  calling `torch.cuda.synchronize()` in its always-on timers. The closed and legacy runs before
+  and after that change show no measurable difference (381.5 vs 387.8 tok/s, inside the
+  cross-machine spread that also moved unchanged static by 1%). The kernel engine was not run
+  open loop.
+- **Not measured.** The paged-gather engine was not run on the 1000-prompt workload: at about
+  85 tok/s one run costs ~16 GPU-minutes, over this round's budget. Its number comes from the
+  legacy workload.
 
 ## The core ideas
 
-- **Prefill vs decode.** Prefill processes the whole prompt in one pass (compute-bound).
-  Decode emits one token per step and reloads all model weights from HBM each step
-  (memory-bound). The KV cache is what makes decode tractable: cache K and V (reused by every
-  future query), not Q (used once).
-- **Why batching helps is a *memory* fact.** Decode reloads the weights regardless of batch
-  size, so batching amortizes that fixed cost across B sequences — throughput scales with B
-  until KV-cache memory runs out. (On CPU, which is compute-bound, batching buys nothing —
-  see Phase 1.)
-- **Static batching wastes the GPU two ways:** padding (short prompts padded to the longest)
-  and head-of-line blocking (short sequences trapped until the longest in the batch finishes).
-- **Continuous batching** fixes both by scheduling at the *token* level: admit/retire
-  sequences every step so no slot idles. **Paging** fixes KV-cache fragmentation by storing
-  K/V in fixed blocks with a per-sequence block table — OS virtual memory for the cache.
+- **Prefill vs decode.** Prefill processes the whole prompt in one pass and is compute-bound.
+  Decode emits one token per step and rereads all model weights from HBM each step, so it is
+  memory-bound. The KV cache makes decode tractable: cache K and V, which every future query
+  reuses, not Q, which is used once.
+- **Why batching helps.** Decode pays a fixed cost per step, so batching spreads it across B
+  sequences. On a GPU that fixed cost is the weight reload. In this codebase it is also the
+  Python work per step, because the engines are host-bound (see the profile below).
+- **Static batching wastes the GPU in two places.** Short prompts get padded to the longest
+  one, and short sequences wait until the longest sequence in their batch finishes.
+- **Continuous batching** schedules at the token level: it admits and retires sequences every
+  step, so no slot idles. **Paging** stores K/V in fixed 16-token blocks with a per-sequence
+  block table, the same idea as OS virtual memory, so a sequence never reserves space it does
+  not use.
 
-## What I built (vs. what's library)
+## What I built and what is library
 
-The model weights and forward pass are HuggingFace; **everything else is mine**:
+HuggingFace provides the weights and the layer modules. I wrote everything else:
 
-- **Generation loop** — greedy decode with KV-cache feedback (`engine.py`).
-- **Continuous-batching scheduler** — token-level admit/decode/retire over a *persistent
-  batched KV cache* (`scheduler.py`).
-- **Paged KV cache** — block allocator, per-sequence block table, free-block pool
-  (`kv_cache.py`); a paged generation engine (`paged_engine.py`).
-- **Triton PagedAttention kernel** — flash-decode with online softmax, paged block reads,
-  and GQA (`paged_attention.py`); a generation engine that runs through it
-  (`paged_kernel_engine.py`).
+- **Generation loop.** Greedy decode with KV-cache feedback (`engine.py`).
+- **Continuous-batching scheduler.** Token-level admit, decode and retire over a persistent
+  batched KV cache (`scheduler.py`).
+- **Paged KV cache.** Block allocator, per-sequence block table and free-block pool
+  (`kv_cache.py`), plus an engine that runs generation through it (`paged_engine.py`).
+- **Triton PagedAttention kernel.** Flash-decode with online softmax, block-table reads and
+  GQA (`paged_attention.py`), plus an engine that owns the decode forward and runs attention
+  through the kernel (`paged_kernel_engine.py`).
 
-## The phases (and the honest story)
+## How it got here
 
-### Phase 0 — baseline
+**Phase 0, baseline.** A single-request greedy loop, a pad-to-max static-batch baseline and a
+metrics harness.
 
-Single-request greedy loop, a naive static-batch baseline (pad-to-max, lockstep), and a
-metrics harness (TTFT, TPOT, throughput, P50/P99, peak memory). The number to beat.
+**Phase 1, continuous batching.** The first version kept a separate KV cache per sequence and
+re-batched them every step. It lost to static batching on the L4 because most of each step
+went to copying caches (measured in June with code that no longer exists, so no number is
+given here). The fix was one persistent batched cache, grown in place each step and reshaped
+only when batch membership changes. On the legacy workload the scheduler's own timers now
+split its time into 76% decode forward, 18% prefill and 6% cache management. On the
+1000-prompt Dolly run at B=32 the split is 70%, 18% and 12%.
 
-### Phase 1 — continuous batching → 1.50×, after a real fight
+**Phase 2, paged KV cache.** Fixed 16-token blocks, a block table per sequence and a free
+pool. The accounting simulation shows the concurrency gain under a fixed block budget. In
+PyTorch, attention needs contiguous K/V, so `paged_engine.py` gathers the blocks into a
+contiguous tensor every step. That costs throughput: 83.3 tok/s on the legacy workload, 0.34×
+the contiguous engine. Paging in pure PyTorch buys memory, not speed.
 
-The first implementation kept a separate KV cache per sequence and **re-batched them every
-step**. On the L4 it *lost*: **0.69× static**. Profiling the engine showed why — **57% of
-wall-clock was KV-cache copy churn** (per-step pad/concat/extract), only 35% was the actual
-forward. The fix was a **persistent batched cache** grown in place on the hot path and
-reshaped only when batch membership changes, plus removing per-row GPU syncs. Result:
-**1.50× throughput and ~1.5× lower P99** at equal memory, with the time breakdown flipping to
-76% real forward / 18% prefill / 6% cache management. *Measure, diagnose, fix, re-measure.*
+**Phase 4, a Triton PagedAttention kernel.** A real PagedAttention kernel attends over the
+blocks in place, with no gather. I built it as a ladder (softmax, contiguous flash-decode,
+paged, batched with GQA), each step tested against a PyTorch reference. In isolation it is
+100× faster than the per-sequence gather it replaces, and 3.6× faster than SDPA over an
+already-contiguous cache in bf16. Part of the second number is the kernel skipping padding
+that dense SDPA still attends over.
 
-### Phase 2 — paged KV cache → 3× concurrency
+End to end, the engine built around the kernel first ran at 212.7 tok/s, slower than the
+contiguous engine's 381.5. The profile showed why
+([before](bench/results/bench_profile_20261218T011618Z.json)). The kernel was 2.8 ms of GPU
+time per decode step, but the step took 78 ms, and 58% of its host time was a Python loop
+writing each row's new K/V into the pool: one small copy per row, per layer, per K/V, 1,792
+copies per step at 32 rows. Prefill was worse: `scatter_prompt` copied the prompt one token
+at a time, 95% of a 583-token prompt's admission.
 
-Fixed 16-token blocks, a per-sequence block table, and a free-block pool. Under a fixed block
-budget, paged allocation fits **3× (up to ~5×)** the concurrent sequences of contiguous
-pad-to-max, lifting KV-cache utilization from **~40% to ~95%** — internal fragmentation is
-bounded to <1 block per sequence, vs. pad-to-max where one long sequence forces every slot to
-reserve its length. An end-to-end paged engine (gather blocks → forward → scatter) is
-equivalence-verified token-for-token against the single-sequence reference.
+The fix is a slot mapping, as in vLLM. Each new token's `(block, offset)` is computed once
+per step on the GPU from the block table and sequence lengths
+(`kv_cache.last_token_slots`), and each layer writes all rows with one indexed assignment.
+Prefill writes all prompt tokens of a layer at once (`PagedKVCache.write_prompt`). A test
+checks the new path is bit-identical to the old per-token one on a fragmented pool.
+([after](bench/results/bench_profile_20261218T032810Z.json))
 
-**Honest cost:** in pure PyTorch, attention needs contiguous K/V, so the paged engine must
-*gather* scattered blocks into a contiguous tensor every step — measured at **2.87× slower**
-than the contiguous engine (slower than static, too). So **PyTorch paging is a memory/
-concurrency tool, not a throughput tool.** That motivated Phase 4.
+| | before | after |
+|---|---|---|
+| decode step, 32 rows | 77.7 ms | 41.6 ms (`scheduler.py`: 55.5 ms) |
+| kernel launches per decode step | 2,962 | 1,235 |
+| admission, 46-token prompt | 125 ms | 49 ms |
+| admission, 583-token prompt | 1,048 ms | 54 ms |
+| closed loop, 1000 Dolly prompts | 212.7 tok/s | 580.8 tok/s |
+| legacy workload | 177.5 tok/s | 287.3 tok/s |
 
-### Phase 4 — a Triton PagedAttention kernel → closing the loop
+Sources: before, [closed](bench/results/bench_closed_20261218T013937Z.json) and
+[legacy](bench/results/bench_legacy_20261218T010152Z.json); after,
+[closed](bench/results/bench_closed_20261218T040009Z.json) and
+[legacy](bench/results/bench_legacy_20261218T033445Z.json).
 
-The gather is exactly what a real PagedAttention CUDA/Triton kernel removes by attending over
-the blocks **in place**. Built it as a ladder (softmax → contiguous flash-decode → paged →
-batched + GQA), each step verified against a torch reference to **~1e-7**. The kernel does
-online softmax, reads K/V directly from the block table, and handles GQA.
+The gain is largest on Dolly because its long prompts made the per-token prefill copy
+dominate. The kernel engine also beats `scheduler.py` there because `scheduler.py` copies
+its whole batched cache on every admission and retirement, and pads every row to the longest
+sequence in the batch (inferred from its timers: cache management is 12% of its time on this
+workload, against 6% on the short legacy prompts). The remaining decode cost is the host
+side of the HuggingFace layer calls, 26 of the 42 ms.
 
-- **Microbenchmark:** kernel 0.158 ms/step vs gather+attend 15.6 ms/step ≈ **99× faster**.
-  *Caveat (cited honestly):* the baseline is the naive per-sequence-loop gather, so this
-  bundles copy-avoidance + kernel fusion + Python-overhead removal — not pure memory savings.
-- **End-to-end (Tier 2):** a generation engine that owns the decode forward — reusing the
-  model's projections/RoPE/norms/MLP but replacing attention with the kernel reading the
-  paged pool. Per-step logits match HF SDPA to **~0.15** (bf16), and it generates coherent
-  text. Long-sequence token divergence from the reference is **reduction-order**, not a
-  correctness bug (same math, different summation order; the per-step match is the proof).
+**CUDA graphs for the decode step.** After that fix the GPU did 19 ms of work in a 42 ms step:
+the rest was Python issuing ~1,235 kernel launches through the HF modules. A CUDA graph
+records those launches once and replays them with one call. `DecodeGraphs` in
+`paged_kernel_engine.py` captures the decode forward once per batch-size bucket (1, 2, 4, 8,
+16, 24, 32) with static input buffers. Each step copies the token ids, sequence lengths and a
+fixed-width block table into the buffers and replays the graph. A batch is padded up to the
+next bucket with rows that read and write only one reserved scratch block, so padding never
+touches real K/V. This is the same design as vLLM's decode graphs.
 
-## Benchmark methodology
+The decode step went from 41.5 ms to 20.7 ms on 32 rows, about the GPU time, so the step is
+no longer host-bound ([profile](bench/results/bench_profile_20261218T054219Z.json)). End to end on the 1000 Dolly prompts, throughput went
+from 570.1 to 866.9 tok/s ([closed](bench/results/bench_closed_20261218T065144Z.json)); on the legacy workload, from 299.1 to 504.0 tok/s
+([legacy](bench/results/bench_legacy_20261218T055025Z.json)). Capture takes about 1.1 s at engine setup and adds about 0.1 GB of peak
+memory. Graph logits are bit-identical to eager ones in a test, including a batch padded from
+6 to 8 rows. In greedy generation over 24 prompts, 23 match the eager engine exactly and the
+one divergence is a bf16 tie ([tests](bench/results/bench_tests_20261218T054417Z.json)).
 
-- **Equal capacity B** for every system — we compare scheduling/cache policy, not batch size.
-- **Varied-length workload** (short queries + long generations); length variance is what
-  exposes padding waste and head-of-line blocking. Uniform lengths hide the win.
-- **Fair static baseline** = chunked at capacity B, each chunk pad-to-max and lockstep.
-- **GPU for headline numbers**, CPU/fp32 for correctness and harness validation (the
-  throughput story is a memory-bound GPU effect).
-- **Correctness gate:** greedy is deterministic, so the continuous/paged engines must match an
-  independently-written single-sequence loop token-for-token (verified alone and in
-  mixed-length batches).
+End to end the gain is 1.5×, not the 2× of the decode step, because prefill is untouched:
+each admission is still a batch-1 HuggingFace forward (about 49 ms for a median prompt). At
+roughly 1000 such admissions in a 97 s run, prefill is about half the time now (estimated
+from the profile medians, not measured end to end). Batched prefill is the next lever.
+
+**Batched prefill.** The harness now times each engine's admit and decode phases. Without
+graphs but serial prefill, admission took 42.2 s of a 97 s run on 1000 Dolly prompts, so the estimate
+above held ([closed](bench/results/bench_closed_20261218T075054Z.json)). Batching the prefills alone helped little, because in steady state
+rows retire one at a time: 1000 admissions spread over about 2,650 steps meant 1.3 requests
+per admitting step, so most batches had one request. So batching needs a scheduling policy too. With `min_admit=4`, while rows
+are running the engine waits until 4 slots are free (or the queue is shorter than 4) and then
+prefills them together. vLLM's `scheduler_delay_factor` makes the same trade.
+
+Admitted requests are sorted by length and prefilled in left-padded groups under a padded-token
+budget (8192), one HuggingFace forward per group with `logits_to_keep=1` so a batch of long
+prompts doesn't produce a multi-gigabyte logits tensor. One indexed write per layer moves the
+whole group's K/V into the pool (`PagedKVCache.write_prompts`).
+
+| per closed-loop run, 1000 Dolly prompts, means of 3 | serial prefill | batched | batched + `min_admit=4` |
+|---|---|---|---|
+| output tok/s | 868.0 | 915.1 | 1,034.1 |
+| time in admission (prefill) | 42.2 s | 36.9 s | 22.9 s |
+| time in decode | 54.6 s | 54.6 s | 58.2 s |
+| requests admitted per admitting step | 1.3 | 1.3 | 4.7 |
+
+Waiting for free slots costs decode time (about 100 more steps, with slots idle), and admitting
+in groups of 8 lost to groups of 4 in a smoke run for that reason ([smoke](bench/results/bench_smoke_prefill_20261218T070826Z.json)). On the legacy
+workload the policy gives 510.9 to 650.7 tok/s ([legacy](bench/results/bench_legacy_20261218T072021Z.json)).
+
+The open-loop run checks whether waiting costs time to first token. It doesn't: at low load the
+queue is shorter than 4, so admission is immediate. At 9 and 12 req/s P99 TTFT drops from 0.69 to
+0.36 s and from 2.62 to 1.46 s, because fewer single-request prefills stall the shared decode
+step ([open](bench/results/bench_open_kernel_20261218T072724Z.json)).
+
+Correctness: in fp32 on CPU, a left-padded batched prefill gives each prompt the same K/V as
+prefilling it alone to within 8e-6, and a seeded position bug shows up as a 68% error. On GPU in
+bf16 the gap is 4.2% at the deepest layer, accumulated rounding that starts at 0 in layer 0. All
+8 batched first tokens match serial ones, and in greedy generation over 24 prompts every
+divergence from the serial engine is a bf16 tie ([tests](bench/results/bench_tests_20261218T071316Z.json)).
+
+**Batch size.** With host overhead gone, a decode step at 32 rows took about the GPU's own
+time, so more rows per step is the next lever: decode rereads all the weights every step
+however many rows it serves. Same 1000 Dolly prompts, one host, 3 runs each ([sweep](bench/results/bench_batch_sweep_20261218T201545Z.json)):
+
+| B | kernel engine tok/s | P99 latency | decode step | peak memory | `scheduler.py` tok/s | its step |
+|---|---|---|---|---|---|---|
+| 32 | 1,075.6 ± 2.9 | 77.4 s | 20.7 ms | 5.1 GB | 426.6 ± 1.3 | 62.6 ms |
+| 64 | 1,513.5 ± 0.8 | 55.3 s | 24.8 ms | 6.3 GB | 389.9 ± 0.4 | 130.2 ms |
+| 128 | 2,018.1 ± 0.5 | 41.5 s | 30.5 ms | 8.5 GB | 324.9 ± 0.1 | 279.3 ms |
+
+Four times the rows costs the kernel engine 1.5× the step time. `scheduler.py` goes the other
+way: its contiguous cache is re-padded and concatenated across the whole batch on every
+admission and retirement, and its per-row host work grows with B, so its step time grows
+faster than B. Static batching was left out above B=32: its prefill builds full
+`[B, L, vocab]` logits, about 19 GB at B=64 on these prompts. (Step times here are decode plus
+retire, timed by the harness.)
+
+At B=128 the kernel engine spends 19.7 s admitting and 22.1 s decoding, so prefill is half of
+the run again. This run's host was faster than the earlier ones (B=32 here: 1,075.6 vs 1,034.1
+tok/s), which is why ratios are only compared within one file. A first attempt at this sweep
+was killed by Modal mid-run (SIGTERM) and retried on a new host; its numbers were discarded.
+
+**Prompt-block sharing.** GRPO generates G samples per prompt, and all G start from the same
+prompt K/V. `engine.submit_group(prompt, n)` prefills the prompt once and forks the result:
+`PagedKVCache.fork` gives each sample a block table that points at the prompt's full blocks
+and a private copy of its partial last block. The allocator counts references, so a shared
+block returns to the pool when the last sample holding it retires, and freeing a block twice
+raises. Tokens are only ever written into a table's last block, which is always private, so no
+sample can write into a shared block and no copy-on-write path is needed. vLLM's prefix sharing
+works the same way, with hashing to find shared prefixes across unrelated requests.
+
+On a GRPO-shaped rollout ([sharing](bench/results/bench_rl_sharing_20261218T212357Z.json)), 64 GSM8K prompts × 8 samples at B=128 with a 256-token
+cap, 3 runs:
+
+| | 8 separate submissions | `submit_group(prompt, 8)` |
+|---|---|---|
+| output tok/s | 3,445.8 ± 52.4 | 3,700.2 ± 30.1 |
+| time in admission (prefill) | 3.90 s | 1.76 s |
+| time in decode | 30.6 s | 30.2 s |
+| peak KV blocks in use | 2,337 | 1,743 |
+
+The throughput gain is small because on this workload prefill was only about 11% of the run:
+GSM8K prompts are short (about 90 tokens) and the answers long. The memory saving is the larger
+effect. A prompt is about a quarter of each sequence, and 7 of its 8 copies are gone, so peak KV
+use drops by 25%, which leaves room for more concurrent samples under a fixed KV budget.
+
+Decoding is still greedy, so a group's 8 samples are identical here. That keeps decode work nearly
+equal on both sides: 118,976 vs 118,128 output tokens, because bf16 noise from a different batch
+composition changes the length of a few sequences; tok/s is per token, so the comparison holds. It
+also makes a strict test: every shared sample matched its
+separately submitted copy token for token over 16 sequences, and two prompts (one with a partial
+last block, one without) used 10 KV blocks shared against 28 separate ([tests](bench/results/bench_tests_20261218T211934Z.json)). CPU tests
+cover reference counting, the fork layout and tail copy, that a sample growing past its copied
+block never touches the shared ones, and that any free order returns every block.
 
 ## Honest limitations
 
-- PyTorch paging is **slower per-op** than the contiguous cache (the gather); the throughput
-  recovery requires the custom kernel.
-- The Triton kernel and SDPA differ in reduction order, so bf16 generation drifts from the
-  reference over long sequences (expected; per-step logits agree).
-- **Greedy decoding only**; no sampling.
-- **No preemption/recompute** — a sequence that can't get a block mid-prefill leaks its
-  partial blocks; budgets are sized generously to avoid it (real systems preempt).
-- Per-request (unbatched) prefill; single GPU.
+- Greedy decoding only. No sampling, no logprobs. A group's samples are therefore identical;
+  RL needs sampling before `submit_group` produces useful rollouts.
+- No HTTP API. Callers use the Python engine directly.
+- The engines are host-bound. Python work per step, not GPU time, limits throughput.
+- No preemption. When the paged pool runs out, `paged_kernel_engine.py` delays admission
+  until blocks free up. Admission reserves every block a sequence can reach (prompt +
+  max_new_tokens), so a row never runs out mid-decode; the cost is lower concurrency when most
+  answers stop well short of the cap. vLLM instead admits optimistically and preempts.
+  `paged_engine.py` still has the old behavior: it leaks the partial blocks or silently drops
+  K/V. Benchmarks size the pool so exhaustion cannot happen and assert that no block leaks.
+- Only `<|im_end|>` stops generation (the model also emits `<|endoftext|>`), and
+  `max_new_tokens=1` yields 2 tokens in `scheduler.py` and `paged_engine.py`.
+- In bf16 the kernel engine and `scheduler.py` produce different greedy text for some prompts.
+  On 24 prompts, 16 were identical and every divergence happened at a bf16 tie: the two tokens'
+  logits differed by 0 or 0.125.
+- Static batching cannot run above B=32 on the Dolly prompts (full prefill logits). The
+  batch-size sweep compares only the continuous engines.
+- Batched prefill is opt-in (`prefill_batch_tokens`, `min_admit`); the default engine
+  still prefills one request per forward. One GPU.
+- CUDA graphs cover decode only, up to 2048 tokens per sequence (the graphs' fixed block-table
+  width). Longer sequences fall back to eager decode.
+
+## Full results
+
+Generated by `python bench/report.py` from the newest committed file of each kind.
+
+### Legacy configuration
+
+Source: [`bench/results/bench_legacy_20261218T072021Z.json`](bench/results/bench_legacy_20261218T072021Z.json) · workload `legacy`, N=100, B=16, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `5369d90`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| static | 158.6 ± 1.9 | 3.09 ± 0.04 | 21.53 ± 0.34 | 31.97 ± 0.40 | 32.33 ± 0.39 | 32.33 ± 0.39 | 16.30 ± 0.29 | 32.01 ± 0.40 | 3564 ± 76 |
+| continuous | 255.6 ± 2.6 | 4.82 ± 0.05 | 9.19 ± 0.20 | 17.25 ± 0.22 | 20.43 ± 0.22 | 20.75 ± 0.21 | 7.60 ± 0.20 | 15.65 ± 0.22 | 3551 ± 76 |
+| paged_gather | 85.5 ± 0.4 | 1.61 ± 0.01 | 28.98 ± 0.04 | 55.25 ± 0.13 | 61.61 ± 0.25 | 62.00 ± 0.26 | 24.16 ± 0.04 | 50.43 ± 0.03 | 3615 ± 76 |
+| paged_kernel | 290.9 ± 4.8 | 5.52 ± 0.09 | 8.13 ± 0.11 | 15.27 ± 0.25 | 17.54 ± 0.29 | 18.12 ± 0.30 | 6.76 ± 0.09 | 13.92 ± 0.23 | 3421 ± 76 |
+| paged_kernel_graphs | 510.9 ± 2.3 | 9.70 ± 0.04 | 5.06 ± 0.03 | 8.98 ± 0.05 | 10.06 ± 0.05 | 10.31 ± 0.05 | 4.15 ± 0.02 | 8.39 ± 0.05 | 3455 ± 54 |
+| paged_kernel_graphs_bp | 594.0 ± 1.5 | 11.20 ± 0.03 | 3.87 ± 0.02 | 7.61 ± 0.02 | 8.72 ± 0.02 | 8.93 ± 0.02 | 3.07 ± 0.01 | 6.98 ± 0.01 | 3535 ± 30 |
+| paged_kernel_graphs_bp_min4 | 650.7 ± 4.0 | 12.52 ± 0.08 | 3.53 ± 0.03 | 6.60 ± 0.06 | 7.99 ± 0.05 | 7.99 ± 0.05 | 2.55 ± 0.02 | 5.88 ± 0.05 | 3549 ± 5 |
+
+continuous ÷ static throughput: 1.61 ± 0.02× · static ÷ continuous P99 latency: 1.58 ± 0.03× (above 1 means continuous is better)  
+paged_gather ÷ static throughput: 0.54 ± 0.01× · static ÷ paged_gather P99 latency: 0.52 ± 0.01× (above 1 means paged_gather is better)  
+paged_kernel ÷ static throughput: 1.83 ± 0.05× · static ÷ paged_kernel P99 latency: 1.84 ± 0.05× (above 1 means paged_kernel is better)  
+paged_kernel_graphs ÷ static throughput: 3.22 ± 0.04× · static ÷ paged_kernel_graphs P99 latency: 3.22 ± 0.04× (above 1 means paged_kernel_graphs is better)  
+paged_kernel_graphs_bp ÷ static throughput: 3.74 ± 0.04× · static ÷ paged_kernel_graphs_bp P99 latency: 3.71 ± 0.04× (above 1 means paged_kernel_graphs_bp is better)  
+paged_kernel_graphs_bp_min4 ÷ static throughput: 4.10 ± 0.06× · static ÷ paged_kernel_graphs_bp_min4 P99 latency: 4.05 ± 0.06× (above 1 means paged_kernel_graphs_bp_min4 is better)
+
+
+### Closed loop, N=1000
+
+Source: [`bench/results/bench_closed_20261218T075054Z.json`](bench/results/bench_closed_20261218T075054Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `5369d90`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| static | 298.1 ± 1.3 | 3.54 ± 0.02 | 135.97 ± 0.77 | 254.82 ± 1.11 | 276.83 ± 1.13 | 282.45 ± 1.24 | 128.44 ± 0.76 | 268.52 ± 1.11 | 14032 ± 49 |
+| continuous | 387.6 ± 1.7 | 4.59 ± 0.02 | 104.96 ± 0.58 | 195.09 ± 0.83 | 216.10 ± 0.96 | 217.74 ± 0.96 | 99.31 ± 0.57 | 210.48 ± 0.89 | 6348 ± 49 |
+| paged_kernel_graphs | 868.0 ± 6.6 | 10.33 ± 0.08 | 48.58 ± 0.51 | 87.80 ± 0.73 | 96.22 ± 0.74 | 96.77 ± 0.73 | 45.90 ± 0.49 | 93.62 ± 0.75 | 4539 ± 15 |
+| paged_kernel_graphs_bp | 915.1 ± 6.5 | 10.93 ± 0.08 | 45.48 ± 0.31 | 82.92 ± 0.64 | 90.92 ± 0.65 | 91.53 ± 0.65 | 42.94 ± 0.33 | 88.35 ± 0.64 | 5215 ± 0 |
+| paged_kernel_graphs_bp_min4 | 1034.1 ± 0.9 | 12.34 ± 0.01 | 40.08 ± 0.08 | 73.15 ± 0.05 | 80.50 ± 0.07 | 81.04 ± 0.07 | 37.95 ± 0.08 | 78.22 ± 0.06 | 5215 ± 0 |
+
+continuous ÷ static throughput: 1.30 ± 0.00× · static ÷ continuous P99 latency: 1.28 ± 0.00× (above 1 means continuous is better)  
+paged_kernel_graphs ÷ static throughput: 2.91 ± 0.01× · static ÷ paged_kernel_graphs P99 latency: 2.88 ± 0.01× (above 1 means paged_kernel_graphs is better)  
+paged_kernel_graphs_bp ÷ static throughput: 3.07 ± 0.02× · static ÷ paged_kernel_graphs_bp P99 latency: 3.04 ± 0.02× (above 1 means paged_kernel_graphs_bp is better)  
+paged_kernel_graphs_bp_min4 ÷ static throughput: 3.47 ± 0.01× · static ÷ paged_kernel_graphs_bp_min4 P99 latency: 3.44 ± 0.01× (above 1 means paged_kernel_graphs_bp_min4 is better)
+
+
+### Open loop
+
+Source: [`bench/results/bench_open_20261218T013632Z.json`](bench/results/bench_open_20261218T013632Z.json) · workload `dolly15k`, N=200, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `76363e8`
+
+
+**Offered load 1.5 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| static | 121.0 ± 6.3 | 1.44 ± 0.07 | 8.37 ± 0.24 | 10.54 ± 0.17 | 11.35 ± 0.45 | 11.51 ± 0.48 | 2.84 ± 0.08 | 5.59 ± 0.12 | 5871 ± 613 |
+| continuous | 123.9 ± 6.0 | 1.48 ± 0.07 | 4.13 ± 0.15 | 5.94 ± 0.09 | 6.27 ± 0.25 | 6.32 ± 0.23 | 0.07 ± 0.00 | 0.17 ± 0.03 | 3785 ± 42 |
+
+continuous ÷ static throughput: 1.02 ± 0.01× · static ÷ continuous P99 latency: 1.81 ± 0.11× (above 1 means continuous is better)
+
+**Offered load 3.0 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| static | 223.3 ± 14.3 | 2.65 ± 0.16 | 10.21 ± 0.39 | 13.25 ± 0.94 | 14.41 ± 1.00 | 14.68 ± 1.00 | 3.64 ± 0.27 | 7.79 ± 0.81 | 8814 ± 314 |
+| continuous | 238.5 ± 12.6 | 2.83 ± 0.14 | 4.92 ± 0.27 | 6.94 ± 0.27 | 7.62 ± 0.48 | 7.72 ± 0.44 | 0.08 ± 0.00 | 0.19 ± 0.02 | 4199 ± 29 |
+
+continuous ÷ static throughput: 1.07 ± 0.03× · static ÷ continuous P99 latency: 1.89 ± 0.05× (above 1 means continuous is better)
+
+**Offered load 4.5 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| static | 260.6 ± 4.8 | 3.08 ± 0.07 | 16.63 ± 2.50 | 22.51 ± 2.71 | 24.89 ± 3.54 | 25.42 ± 4.09 | 7.92 ± 2.21 | 17.81 ± 2.02 | 11416 ± 231 |
+| continuous | 325.2 ± 11.5 | 3.86 ± 0.13 | 7.31 ± 1.00 | 10.66 ± 1.05 | 12.33 ± 2.12 | 12.69 ± 2.02 | 0.13 ± 0.03 | 3.09 ± 1.63 | 4899 ± 121 |
+
+continuous ÷ static throughput: 1.25 ± 0.03× · static ÷ continuous P99 latency: 2.03 ± 0.07× (above 1 means continuous is better)
+
+**Offered load 6.0 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| static | 265.3 ± 5.8 | 3.15 ± 0.06 | 21.90 ± 0.42 | 30.99 ± 1.85 | 33.37 ± 1.76 | 33.47 ± 1.78 | 11.98 ± 0.38 | 25.08 ± 3.13 | 11683 ± 0 |
+| continuous | 341.0 ± 2.8 | 4.03 ± 0.04 | 11.67 ± 1.37 | 17.25 ± 1.78 | 18.36 ± 2.31 | 18.82 ± 2.21 | 2.68 ± 0.88 | 10.95 ± 1.31 | 5167 ± 213 |
+
+continuous ÷ static throughput: 1.29 ± 0.02× · static ÷ continuous P99 latency: 1.83 ± 0.13× (above 1 means continuous is better)
+
+
+### Open loop, kernel engine admission policy
+
+Source: [`bench/results/bench_open_kernel_20261218T072724Z.json`](bench/results/bench_open_kernel_20261218T072724Z.json) · workload `dolly15k`, N=200, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `5369d90`
+
+
+**Offered load 3.0 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs | 251.3 ± 13.5 | 2.97 ± 0.15 | 1.91 ± 0.03 | 2.59 ± 0.04 | 2.93 ± 0.23 | 2.99 ± 0.20 | 0.05 ± 0.00 | 0.13 ± 0.01 | 4300 ± 49 |
+| paged_kernel_graphs_bp_min4 | 250.1 ± 12.7 | 2.97 ± 0.15 | 1.82 ± 0.01 | 2.58 ± 0.04 | 2.86 ± 0.13 | 2.93 ± 0.15 | 0.05 ± 0.00 | 0.10 ± 0.00 | 4332 ± 32 |
+
+**Offered load 6.0 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs | 483.8 ± 22.8 | 5.75 ± 0.28 | 2.28 ± 0.09 | 3.41 ± 0.15 | 3.71 ± 0.32 | 3.82 ± 0.30 | 0.05 ± 0.00 | 0.15 ± 0.02 | 4328 ± 0 |
+| paged_kernel_graphs_bp_min4 | 482.1 ± 23.0 | 5.75 ± 0.28 | 2.17 ± 0.07 | 3.27 ± 0.10 | 3.52 ± 0.24 | 3.59 ± 0.28 | 0.05 ± 0.00 | 0.11 ± 0.00 | 4366 ± 0 |
+
+**Offered load 9.0 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs | 693.6 ± 36.8 | 8.24 ± 0.42 | 2.91 ± 0.02 | 4.44 ± 0.12 | 4.87 ± 0.47 | 5.04 ± 0.45 | 0.07 ± 0.01 | 0.69 ± 0.40 | 4328 ± 0 |
+| paged_kernel_graphs_bp_min4 | 697.1 ± 36.5 | 8.30 ± 0.42 | 2.60 ± 0.04 | 3.88 ± 0.06 | 4.16 ± 0.05 | 4.21 ± 0.03 | 0.06 ± 0.00 | 0.36 ± 0.37 | 4383 ± 12 |
+
+**Offered load 12.0 req/s** (Poisson)
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs | 795.6 ± 22.2 | 9.42 ± 0.27 | 4.19 ± 0.38 | 5.52 ± 0.61 | 6.38 ± 0.66 | 6.50 ± 0.63 | 0.40 ± 0.31 | 2.62 ± 0.42 | 4328 ± 0 |
+| paged_kernel_graphs_bp_min4 | 851.5 ± 39.2 | 10.09 ± 0.44 | 3.29 ± 0.35 | 4.39 ± 0.13 | 4.90 ± 0.43 | 5.17 ± 0.45 | 0.19 ± 0.09 | 1.46 ± 0.45 | 4568 ± 102 |
+
+
+### Batch-size sweep
+
+Source: [`bench/results/bench_batch_sweep_20261218T201545Z.json`](bench/results/bench_batch_sweep_20261218T201545Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `335d02d`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| continuous | 426.6 ± 1.3 | 5.06 ± 0.02 | 94.62 ± 0.42 | 177.43 ± 0.61 | 196.74 ± 0.62 | 197.82 ± 0.62 | 89.49 ± 0.40 | 191.77 ± 0.61 | 6231 ± 60 |
+| paged_kernel_graphs_bp_min4 | 1075.6 ± 2.9 | 12.84 ± 0.04 | 38.41 ± 0.12 | 70.28 ± 0.19 | 77.38 ± 0.21 | 77.91 ± 0.21 | 36.35 ± 0.11 | 75.17 ± 0.21 | 5130 ± 60 |
+
+Source: [`bench/results/bench_batch_sweep_20261218T201545Z.json`](bench/results/bench_batch_sweep_20261218T201545Z.json) · workload `dolly15k`, N=1000, B=64, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `335d02d`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| continuous | 389.9 ± 0.4 | 4.65 ± 0.01 | 108.69 ± 0.21 | 197.24 ± 0.25 | 214.33 ± 0.25 | 214.86 ± 0.25 | 97.82 ± 0.19 | 204.08 ± 0.25 | 9009 ± 0 |
+| paged_kernel_graphs_bp_min4 | 1513.5 ± 0.8 | 17.98 ± 0.01 | 28.13 ± 0.03 | 50.72 ± 0.03 | 55.32 ± 0.03 | 55.62 ± 0.03 | 24.83 ± 0.02 | 52.29 ± 0.03 | 6349 ± 0 |
+
+Source: [`bench/results/bench_batch_sweep_20261218T201545Z.json`](bench/results/bench_batch_sweep_20261218T201545Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `335d02d`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| continuous | 324.9 ± 0.1 | 3.87 ± 0.00 | 142.56 ± 0.05 | 245.91 ± 0.04 | 258.27 ± 0.05 | 258.67 ± 0.05 | 111.63 ± 0.08 | 236.84 ± 0.04 | 14244 ± 0 |
+| paged_kernel_graphs_bp_min4 | 2018.1 ± 0.5 | 23.95 ± 0.01 | 21.48 ± 0.01 | 39.15 ± 0.01 | 41.52 ± 0.01 | 41.75 ± 0.01 | 16.80 ± 0.01 | 37.95 ± 0.01 | 8541 ± 0 |
+
+
+### Prompt sharing, GRPO-shaped rollout
+
+Source: [`bench/results/bench_rl_sharing_20261218T212357Z.json`](bench/results/bench_rl_sharing_20261218T212357Z.json) · workload `gsm8k_test`, N=64 prompts × 8 samples, B=128, max_new_tokens=256, 3 reps, bfloat16, greedy, NVIDIA L4, git `8ba10fd`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs_bp_min4 | 3445.8 ± 52.4 | 14.83 ± 0.23 | 19.04 ± 0.34 | 33.53 ± 0.51 | 34.53 ± 0.52 | 34.53 ± 0.52 | 10.32 ± 0.18 | 27.74 ± 0.47 | 6010 ± 0 |
+| paged_kernel_graphs_bp_min4_shared | 3700.2 ± 30.1 | 16.04 ± 0.13 | 16.71 ± 0.13 | 30.92 ± 0.25 | 31.93 ± 0.26 | 31.93 ± 0.26 | 8.62 ± 0.07 | 25.28 ± 0.18 | 5420 ± 0 |
+
+
+### Kernel engine profile
+
+Source: [`bench/results/bench_profile_20261218T233531Z.json`](bench/results/bench_profile_20261218T233531Z.json); traces `bench/results/bench_profile_20261218T233531Z.<decode_step|prefill_*>.trace.json.gz`. host ms = exclusive Python-frame time per category from the profiler call tree; scaled column = each category's share applied to the unprofiled median.
+
+**Decode step**, 32 rows: **43.2 ms** median (range 41.2 to 52.3, 30 steps). scheduler.py on the same batch: 59.2 ms. Same engine replaying CUDA graphs: 21.7 ms. GPU kernels busy 19.6 ms per step across 1235 launches, so the step is host-bound.
+
+| category | share of host time | ≈ ms of the unprofiled time | GPU kernel ms |
+|---|---|---|---|
+| model compute, host side (projections, RoPE, norms, MLP, lm_head) | 63% | 26.1 | 15.99 |
+| decode_logits inline: K/V slot writes, residual adds, reshapes | 18% | 7.4 | 0.34 |
+| step bookkeeping (cat, argmax, append_token, Python loop) | 7% | 3.1 | 0.06 |
+| triton attention kernel (launch path) | 7% | 3.0 | 3.17 |
+| block-table construction | 4% | 1.8 | 0.00 |
+| step metadata (positions, seq_lens tensors) | 0% | 0.2 | 0.00 |
+
+**Prefill** (`_admit` of one request, median prompt, 46 tokens): **60.3 ms** median.
+
+| category | share of host time | ≈ ms of the unprofiled time | GPU kernel ms |
+|---|---|---|---|
+| HF prefill forward (model(...)) | 86% | 52.1 | 17.23 |
+| prompt K/V write (write_prompts) | 7% | 4.5 | 0.46 |
+| admit bookkeeping (argmax, list appends) | 5% | 2.9 | 0.01 |
+| tokenizer calls (chat template, tokenize, tok.eos_token_id lookups) | 1% | 0.9 | 0.00 |
+| step metadata (positions, seq_lens tensors) | 0% | 0.1 | 0.00 |
+
+**Prefill** (`_admit` of one request, longest prompt, 583 tokens): **57.9 ms** median.
+
+| category | share of host time | ≈ ms of the unprofiled time | GPU kernel ms |
+|---|---|---|---|
+| HF prefill forward (model(...)) | 87% | 50.5 | 38.09 |
+| prompt K/V write (write_prompts) | 7% | 4.1 | 0.60 |
+| admit bookkeeping (argmax, list appends) | 3% | 2.0 | 0.01 |
+| tokenizer calls (chat template, tokenize, tok.eos_token_id lookups) | 2% | 1.3 | 0.00 |
+| step metadata (positions, seq_lens tensors) | 0% | 0.1 | 0.00 |
+
+### Kernel microbenchmark
+
+Source: [`bench/results/bench_microbench_20261218T010752Z.json`](bench/results/bench_microbench_20261218T010752Z.json) · R=64 sequences, 12 q-heads / 2 kv-heads, head_dim 128, lengths ≤ 512; median of 5 × 50 calls
+
+| dtype | Triton kernel (ms) | gather+attend (ms) | SDPA, contiguous, enable_gqa (ms) | SDPA, contiguous, KV pre-expanded (ms) | vs gather+attend | vs best SDPA |
+|---|---|---|---|---|---|---|
+| float32 | 0.159 | 15.93 | 5.294 | 1.681 | 100× | 10.6× |
+| bfloat16 | 0.221 | 13.82 | 5.722 | 0.800 | 63× | 3.6× |
+
+### GPU tests
+
+Source: [`bench/results/bench_tests_20261218T233909Z.json`](bench/results/bench_tests_20261218T233909Z.json)
+
+| test | outcome | seconds |
+|---|---|---|
+| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 14.136 |
+| `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.001 |
+| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.143 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.854 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.775 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.675 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.388 |
+| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.448 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.135 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.553 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.95 |
+| `tests/test_kernels.py::test_k0_softmax` | passed | 0.099 |
+| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.333 |
+| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.257 |
+| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.242 |
+| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.021 |
+| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.008 |
+
+### Numerical checks (GPU)
+
+Source: [`bench/results/bench_tests_20261218T233909Z.json`](bench/results/bench_tests_20261218T233909Z.json)
+
+| check | measured | tolerance |
+|---|---|---|
+| K0 softmax, fp32 | max abs err 7.5e-09 | atol 1e-05 |
+| K1 flash-decode, fp32 | max abs err 6.7e-08 | atol 0.001 |
+| K2 paged, fp32 | max abs err 7.5e-08 | atol 0.001 |
+| K3 batched+GQA, fp32 | max abs err 3.6e-07 | atol 0.001 |
+| K3 bf16 vs fp32 math on the same inputs | max abs 0.0074 (bf16 SDPA: 0.0083); max elementwise rel 0.00387 | rel ≤ 2⁻⁷; abs ≤ 1.25× SDPA's |
+| negative control: one wrong block-table entry | rel 110.8 | must exceed 2⁻⁷ |
+| decode logits, 6 prompts × 32 steps: kernel vs HF bf16 | max 0.875, mean 0.0464, top-1 100.0% | (reported) |
+| … kernel vs fp32 / HF bf16 vs fp32 | max 1.088 / 1.088; mean 0.0533 / 0.0515; top-1 99.48% / 99.48% | kernel ≤ 1.25× HF bf16's error; top-1 ≥ HF bf16's − 2 pts |
+| T2b greedy, kernel engine vs scheduler.py, 24 prompts, B=8, cap 64 | 16/24 identical; 1028/1287 tokens before first divergence; divergences at positions [3, 6, 14, 23, 31, 44, 49, 58] with reference logit gaps [0.0, 0.125] | gap ≤ 2 bf16 ulps of the logit |
+
+### CPU tests
+
+Source: [`bench/results/tests_cpu_20261218T233716Z.json`](bench/results/tests_cpu_20261218T233716Z.json)
+
+| test | outcome | seconds |
+|---|---|---|
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.455 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 5.072 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 2.39 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 4.92 |
+| `tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill` | passed | 2.426 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-kw0]` | passed | 2.458 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-kw1]` | passed | 2.458 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-kw0]` | passed | 5.024 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-kw1]` | passed | 4.649 |
+| `tests/test_cpu_equivalence.py::test_paged_decode_torch_matches_dense_attention` | passed | 0.001 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-serial]` | passed | 9.494 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-batched_min4]` | passed | 9.32 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-serial]` | passed | 9.454 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-batched_min4]` | passed | 9.286 |
+| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[46]` | passed | 6.358 |
+| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[47]` | passed | 6.373 |
+| `tests/test_cpu_equivalence.py::test_request_that_can_never_fit_raises_and_is_dropped` | passed | 0.269 |
+| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[32]` | passed | 0.171 |
+| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[31]` | passed | 0.172 |
+| `tests/test_cpu_equivalence.py::test_zero_new_tokens_is_rejected` | passed | 0.0 |
+| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | skipped | 0.0 |
+| `tests/test_kernels.py::test_k0_softmax` | skipped | 0.0 |
+| `tests/test_kernels.py::test_k1_flash_decode` | skipped | 0.0 |
+| `tests/test_kernels.py::test_k2_paged_decode` | skipped | 0.0 |
+| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | skipped | 0.0 |
+| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | skipped | 0.0 |
+| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | skipped | 0.0 |
+| `tests/test_kv_cache.py::test_kv_cache_a1_b1` | passed | 0.004 |
+| `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[1]` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[15]` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[16]` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[17]` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[50]` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_reserve_is_all_or_nothing` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_write_prompt_refuses_when_pool_is_short` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_last_token_slots_match_block_table_physical` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_write_prompts_batched_matches_one_at_a_time` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_write_prompts_is_all_or_nothing` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_refcounted_free_returns_block_only_at_zero` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_fork_shares_full_blocks_and_copies_the_tail[16]` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_fork_shares_full_blocks_and_copies_the_tail[40]` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_child_writes_never_touch_shared_blocks` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_freeing_a_forked_group_in_any_order_returns_every_block` | passed | 0.0 |
+| `tests/test_kv_cache.py::test_fork_is_all_or_nothing_when_tail_blocks_run_out` | passed | 0.0 |
+
+### Paging accounting
+
+Source: [`bench/results/paging_experiment_20261218T010032Z.json`](bench/results/paging_experiment_20261218T010032Z.json) · accounting simulation: no model, final lengths only; 1000 sequences, budget 512 blocks × 16 tokens
+
+| mix | contiguous concurrent | paged concurrent | ratio | contiguous util | paged util |
+|---|---|---|---|---|---|
+| 10% long | 16 | 86 | 5.38× | 16.5% | 92.1% |
+| 30% long | 16 | 48 | 3.00× | 39.3% | 95.5% |
+| 50% long | 16 | 32 | 2.00× | 46.3% | 96.8% |
 
 ## Repo layout
 
@@ -122,33 +616,44 @@ online softmax, reads K/V directly from the block table, and handles GQA.
 engine.py              # model load, single-request loop, static-batch baseline   (Phase 0)
 scheduler.py           # continuous batching + persistent batched KV cache         (Phase 1)
 kv_cache.py            # block allocator, block table, free pool, PagedKVCache      (Phase 2)
-paged_engine.py        # paged generation via gather + SDPA                         (Phase 2B)
-paged_attention.py     # Triton kernels: softmax -> flash-decode -> paged -> GQA    (Phase 4 T1)
-paged_kernel_engine.py # generation through the kernel (own the decode forward)     (Phase 4 T2)
+paged_engine.py        # paged generation via gather + SDPA                         (Phase 2)
+paged_attention.py     # Triton kernels: softmax -> flash-decode -> paged -> GQA    (Phase 4)
+paged_kernel_engine.py # generation through the kernel (owns the decode forward)    (Phase 4)
+pyproject.toml         # pinned dependencies; the Modal image installs from this file
 bench/
-  metrics.py           # Phase 0 batch-size sweep
-  ab_benchmark.py      # static vs continuous vs paged (throughput / P50 / P99)
-  paging_experiment.py # paged vs contiguous concurrency under a fixed budget
-  modal_run.py         # L4 runner: the A/B throughput benchmark
-  modal_kernel.py      # L4 runner: the Triton kernel ladder + microbench
-  modal_tier2.py       # L4 runner: generation through the kernel
+  ab_benchmark.py      # the benchmark: 4 engines, closed and open loop, raw per-request records
+  modal_run.py         # runs every GPU job on a Modal L4 and writes bench/results/*.json
+  profile_kernel_engine.py  # torch.profiler breakdown of the kernel engine
+  kernel_microbench.py # kernel vs gather+attend vs SDPA
+  paging_experiment.py # paged vs pad-to-max concurrency (accounting, no model)
+  make_prompts.py      # rebuilds bench/prompts/*.jsonl from pinned sources
+  report.py            # renders this README's tables from bench/results/
+  results/             # every committed number, with provenance
+  metrics.py, modal_kernel.py, modal_tier2.py   # older runners, superseded by modal_run.py
+tests/                 # pytest: CPU tests locally, GPU tests on Modal
 ```
 
-## Running it
+## Reproducing
 
 ```bash
-# correctness / harness validation (CPU is fine)
-python scheduler.py            # continuous-batching engine
-python kv_cache.py             # paged allocator unit tests
-python bench/ab_benchmark.py   # static vs continuous vs paged (small, local)
+pip install -e ".[test,modal]"        # pinned versions from pyproject.toml
 
-# real numbers + the kernel (needs a GPU; uses Modal)
-pip install modal && modal token new
-modal run bench/modal_run.py      # throughput: static / continuous / paged
-modal run bench/modal_kernel.py   # Triton kernel correctness + microbench
-modal run bench/modal_tier2.py    # generate through the kernel
+# CPU: allocator, scheduler and paged-engine correctness, paging accounting
+python -m pytest                      # GPU tests are skipped without CUDA
+python bench/paging_experiment.py
+
+# GPU (Modal L4): each job writes bench/results/<job>_<timestamp>.json
+modal token new
+modal run bench/modal_run.py --job smoke       # ~5 GPU-min
+modal run bench/modal_run.py --job legacy      # ~8 GPU-min
+modal run bench/modal_run.py --job closed      # ~45 GPU-min
+modal run bench/modal_run.py --job open        # ~33 GPU-min
+modal run bench/modal_run.py --job profile     # ~9 GPU-min
+modal run bench/modal_run.py --job microbench  # <1 GPU-min
+modal run bench/modal_run.py --job tests       # ~1 GPU-min, pytest -m gpu
+
+python bench/report.py                # regenerate the tables below
 ```
 
-**Stack:** Python, PyTorch, HuggingFace transformers 5.x, Triton, Modal (L4).
-**Model:** Qwen2.5-1.5B-Instruct (dense, GQA, Apache-2.0) — chosen to be boring so the systems
-story stays clean.
+Non-smoke jobs refuse to run from a dirty git tree, so every result maps to a commit.
+

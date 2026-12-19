@@ -1,0 +1,29 @@
+[project]
+name = "mini-vllm"
+version = "0.1.0"
+description = "Continuous-batching LLM inference engine with a paged KV cache and a Triton PagedAttention decode kernel (Python-callable, no HTTP API)."
+requires-python = ">=3.11"
+# Pins match what the Modal L4 image resolved (torch 2.12.0+cu130, CUDA 13.0).
+# The Modal runners install from this file, so local and GPU runs share one source of truth.
+dependencies = [
+    "torch==2.12.0",
+    "transformers==5.10.2",
+    "tokenizers==0.22.2",
+    "numpy==2.4.6",
+    "triton==3.7.0; sys_platform == 'linux'",
+]
+
+[project.optional-dependencies]
+test = ["pytest==9.2.0"]
+modal = ["modal==1.4.3"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["engine", "scheduler", "kv_cache", "paged_engine", "paged_attention", "paged_kernel_engine"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gpu: needs a CUDA GPU (run via `modal run bench/modal_run.py --job tests`)"]

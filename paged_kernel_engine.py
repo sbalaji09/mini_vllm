@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 import torch
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
-from engine import model, tok, DEVICE
-from kv_cache import PagedKVCache
+from engine import model, tok, DEVICE, left_padded_batch
+from kv_cache import BLOCK_SIZE, PagedKVCache, last_token_slots
 
 cfg = model.config
 N_LAYERS = cfg.num_hidden_layers
@@ -23,12 +23,33 @@ N_Q = cfg.num_attention_heads
 N_KV = cfg.num_key_value_heads
 HEAD_DIM = getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads)
 SCALE = HEAD_DIM ** -0.5
+# tok.eos_token_id goes through a tokenizer lookup on every access in transformers 5.x
+EOS = tok.eos_token_id
 
 # the model's own submodules — we reuse these, only attention is replaced
 _m = model.model
 layers, embed, final_norm, rotary, lm_head = _m.layers, _m.embed_tokens, _m.norm, _m.rotary_emb, model.lm_head
 
-from paged_attention import paged_decode_batched  # noqa: E402
+
+def _paged_decode_torch(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scale):
+    """Same contract as the Triton kernel, in plain torch. Triton has no CPU backend; this
+    lets the engine's scheduling, stopping and sampling logic run in CPU tests."""
+    R, n_q, d = q.shape
+    out = torch.empty_like(q)
+    for r in range(R):
+        L = int(seq_lens[r])
+        ids = block_tables[r, :-(-L // BLOCK_SIZE)].long()
+        k = k_pool[ids].permute(1, 0, 2, 3).reshape(n_kv_heads, -1, d)[:, :L].repeat_interleave(n_q // n_kv_heads, 0)
+        v = v_pool[ids].permute(1, 0, 2, 3).reshape(n_kv_heads, -1, d)[:, :L].repeat_interleave(n_q // n_kv_heads, 0)
+        p = torch.softmax(torch.einsum("hd,hld->hl", q[r].float(), k.float()) * scale, -1)
+        out[r] = torch.einsum("hl,hld->hd", p, v.float()).to(q.dtype)
+    return out
+
+
+if DEVICE == "cuda":
+    from paged_attention import paged_decode_batched  # noqa: E402
+else:
+    paged_decode_batched = _paged_decode_torch
 
 
 def _block_tables_tensor(tables):
@@ -45,10 +66,17 @@ def decode_logits(kv: PagedKVCache, last_tokens, tables):
     # last_tokens: [R, 1]. tables: R BlockTables, EACH ALREADY extended with the
     # new token's slot (t.length includes the token we're generating; its block is
     # allocated, so t.physical(t.length-1) is valid).
-    R = last_tokens.shape[0]
-    positions = torch.tensor([[t.length - 1] for t in tables], device=DEVICE)   # [R,1]
     seq_lens = torch.tensor([t.length for t in tables], dtype=torch.int32, device=DEVICE)
-    bt = _block_tables_tensor(tables)
+    return _decode_forward(kv, last_tokens, seq_lens, _block_tables_tensor(tables))
+
+
+@torch.no_grad()
+def _decode_forward(kv: PagedKVCache, last_tokens, seq_lens, bt):
+    # Device tensors in, logits out, no host syncs: this is the body the CUDA graphs capture.
+    R = last_tokens.shape[0]
+    positions = (seq_lens.long() - 1)[:, None]                                  # [R,1]
+    # where each row's new K/V goes: one index pair per row, reused by every layer
+    blk, off = last_token_slots(bt, seq_lens)
 
     h = embed(last_tokens)                 # [R, 1, hidden]
     cos, sin = rotary(h, positions)        # each [R, 1, head_dim]
@@ -62,11 +90,9 @@ def decode_logits(kv: PagedKVCache, last_tokens, tables):
         v = layer.self_attn.v_proj(x).view(shp).transpose(1, 2)
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
-        for r, t in enumerate(tables):
-            blk, off = t.physical(t.length-1)
-            kv.k_pool[i][blk, :, off, :] = k[r, :, 0, :]
-            kv.v_pool[i][blk, :, off, :] = v[r, :, 0, :]
-        
+        kv.k_pool[i][blk, :, off, :] = k[:, :, 0, :]   # [R, H_kv, D] into R slots
+        kv.v_pool[i][blk, :, off, :] = v[:, :, 0, :]
+
         attn = paged_decode_batched(q[:, :, 0, :].contiguous(),
                                     kv.k_pool[i], kv.v_pool[i], bt, seq_lens, N_KV, SCALE)
         attn = attn.reshape(R, 1, -1).to(h.dtype)
@@ -78,15 +104,68 @@ def decode_logits(kv: PagedKVCache, last_tokens, tables):
     return lm_head(h[:, -1, :])            # [R, vocab]
 
 
+class DecodeGraphs:
+    """CUDA graphs of _decode_forward, one per batch-size bucket.
+
+    A decode step is host-bound: ~1,200 kernel launches, each issued by Python through the HF
+    modules. Replaying a captured graph launches them all from one call. Inputs live in static
+    buffers that each step overwrites; a batch is padded up to the next bucket with rows that
+    read and write only a reserved scratch block, so padding never touches real K/V.
+    """
+
+    def __init__(self, kv: PagedKVCache, max_batch: int, max_seq_len: int):
+        self.kv = kv
+        self.max_blocks = -(-max_seq_len // BLOCK_SIZE)
+        self.scratch = kv.allocator.allocate()
+        self.buckets = sorted({b for b in (1, 2, 4) if b < max_batch} | set(range(8, max_batch, 8)) | {max_batch})
+        self.graphs = {}
+        pool = torch.cuda.graph_pool_handle()
+        for R in reversed(self.buckets):   # largest first, so smaller graphs reuse its memory
+            tokens = torch.zeros(R, 1, dtype=torch.long, device=DEVICE)
+            seq_lens = torch.ones(R, dtype=torch.int32, device=DEVICE)
+            bt = torch.full((R, self.max_blocks), self.scratch, dtype=torch.int32, device=DEVICE)
+            # Warm up on a side stream (Triton compile, cuBLAS workspace) before capturing.
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(3):
+                    _decode_forward(kv, tokens, seq_lens, bt)
+            torch.cuda.current_stream().wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool):
+                out = _decode_forward(kv, tokens, seq_lens, bt)
+            self.graphs[R] = (graph, tokens, seq_lens, bt, out)
+
+    def fits(self, tables) -> bool:
+        return len(tables) <= self.buckets[-1] and all(len(t.block_ids) <= self.max_blocks for t in tables)
+
+    @torch.no_grad()
+    def __call__(self, last_tokens, tables):
+        R = len(tables)
+        Rb = next(b for b in self.buckets if b >= R)
+        graph, tokens, seq_lens, bt, out = self.graphs[Rb]
+        pad = Rb - R
+        tokens[:R].copy_(last_tokens)
+        tokens[R:].zero_()
+        seq_lens.copy_(torch.tensor([t.length for t in tables] + [1] * pad, dtype=torch.int32))
+        rows = [t.block_ids + [self.scratch] * (self.max_blocks - len(t.block_ids)) for t in tables]
+        rows += [[self.scratch] * self.max_blocks] * pad
+        bt.copy_(torch.tensor(rows, dtype=torch.int32))
+        graph.replay()
+        # A view of the static output: the next replay overwrites it, so consume it first.
+        return out[:R]
+
+
 # ---- glue: scatter a prompt's K/V (all layers) into the pool, building its table ----
+
+def _blocks(tokens):
+    return -(-tokens // BLOCK_SIZE)
+
 
 def scatter_prompt(kv: PagedKVCache, prompt_cache):
     table = kv.new_table()
-    p = prompt_cache.layers[0].keys.shape[2]          # prompt length
-    for t_pos in range(p):
-        k = torch.stack([prompt_cache.layers[l].keys[0, :, t_pos, :] for l in range(N_LAYERS)])
-        v = torch.stack([prompt_cache.layers[l].values[0, :, t_pos, :] for l in range(N_LAYERS)])
-        kv.scatter_token(table, k, v)
+    if not kv.write_prompt(table, prompt_cache):
+        raise RuntimeError("KV pool too small for this prompt")
     return table
 
 
@@ -134,40 +213,129 @@ class Req:
     prompt: str
     max_new_tokens: int = 64
     table: object = None
+    prompt_ids: list = None       # tokenized once, kept if admission is deferred
+    siblings: list = field(default_factory=list)   # other samples of this prompt (submit_group)
     last_token: torch.Tensor = None
     output_ids: list = field(default_factory=list)
     finished: bool = False
 
 
 class PagedKernelEngine:
-    def __init__(self, max_batch_size=8, num_blocks=2048):
+    def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=False, max_seq_len=2048,
+                 prefill_batch_tokens=None, min_admit=1):
+        """prefill_batch_tokens: padded-token budget for one batched prefill forward; None
+        prefills each request alone. min_admit: while rows are running, wait until this many
+        slots are free (or the queue is shorter) before admitting, so admissions share a
+        prefill forward instead of paying one each. 1 admits as soon as any slot frees."""
         self.max_batch_size = max_batch_size
+        self.prefill_batch_tokens = prefill_batch_tokens
+        self.min_admit = min_admit
         self.kv = _new_pool(num_blocks)
+        # The graphs reserve one scratch block from the pool for padding rows.
+        self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len) if cuda_graphs else None
         self.waiting, self.running, self.completed = [], [], []
         self._ids = itertools.count()
 
     def submit(self, prompt, max_new_tokens=64):
+        if max_new_tokens < 1:
+            raise ValueError(f"max_new_tokens={max_new_tokens}: admission reserves at least one token")
         r = Req(next(self._ids), prompt, max_new_tokens)
         self.waiting.append(r)
         return r
 
-    @torch.no_grad()
-    def _admit(self):
-        while len(self.running) < self.max_batch_size and self.waiting:
-            r = self.waiting.pop(0)
+    def submit_group(self, prompt, n, max_new_tokens=64):
+        """n sequences continuing one prompt (n samples per prompt, as in GRPO). The prompt is
+        prefilled once; the n sequences share its KV blocks and are admitted together."""
+        if max_new_tokens < 1:
+            raise ValueError(f"max_new_tokens={max_new_tokens}: admission reserves at least one token")
+        if not 1 <= n <= self.max_batch_size:
+            raise ValueError(f"group of {n} can't fit max_batch_size={self.max_batch_size}")
+        reqs = [Req(next(self._ids), prompt, max_new_tokens) for _ in range(n)]
+        reqs[0].siblings = reqs[1:]
+        self.waiting.append(reqs[0])
+        return reqs
+
+    def _prompt_ids(self, r):
+        if r.prompt_ids is None:
             text = tok.apply_chat_template([{"role": "user", "content": r.prompt}],
                                            add_generation_prompt=True, tokenize=False)
-            ids = tok(text, return_tensors="pt")["input_ids"].to(DEVICE)
-            out = model(input_ids=ids, use_cache=True)
-            r.table = scatter_prompt(self.kv, out.past_key_values)     # prompt -> pool
-            r.last_token = out.logits[:, -1, :].argmax(-1, keepdim=True)
-            r.output_ids.append(r.last_token[0].item())
-            if r.last_token[0].item() == tok.eos_token_id:
-                r.finished = True
-                r.table.free_all()
-                self.completed.append(r)
-            else:
-                self.running.append(r)
+            r.prompt_ids = tok(text)["input_ids"]
+        return r.prompt_ids
+
+    @torch.no_grad()
+    def _admit(self):
+        free_slots = self.max_batch_size - len(self.running)
+        if not self.waiting or free_slots == 0:
+            return
+        if self.running and free_slots < min(self.min_admit, len(self.waiting)):
+            return
+        # Take requests FIFO while slots and KV blocks last. Admission reserves every block a
+        # sequence can ever need (prompt + max_new_tokens), and keeps back what running rows
+        # may still grow into, so a decode step never runs out of blocks: there is no
+        # preemption to recover with. A request that doesn't fit waits for rows to retire.
+        budget = self.kv.allocator.num_free() - sum(
+            _blocks(r.table.length + r.max_new_tokens - len(r.output_ids)) - len(r.table.block_ids)
+            for r in self.running)
+        batch, slots = [], 0
+        while self.waiting:
+            r = self.waiting[0]
+            p, n_seqs = len(self._prompt_ids(r)), 1 + len(r.siblings)
+            if slots + n_seqs > free_slots:
+                break
+            # The prompt's full blocks are shared by the group; each sequence owns the rest of
+            # its blocks up to its final length (the last generated token is never written).
+            shared = p // BLOCK_SIZE
+            need = shared + n_seqs * (_blocks(p + r.max_new_tokens - 1) - shared)
+            if need > budget:
+                if not self.running and not batch:
+                    self.waiting.pop(0)   # drop it, so the next run() isn't stuck behind it
+                    raise RuntimeError(f"{n_seqs} x ({p} prompt + {r.max_new_tokens} new) tokens "
+                                       "can never fit the KV pool")
+                break
+            budget -= need
+            slots += n_seqs
+            batch.append(self.waiting.pop(0))
+        # Sorting by length keeps left padding small within each prefill forward.
+        batch.sort(key=lambda r: len(r.prompt_ids))
+        group = []
+        for r in batch:
+            padded = (len(group) + 1) * len(r.prompt_ids)
+            if group and (self.prefill_batch_tokens is None or padded > self.prefill_batch_tokens):
+                self._prefill(group)
+                group = []
+            group.append(r)
+        if group:
+            self._prefill(group)
+
+    def _prefill(self, group):
+        """One HF forward for the whole group, left-padded, then one batched K/V write."""
+        lens = [len(r.prompt_ids) for r in group]
+        ids, mask, positions = left_padded_batch([r.prompt_ids for r in group])
+        kwargs = {}
+        if len(group) > 1:
+            kwargs = {"attention_mask": mask, "position_ids": positions}
+        # logits_to_keep=1: only the last position's logits; a full [B, L, vocab] tensor for a
+        # batch of long prompts would be gigabytes.
+        out = model(input_ids=ids, use_cache=True, logits_to_keep=1, **kwargs)
+        tables = [self.kv.new_table() for _ in group]
+        if not self.kv.write_prompts(tables, out.past_key_values, lens):
+            raise RuntimeError("KV pool short after the admission check")
+        first = out.logits[:, -1, :].argmax(-1, keepdim=True)        # [n, 1]
+        for i, (r, tid) in enumerate(zip(group, first.squeeze(1).tolist())):
+            r.table = tables[i]
+            children = self.kv.fork(r.table, len(r.siblings)) if r.siblings else []
+            if children is None:
+                raise RuntimeError("KV pool short for a group after the admission check")
+            for seq, table in zip([r, *r.siblings], [r.table, *children]):
+                # Greedy decoding: every sample of a prompt starts from the same first token.
+                seq.table, seq.last_token = table, first[i:i + 1]
+                seq.output_ids.append(tid)
+                if tid == EOS or seq.max_new_tokens <= 1:
+                    seq.finished = True
+                    seq.table.free_all()
+                    self.completed.append(seq)
+                else:
+                    self.running.append(seq)
 
     @torch.no_grad()
     def _decode_step(self):
@@ -176,16 +344,20 @@ class PagedKernelEngine:
         
         for r in self.running:
             if not r.table.append_token():
-                r.finished = True
-        
-        last = torch.cat([r.last_token for r in self.running], dim=0)
-        logits = decode_logits(self.kv, last, [r.table for r in self.running])
+                raise RuntimeError("KV pool short for a row whose blocks admission reserved")
+        live = self.running
+
+        last = torch.cat([r.last_token for r in live], dim=0)
+        tables = [r.table for r in live]
+        if self.graphs is not None and self.graphs.fits(tables):
+            logits = self.graphs(last, tables)
+        else:
+            logits = decode_logits(self.kv, last, tables)
         nxt = logits.argmax(-1, keepdim=True)
-        for i, r in enumerate(self.running):
-            tid = nxt[i].item()
+        for i, (r, tid) in enumerate(zip(live, nxt.squeeze(1).tolist())):
             r.output_ids.append(tid)
             r.last_token = nxt[i:i+1]
-            if tid == tok.eos_token_id or len(r.output_ids) >= r.max_new_tokens:
+            if tid == EOS or len(r.output_ids) >= r.max_new_tokens:
                 r.finished = True
 
     @torch.no_grad()

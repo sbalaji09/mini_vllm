@@ -3,13 +3,16 @@ Modal runner for Phase 4 Tier 2 (generate through the Triton kernel).
 Run:  modal run bench/modal_tier2.py
 T2a = a single custom decode step must match the model's decode logits.
 """
+import os
+
 import modal
 
 app = modal.App("mini-vllm-tier2")
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .pip_install("torch", "triton", "transformers==5.10.2")
+    .pip_install_from_pyproject(os.path.join(ROOT, "pyproject.toml"))
     .add_local_file("engine.py", "/root/engine.py")
     .add_local_file("kv_cache.py", "/root/kv_cache.py")
     .add_local_file("paged_attention.py", "/root/paged_attention.py")

@@ -1,0 +1,239 @@
+{
+ "name": "bench_profile",
+ "written_utc": "20261218T233531Z",
+ "git": {
+  "sha": "f3038eddb3c0d96d33e4ca47ae45c482014b8f24",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "profile",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6"
+ },
+ "container_s": 30.89499545097351,
+ "profile": {
+  "config": {
+   "B": 32,
+   "workload": "dolly15k",
+   "dtype": "bfloat16"
+  },
+  "method": "host ms = exclusive Python-frame time per category from the profiler call tree; scaled column = each category's share applied to the unprofiled median",
+  "decode_step": {
+   "rows": 32,
+   "unprofiled_step": {
+    "median_ms": 43.226,
+    "min_ms": 41.244,
+    "max_ms": 52.318,
+    "iters": 30
+   },
+   "profiled": {
+    "root_ms": 91.968,
+    "host_ms_exclusive": {
+     "model compute, host side (projections, RoPE, norms, MLP, lm_head)": 55.479,
+     "decode_logits inline: K/V slot writes, residual adds, reshapes": 15.649,
+     "step bookkeeping (cat, argmax, append_token, Python loop)": 6.558,
+     "triton attention kernel (launch path)": 6.273,
+     "block-table construction": 3.843,
+     "profiler instrumentation": 3.768,
+     "step metadata (positions, seq_lens tensors)": 0.397
+    },
+    "gpu_kernel_ms": {
+     "model compute, host side (projections, RoPE, norms, MLP, lm_head)": 15.992,
+     "triton attention kernel (launch path)": 3.174,
+     "decode_logits inline: K/V slot writes, residual adds, reshapes": 0.337,
+     "step bookkeeping (cat, argmax, append_token, Python loop)": 0.055,
+     "block-table construction": 0.001
+    },
+    "gpu_busy_ms": 19.559,
+    "kernels": 1235,
+    "top_aten_ops_by_category": {
+     "step bookkeeping (cat, argmax, append_token, Python loop)": {
+      "aten::as_strided": 33,
+      "aten::slice": 32,
+      "aten::cat": 1,
+      "aten::argmax": 1
+     },
+     "step metadata (positions, seq_lens tensors)": {
+      "aten::empty": 1,
+      "aten::to": 1,
+      "aten::_to_copy": 1,
+      "aten::empty_strided": 1
+     },
+     "block-table construction": {
+      "aten::copy_": 64,
+      "aten::as_strided": 63,
+      "aten::empty": 33,
+      "aten::to": 32
+     },
+     "decode_logits inline: K/V slot writes, residual adds, reshapes": {
+      "aten::as_strided": 283,
+      "aten::view": 226,
+      "aten::reshape": 142,
+      "aten::select": 85
+     },
+     "model compute, host side (projections, RoPE, norms, MLP, lm_head)": {
+      "aten::as_strided": 375,
+      "aten::view": 284,
+      "aten::mul": 256,
+      "aten::transpose": 198
+     },
+     "triton attention kernel (launch path)": {
+      "aten::empty_like": 28,
+      "aten::empty_strided": 28
+     }
+    }
+   },
+   "host_ms_scaled_to_unprofiled": {
+    "model compute, host side (projections, RoPE, norms, MLP, lm_head)": 26.08,
+    "decode_logits inline: K/V slot writes, residual adds, reshapes": 7.36,
+    "step bookkeeping (cat, argmax, append_token, Python loop)": 3.08,
+    "triton attention kernel (launch path)": 2.95,
+    "block-table construction": 1.81,
+    "step metadata (positions, seq_lens tensors)": 0.19
+   }
+  },
+  "graph_decode_step_same_batch": {
+   "median_ms": 21.725,
+   "min_ms": 21.289,
+   "max_ms": 22.528,
+   "iters": 30
+  },
+  "scheduler_decode_step_same_batch": {
+   "median_ms": 59.216,
+   "min_ms": 55.548,
+   "max_ms": 81.032,
+   "iters": 30
+  },
+  "prefill": {
+   "median_prompt": {
+    "prompt_tokens": 46,
+    "unprofiled_admit": {
+     "median_ms": 60.321,
+     "min_ms": 55.43,
+     "max_ms": 71.423,
+     "iters": 10
+    },
+    "profiled": {
+     "root_ms": 92.118,
+     "host_ms_exclusive": {
+      "HF prefill forward (model(...))": 79.518,
+      "prompt K/V write (write_prompts)": 6.871,
+      "admit bookkeeping (argmax, list appends)": 4.351,
+      "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": 1.306,
+      "step metadata (positions, seq_lens tensors)": 0.071
+     },
+     "gpu_kernel_ms": {
+      "HF prefill forward (model(...))": 17.23,
+      "prompt K/V write (write_prompts)": 0.464,
+      "admit bookkeeping (argmax, list appends)": 0.007
+     },
+     "gpu_busy_ms": 17.702,
+     "kernels": 1338,
+     "top_aten_ops_by_category": {
+      "admit bookkeeping (argmax, list appends)": {
+       "aten::copy_": 7,
+       "aten::as_strided": 5,
+       "aten::to": 5,
+       "aten::_to_copy": 4
+      },
+      "step metadata (positions, seq_lens tensors)": {
+       "aten::empty": 1,
+       "aten::to": 1,
+       "aten::lift_fresh": 1,
+       "aten::detach_": 1
+      },
+      "HF prefill forward (model(...))": {
+       "aten::as_strided": 601,
+       "aten::transpose": 422,
+       "aten::view": 398,
+       "aten::mul": 256
+      },
+      "prompt K/V write (write_prompts)": {
+       "aten::as_strided": 225,
+       "aten::reshape": 225,
+       "aten::view": 225,
+       "aten::permute": 112
+      }
+     }
+    },
+    "host_ms_scaled_to_unprofiled": {
+     "HF prefill forward (model(...))": 52.07,
+     "prompt K/V write (write_prompts)": 4.5,
+     "admit bookkeeping (argmax, list appends)": 2.85,
+     "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": 0.86,
+     "step metadata (positions, seq_lens tensors)": 0.05
+    }
+   },
+   "longest_prompt": {
+    "prompt_tokens": 583,
+    "unprofiled_admit": {
+     "median_ms": 57.908,
+     "min_ms": 55.76,
+     "max_ms": 72.809,
+     "iters": 10
+    },
+    "profiled": {
+     "root_ms": 95.959,
+     "host_ms_exclusive": {
+      "HF prefill forward (model(...))": 83.64,
+      "prompt K/V write (write_prompts)": 6.733,
+      "admit bookkeeping (argmax, list appends)": 3.263,
+      "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": 2.164,
+      "step metadata (positions, seq_lens tensors)": 0.16
+     },
+     "gpu_kernel_ms": {
+      "HF prefill forward (model(...))": 38.086,
+      "prompt K/V write (write_prompts)": 0.597,
+      "admit bookkeeping (argmax, list appends)": 0.008
+     },
+     "gpu_busy_ms": 38.692,
+     "kernels": 1254,
+     "top_aten_ops_by_category": {
+      "admit bookkeeping (argmax, list appends)": {
+       "aten::copy_": 7,
+       "aten::as_strided": 5,
+       "aten::to": 5,
+       "aten::_to_copy": 4
+      },
+      "step metadata (positions, seq_lens tensors)": {
+       "aten::empty": 1,
+       "aten::to": 1,
+       "aten::lift_fresh": 1,
+       "aten::detach_": 1
+      },
+      "HF prefill forward (model(...))": {
+       "aten::as_strided": 601,
+       "aten::transpose": 422,
+       "aten::view": 398,
+       "aten::mul": 256
+      },
+      "prompt K/V write (write_prompts)": {
+       "aten::as_strided": 225,
+       "aten::reshape": 225,
+       "aten::view": 225,
+       "aten::permute": 112
+      }
+     }
+    },
+    "host_ms_scaled_to_unprofiled": {
+     "HF prefill forward (model(...))": 50.47,
+     "prompt K/V write (write_prompts)": 4.06,
+     "admit bookkeeping (argmax, list appends)": 1.97,
+     "tokenizer calls (chat template, tokenize, tok.eos_token_id lookups)": 1.31,
+     "step metadata (positions, seq_lens tensors)": 0.1
+    }
+   }
+  }
+ },
+ "local_wall_s": 37.324848890304565
+}
