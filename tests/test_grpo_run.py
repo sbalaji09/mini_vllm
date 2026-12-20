@@ -1,0 +1,35 @@
+"""bench/grpo_run.py end to end on CPU with the real model at tiny sizes: a run interrupted and
+resumed from its checkpoint matches an uninterrupted one, says where it resumed, and leaves the
+shared model's base weights as it found them."""
+import pytest
+import torch
+
+pytestmark = pytest.mark.skipif(torch.cuda.is_available(), reason="CPU test; the GPU run is `--job grpo`")
+
+TIMING = {"rollout_s", "train_s", "peak_gpu_mb", "eval_s"}
+SIZES = dict(n_prompts=2, group=2, cap=8, eval_every=1, eval_n=2, B=4, max_tokens=1024, lr=1e-3)
+
+
+def _strip(rows):
+    return [{k: v for k, v in r.items() if k not in TIMING} for r in rows]
+
+
+def test_resume_matches_an_uninterrupted_run(tmp_path, monkeypatch):
+    import grpo_run, gsm8k
+    from engine import model
+    # reward from the text alone (deterministic across runs), mixed within groups so steps train
+    monkeypatch.setattr(gsm8k, "reward", lambda text, gold: float(len(text) % 2))
+    base = [p.detach().clone() for p in model.model.layers[0].mlp.parameters()]
+
+    whole = grpo_run.run(steps=2, **SIZES)
+    first = grpo_run.run(steps=1, ckpt_dir=str(tmp_path), **SIZES)
+    resumed = grpo_run.run(steps=2, ckpt_dir=str(tmp_path), **SIZES)
+    again = grpo_run.run(steps=2, ckpt_dir=str(tmp_path), **SIZES)
+
+    assert any(s.get("trained_samples") for s in whole["log"]), "nothing trained; the test exercised nothing"
+    assert whole["resumed_from"] == 0 and resumed["resumed_from"] == 1 and again["resumed_from"] == 2
+    assert _strip(resumed["log"]) == _strip(whole["log"])
+    assert _strip(resumed["evals"]) == _strip(whole["evals"])
+    # the resumed run carries the first container's checkpointed time plus a training step
+    assert resumed["loop_s"] > first["loop_s"]
+    assert all(torch.equal(a, b) for a, b in zip(base, model.model.layers[0].mlp.parameters()))

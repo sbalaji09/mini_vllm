@@ -44,6 +44,12 @@ class LoRA:
         for m, w0, a, b in zip(self.mods, self.W0, self.A, self.B):
             m.weight.copy_((w0.float() + self.scale * (b @ a)).to(m.weight.dtype))
 
+    @torch.no_grad()
+    def restore(self):
+        """Put the base weights back (the model is a module global shared with the engine)."""
+        for m, w0 in zip(self.mods, self.W0):
+            m.weight.copy_(w0)
+
     @contextlib.contextmanager
     def attached(self):
         """Gradient path for A and B in the trainer's forward. Not attached while the engine runs."""

@@ -41,6 +41,11 @@ section) made it the fastest engine here.
 
 ## Methodology and caveats
 
+- **Engine code moves under old numbers.** Each throughput number was measured at the commit
+  its JSON records. Later engine changes apply to every configuration, including
+  `SERIAL_EAGER`: since sampling landed, each decode step also computes a full-vocab fp32
+  `log_softmax` for the logprobs, and generation stops on `<|endoftext|>` as well as
+  `<|im_end|>`. Compare engines within one result file, or rerun the baseline.
 - **Workloads.** `dolly15k`: 1000 prompts sampled with seed 0 from databricks-dolly-15k
   (CC BY-SA 3.0, human-written instructions), prompts up to 1024 tokens. With a 128-token cap,
   outputs run from 3 tokens to the cap, median 98, and 41% hit the cap. `legacy`: the original 16
@@ -285,12 +290,17 @@ policy's logprob of every token. `sample()` runs outside the CUDA graph on its l
 `torch.Generator`, inverted through the CDF of the top-p nucleus. Each sample of a
 `submit_group` group draws its own first token from the shared prompt logits. Temperature 0 is
 argmax of the raw logits, bit-identical to the greedy engine. The CDF is inverted in vocab
-order: the first version sorted by probability, and two near-tied tokens swapping places under
-bf16 noise handed a draw to the other token, so 4 of 16 same-seed samples changed their first
-token between B=128 and B=4 ([smoke](bench/results/bench_smoke_mismatch_20261218T234515Z.json)). Same seeds in the same configuration reproduce tokens and
-logprobs exactly under CUDA graphs ([tests](bench/results/bench_tests_20261218T235431Z.json)). Across batch shapes they still diverge after a few
-tokens: bf16 logits differ by batch shape, so the engine's samples are reproducible per
-configuration, not across configurations.
+order, in float64. The first version inverted it in probability-sorted order, where two
+near-tied tokens swapping places under tiny noise hands a draw to the other token; a CPU test
+shows the swap changing 100% of draws in sorted order and under 1% in vocab order. On the GPU
+the fix is not visible in the first token: same-seed samples changed their first token between
+B=128 and a small batch in 4 of 16 sequences before it
+([smoke](bench/results/bench_smoke_mismatch_20261218T234515Z.json)) and in 3 of 16 and 5 of 32
+after ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json),
+[tests](bench/results/bench_tests_20261218T235431Z.json)). The first token comes from the prefill
+forward, whose logits move most with batch shape (next paragraph). Same seeds in the same
+configuration reproduce tokens and logprobs exactly under CUDA graphs. Across batch shapes the
+samples diverge, so they are reproducible per configuration, not across configurations.
 
 **Engine vs trainer logprobs.** The trainer recomputes every sampled token's logprob with a
 teacher-forced HF forward, and the policy-gradient ratio is exp(trainer − engine). On 512

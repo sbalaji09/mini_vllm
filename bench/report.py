@@ -231,7 +231,9 @@ def grpo_section(path, doc):
     lines = [f"Source: [`{rel(path)}`]({rel(path)}) · {c['steps']} steps × {c['n_prompts']} GSM8K train prompts × "
              f"{c['group']} samples (T=1), max_new_tokens={c['cap']}, LoRA r={c['rank']} α={c['alpha']} on q/k/v/o/gate/up/down, "
              f"AdamW lr={c['lr']}, clip {c['clip']}, no KL, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`, "
-             f"{doc['container_s'] / 60:.0f} GPU-min. Eval: greedy on {evals[0]['n']} fixed GSM8K test problems; strict = "
+             + (f"{doc['container_s'] / 60:.0f} GPU-min in one container. " if not g.get("resumed_from")
+                else f"resumed from step {g['resumed_from']}; training loop {g['loop_s'] / 60:.0f} min across containers. ")
+             + f"Eval: greedy on {evals[0]['n']} fixed GSM8K test problems; strict = "
              f"final line `#### <number>` and the number is right, lenient = last number in the answer is right.\n",
              "| step | strict acc | lenient acc | format rate | mean answer tokens | hit cap |", "|---|---|---|---|---|---|"]
     for e in evals:
@@ -248,15 +250,16 @@ def grpo_section(path, doc):
             lines.append(f"{key.capitalize()}, step {first['step']} to {last['step']} on the same problems: {fixed} "
                          f"wrong became right, {broke} right became wrong (McNemar z = {z:.1f}).  ")
     lines += ["", "| steps | train reward | groups with one reward | answer tokens | engine−trainer mean \\|Δlogp\\| | "
-              "tokens clipped | grad norm | rollout s | train s | peak GPU GB |", "|---|---|---|---|---|---|---|---|---|---|"]
+              f"ratio outside [{1 - c['clip']:g}, {1 + c['clip']:g}] | grad norm | rollout s | train s | peak GPU GB |", "|---|---|---|---|---|---|---|---|---|---|"]
     k = max(1, len(log) // 10)
     for i in range(0, len(log), k):
         w = log[i:i + k]
-        avg = lambda key: sum(x.get(key, 0.0) for x in w) / len(w)
+        # steps where every group had one reward train nothing and carry no loss statistics
+        avg = lambda key: sum(x[key] for x in w if key in x) / max(1, sum(key in x for x in w))
         lines.append(f"| {w[0]['step']}–{w[-1]['step']} | {avg('reward_mean'):.3f} | {avg('groups_all_same'):.1f}/{c['n_prompts']} | "
                      f"{avg('mean_output_tokens'):.0f} | {avg('mismatch_mean_abs'):.4f} | {100 * avg('clip_frac'):.2f}% | "
                      f"{avg('grad_norm'):.3f} | {avg('rollout_s'):.1f} | {avg('train_s'):.1f} | "
-                     f"{max(x['peak_gpu_mb'] for x in w) / 1024:.1f} |")
+                     f"{max(x['peak_gpu_mb'] or 0 for x in w) / 1024:.1f} |")
     return "\n".join(lines)
 
 

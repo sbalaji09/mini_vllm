@@ -12,6 +12,10 @@ import os, random, time
 
 import torch
 
+# Rollouts sample at this temperature and the loss recomputes logprobs at it: they must match,
+# or the ratio exp(trainer - engine) is off before any update.
+TEMPERATURE = 1.0
+
 
 def _ckpt_path(ckpt_dir):
     return os.path.join(ckpt_dir, "state.pt") if ckpt_dir else None
@@ -39,14 +43,15 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
     lora = grpo.LoRA(model, rank=rank, alpha=alpha, seed=seed)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     opt = torch.optim.AdamW(lora.params(), lr=lr, weight_decay=0.0)
-    log, evals, start = [], [], 0
+    log, evals, start, loop_s = [], [], 0, 0.0
     path = _ckpt_path(ckpt_dir)
     if path and os.path.exists(path):
         st = torch.load(path, weights_only=False)
         lora.load(st["lora"])
         opt.load_state_dict(st["opt"])
-        log, evals, start = st["log"], st["evals"], st["step"]
+        log, evals, start, loop_s = st["log"], st["evals"], st["step"], st["loop_s"]
     engine = PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks)
+    t_start = time.perf_counter() - loop_s   # time this run has spent in the loop, across containers
 
     def evaluate(step):
         t = time.perf_counter()
@@ -58,40 +63,46 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
         print(f"eval step {step}: strict {ev['strict_acc']:.3f} lenient {ev['lenient_acc']:.3f} "
               f"format {ev['format_rate']:.3f}", flush=True)
 
-    for step in range(start, steps + 1):
-        if (step % eval_every == 0 or step == steps) and not any(e["step"] == step for e in evals):
-            evaluate(step)
-        if step == steps:
-            break
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
-        problems = [train[(step * n_prompts + i) % len(train)] for i in range(n_prompts)]
-        t0 = time.perf_counter()
-        groups = [engine.submit_group(gsm8k.messages(p["question"]), group, max_new_tokens=cap,
-                                      temperature=1.0, seed=(seed * 1_000_003 + step) * 1_000_003 + i)
-                  for i, p in enumerate(problems)]
-        engine.run()
-        t1 = time.perf_counter()
-        rewards = torch.tensor([[gsm8k.reward(E.tok.decode(r.output_ids, skip_special_tokens=True), p["answer"])
-                                 for r in g] for g, p in zip(groups, problems)])
-        adv = grpo.group_advantages(rewards)
-        samples = [{"prompt_ids": r.prompt_ids, "output_ids": r.output_ids, "logprobs": r.logprobs,
-                    "adv": adv[i, j].item()} for i, g in enumerate(groups) for j, r in enumerate(g)]
-        stats = grpo.train_step(model, lora, opt, samples, clip=clip, max_tokens=max_tokens)
-        t2 = time.perf_counter()
-        lens = [len(r.output_ids) for g in groups for r in g]
-        stats.update(step=step, reward_mean=rewards.mean().item(),
-                     groups_all_same=int((rewards.std(1) == 0).sum()), mean_output_tokens=sum(lens) / len(lens),
-                     hit_cap=sum(n >= cap for n in lens), rollout_s=t1 - t0, train_s=t2 - t1,
-                     rollout_tokens=sum(lens),
-                     peak_gpu_mb=torch.cuda.max_memory_allocated() / 2 ** 20 if torch.cuda.is_available() else None)
-        log.append(stats)
-        print({k: round(v, 4) if isinstance(v, float) else v for k, v in stats.items()}, flush=True)
-        if path:
-            os.makedirs(ckpt_dir, exist_ok=True)
-            torch.save({"lora": lora.state(), "opt": opt.state_dict(), "log": log, "evals": evals,
-                        "step": step + 1}, path + ".tmp")
-            os.replace(path + ".tmp", path)
-            if commit:
-                commit()
-    return {"config": config, "log": log, "evals": evals}
+    try:
+        for step in range(start, steps + 1):
+            if (step % eval_every == 0 or step == steps) and not any(e["step"] == step for e in evals):
+                evaluate(step)
+            if step == steps:
+                break
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+            problems = [train[(step * n_prompts + i) % len(train)] for i in range(n_prompts)]
+            t0 = time.perf_counter()
+            groups = [engine.submit_group(gsm8k.messages(p["question"]), group, max_new_tokens=cap,
+                                          temperature=TEMPERATURE, seed=(seed * 1_000_003 + step) * 1_000_003 + i)
+                      for i, p in enumerate(problems)]
+            engine.run()
+            t1 = time.perf_counter()
+            rewards = torch.tensor([[gsm8k.reward(E.tok.decode(r.output_ids, skip_special_tokens=True), p["answer"])
+                                     for r in g] for g, p in zip(groups, problems)])
+            adv = grpo.group_advantages(rewards)
+            samples = [{"prompt_ids": r.prompt_ids, "output_ids": r.output_ids, "logprobs": r.logprobs,
+                        "adv": adv[i, j].item()} for i, g in enumerate(groups) for j, r in enumerate(g)]
+            stats = grpo.train_step(model, lora, opt, samples, temperature=TEMPERATURE, clip=clip, max_tokens=max_tokens)
+            t2 = time.perf_counter()
+            lens = [len(r.output_ids) for g in groups for r in g]
+            stats.update(step=step, reward_mean=rewards.mean().item(),
+                         groups_all_same=int((rewards.std(1) == 0).sum()), mean_output_tokens=sum(lens) / len(lens),
+                         hit_cap=sum(n >= cap for n in lens), rollout_s=t1 - t0, train_s=t2 - t1,
+                         rollout_tokens=sum(lens),
+                         peak_gpu_mb=torch.cuda.max_memory_allocated() / 2 ** 20 if torch.cuda.is_available() else None)
+            log.append(stats)
+            print({k: round(v, 4) if isinstance(v, float) else v for k, v in stats.items()}, flush=True)
+            if path:
+                os.makedirs(ckpt_dir, exist_ok=True)
+                torch.save({"lora": lora.state(), "opt": opt.state_dict(), "log": log, "evals": evals,
+                            "step": step + 1, "loop_s": time.perf_counter() - t_start}, path + ".tmp")
+                os.replace(path + ".tmp", path)
+                if commit:
+                    commit()
+    finally:
+        lora.restore()
+    # loop_s spans every container that worked on this run; resumed_from > 0 means this
+    # container picked up a checkpoint, so its own container time undercounts the run
+    return {"config": config, "log": log, "evals": evals, "resumed_from": start,
+            "loop_s": time.perf_counter() - t_start}
