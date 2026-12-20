@@ -21,13 +21,15 @@ def test_resume_matches_an_uninterrupted_run(tmp_path, monkeypatch):
     monkeypatch.setattr(gsm8k, "reward", lambda text, gold: float(len(text) % 2))
     base = [p.detach().clone() for p in model.model.layers[0].mlp.parameters()]
 
-    whole = grpo_run.run(steps=2, **SIZES)
+    # 3 steps, interrupted after 1: step 2's numbers depend on step 1's update, which uses the
+    # restored optimizer state
+    whole = grpo_run.run(steps=3, **SIZES)
     first = grpo_run.run(steps=1, ckpt_dir=str(tmp_path), **SIZES)
-    resumed = grpo_run.run(steps=2, ckpt_dir=str(tmp_path), **SIZES)
-    again = grpo_run.run(steps=2, ckpt_dir=str(tmp_path), **SIZES)
+    resumed = grpo_run.run(steps=3, ckpt_dir=str(tmp_path), **SIZES)
+    again = grpo_run.run(steps=3, ckpt_dir=str(tmp_path), **SIZES)
 
     assert any(s.get("trained_samples") for s in whole["log"]), "nothing trained; the test exercised nothing"
-    assert whole["resumed_from"] == 0 and resumed["resumed_from"] == 1 and again["resumed_from"] == 2
+    assert whole["resumed_from"] == 0 and resumed["resumed_from"] == 1 and again["resumed_from"] == 3
     assert _strip(resumed["log"]) == _strip(whole["log"])
     assert _strip(resumed["evals"]) == _strip(whole["evals"])
     # the resumed run carries the first container's checkpointed time plus a training step
