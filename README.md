@@ -26,7 +26,7 @@ triton 3.7.0, transformers 5.10.2.
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1) | Mean \|Δ\| 0.0126 nats vs a bf16 trainer, 0.0115 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.25% of tokens | [mismatch](bench/results/bench_mismatch_20261218T235435Z.json) |
-| GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1) and still rising at step 60. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
+| GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1); not yet shown to plateau after 60 steps. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
 | The engine as the GRPO loop runs it: 64 GSM8K prompts × 8 samples sampled at T=1, B=128 | **2,900.3 ± 3.5 tok/s**, vs 3,472.9 ± 37.1 for greedy groups in the same file. A sampled decode step costs 36.1 ms vs 31.6 ms (mean of 3 reps); sampled answers are also 4.8% shorter | [rollout](bench/results/bench_rl_rollout_20261220T210309Z.json) |
 | Kernel numerics | fp32 max error ≤ 3.6e-7. bf16 within one bf16 ulp of fp32 math. Over 192 decode steps, the kernel engine's logit error vs fp32 equals HF bf16's own (max 1.09, top-1 99.48% for both) | [tests](bench/results/bench_tests_20261218T054417Z.json) |
 
@@ -333,16 +333,17 @@ it at step 0, 98.2% at step 60. The lenient gain is real but small. On the same 
 62 went from wrong to right and 32 from right to wrong (McNemar z = 3.1). Over steps 48 to 59 about 19 of 32
 groups per step gave all 8 samples the same reward, so most of the batch carried no gradient.
 The defensible claim is strict 32% → 75%, with answer correctness up 6 points and significant
-on a paired test; lenient accuracy was still rising at step 60 (0.742, 0.746, 0.758 at steps 40,
-50, 60), so 60 steps may not show where it levels off.
+on a paired test. Lenient accuracy went 0.742, 0.746, 0.758 at steps 40, 50, 60: within one
+eval's noise (about 2 points), on one seed, so 60 steps neither show a plateau nor rule one out.
 
 **Throughput of the engine as RL uses it.** The throughput numbers above were measured greedy,
 before sampling existed. Sampling 64 GSM8K prompts × 8 at T=1 and B=128 runs at 2,900.3 tok/s,
-against 3,472.9 for the same groups decoded greedily in the same file ({R}). Both
+against 3,472.9 for the same groups decoded greedily in the same file ([rollout](bench/results/bench_rl_rollout_20261220T210309Z.json)). Both
 runs take 1,020 decode steps; a sampled step costs 36.1 ms against 31.6 ms (mean of 3 reps).
-That 4.5 ms is the
-draw itself: float64 exp and cumsum over 128 × 151,936 probabilities and a per-row draw from each
-request's CPU generator. Every engine now also computes the fp32 log-softmax for the logprobs;
+That 4.5 ms is what a
+sampled step adds, not profiled separately: float64 exp and cumsum over 128 × 151,936
+probabilities, a per-row draw from each request's CPU generator and its copy to the GPU. The
+three reps share seeds, so their spread is timing noise, not sampling variance. Every engine now also computes the fp32 log-softmax for the logprobs;
 the greedy groups here still produce exactly the 118,128 tokens of the earlier sharing run.
 
 ## Honest limitations
