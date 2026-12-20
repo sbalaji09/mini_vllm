@@ -279,6 +279,7 @@ def main():
         ("Batch-size sweep", "bench_batch_sweep", bench_table),
         ("Prompt sharing, GRPO-shaped rollout", "bench_rl_sharing", bench_table),
         ("GRPO on GSM8K", "bench_grpo", grpo_section),
+        ("GRPO-shaped rollout, sampled", "bench_rl_rollout", bench_table),
         ("Engine vs trainer logprob mismatch", "bench_mismatch", mismatch_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
