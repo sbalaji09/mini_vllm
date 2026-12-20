@@ -641,34 +641,34 @@ Source: [`bench/results/bench_microbench_20261218T010752Z.json`](bench/results/b
 
 ### GPU tests
 
-Source: [`bench/results/bench_tests_20261220T033742Z.json`](bench/results/bench_tests_20261220T033742Z.json)
+Source: [`bench/results/bench_tests_20261220T211539Z.json`](bench/results/bench_tests_20261220T211539Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | passed | 5.423 |
-| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.529 |
-| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.286 |
-| `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.001 |
-| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.461 |
-| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.869 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.878 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.808 |
-| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.667 |
-| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.449 |
-| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.317 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.567 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.991 |
-| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | passed | 10.959 |
-| `tests/test_kernels.py::test_k0_softmax` | passed | 0.153 |
-| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.415 |
-| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.246 |
-| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.249 |
-| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.022 |
+| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | passed | 5.176 |
+| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.496 |
+| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.287 |
+| `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.002 |
+| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.708 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 13.046 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.808 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.705 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.447 |
+| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.454 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.236 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.564 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.979 |
+| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | passed | 10.905 |
+| `tests/test_kernels.py::test_k0_softmax` | passed | 0.131 |
+| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.348 |
+| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.256 |
+| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.258 |
+| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.02 |
 | `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.009 |
 
 ### Numerical checks (GPU)
 
-Source: [`bench/results/bench_tests_20261220T033742Z.json`](bench/results/bench_tests_20261220T033742Z.json)
+Source: [`bench/results/bench_tests_20261220T211539Z.json`](bench/results/bench_tests_20261220T211539Z.json)
 
 | check | measured | tolerance |
 |---|---|---|
