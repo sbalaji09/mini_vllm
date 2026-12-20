@@ -40,6 +40,12 @@ def group(runs):
     return out
 
 
+def _decoding(c):
+    # older files have no per-engine temperature: every engine was greedy then
+    sampled = {e: t for e, t in c.get("temperature", {}).items() if t}
+    return "greedy" if not sampled else "greedy except " + ", ".join(f"`{e}` sampled at T={t:g}" for e, t in sampled.items())
+
+
 def bench_table(path, doc):
     lines = []
     for b in doc["benches"]:
@@ -47,7 +53,7 @@ def bench_table(path, doc):
         lines.append(f"Source: [`{rel(path)}`]({rel(path)}) · workload `{c['workload']}`, N={c['n']}"
                      + (f" prompts × {c['group_size']} samples" if c.get("group_size", 1) > 1 else "") + ", "
                      f"B={c['max_batch_size']}, max_new_tokens={c['max_new_tokens']}, {c['reps']} reps, "
-                     f"{c['dtype']}, greedy, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`\n")
+                     f"{c['dtype']}, {_decoding(c)}, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`\n")
         g = group(b["runs"])
         rates = sorted({k[0] for k in g}, key=lambda x: -1 if x is None else x)
         for rate in rates:

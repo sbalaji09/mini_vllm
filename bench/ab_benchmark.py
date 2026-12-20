@@ -56,7 +56,12 @@ KERNEL_VARIANTS = {
     # shared prompt KV blocks ("share" is a harness flag, not an engine argument)
     "paged_kernel_graphs_bp_min4_shared": {"cuda_graphs": True, "prefill_batch_tokens": 8192,
                                            "min_admit": 4, "share": True},
+    # the engine as the GRPO loop runs it: groups sampled at T=1 ("temperature" is a harness
+    # flag too); per-token logprobs are computed for every engine, greedy or not
+    "paged_kernel_graphs_bp_min4_shared_t1": {"cuda_graphs": True, "prefill_batch_tokens": 8192,
+                                              "min_admit": 4, "share": True, "temperature": 1.0},
 }
+HARNESS_FLAGS = ("share", "temperature")   # variant keys the harness acts on, not engine arguments
 ENGINES = ("static", "continuous", "paged_gather", *KERNEL_VARIANTS)
 
 
@@ -105,12 +110,12 @@ def make_engine(name, B, num_blocks):
     if name in KERNEL_VARIANTS:
         from paged_kernel_engine import PagedKernelEngine, SERIAL_EAGER
         # Variants are deltas from the configuration the earlier results were measured with.
-        kw = {**SERIAL_EAGER, **{k: v for k, v in KERNEL_VARIANTS[name].items() if k != "share"}}
+        kw = {**SERIAL_EAGER, **{k: v for k, v in KERNEL_VARIANTS[name].items() if k not in HARNESS_FLAGS}}
         return PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks, **kw)
     raise ValueError(name)
 
 
-def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False):
+def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, temperature=0.0):
     """prompts/arrivals are per sequence; with group_size G, each run of G consecutive entries
     is one prompt's samples. share=True submits each run as one group (submit_group)."""
     n = len(prompts)
@@ -145,11 +150,13 @@ def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False):
         now = time.perf_counter() - t0
         while nxt < n and arrivals[nxt] <= now:
             if share and group_size > 1:
-                for j, r in enumerate(eng.submit_group(prompts[nxt], group_size, max_new_tokens=cap)):
+                sampling = {"temperature": temperature, "seed": nxt} if temperature else {}
+                for j, r in enumerate(eng.submit_group(prompts[nxt], group_size, max_new_tokens=cap, **sampling)):
                     idx_of[r.id] = nxt + j
                 nxt += group_size
             else:
-                idx_of[eng.submit(prompts[nxt], max_new_tokens=cap).id] = nxt
+                sampling = {"temperature": temperature, "seed": nxt} if temperature else {}
+                idx_of[eng.submit(prompts[nxt], max_new_tokens=cap, **sampling).id] = nxt
                 nxt += 1
         if not eng.waiting and not eng.running:
             t = time.perf_counter()
@@ -239,8 +246,9 @@ def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks, group_
         eng = make_engine(engine, B, num_blocks)
         extra["engine_setup_s"] = time.perf_counter() - t_setup   # includes graph capture
         free0 = eng.kv.allocator.num_free() if hasattr(eng, "kv") else None
-        share = KERNEL_VARIANTS.get(engine, {}).get("share", False)
-        recs, extra["phases"] = drive_continuous(eng, prompts, arrivals, cap, group_size, share)
+        flags = KERNEL_VARIANTS.get(engine, {})
+        recs, extra["phases"] = drive_continuous(eng, prompts, arrivals, cap, group_size,
+                                                 flags.get("share", False), flags.get("temperature", 0.0))
         if free0 is not None:
             free = eng.kv.allocator.num_free()
             assert free == free0, f"{engine} leaked {free0 - free} KV blocks"
@@ -290,7 +298,7 @@ def bench(workload, n, B, cap, engines, reps, rates=(None,), seed=0, warmup=True
               "num_blocks": num_blocks, "kv_block_size": 16, "warmup": warmup,
               "group_size": G, "sequences": n * G,
               "dtype": "bfloat16" if torch.cuda.is_available() else "float32",
-              "greedy": True}
+              "temperature": {e: KERNEL_VARIANTS.get(e, {}).get("temperature", 0.0) for e in engines}}
     return {"config": config, "runs": runs}
 
 

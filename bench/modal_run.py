@@ -69,6 +69,14 @@ JOBS = {
     "rl_sharing": [dict(workload="gsm8k_test", n=64, group_size=8, B=128, cap=256,
                         engines=("paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min4_shared"),
                         reps=3)],
+    # The engine as the GRPO loop uses it (groups sampled at T=1), against greedy groups, same
+    # workload as rl_sharing. Sampled answers run to different lengths; tok/s is per token.
+    "rl_rollout": [dict(workload="gsm8k_test", n=64, group_size=8, B=128, cap=256,
+                        engines=("paged_kernel_graphs_bp_min4_shared", "paged_kernel_graphs_bp_min4_shared_t1"),
+                        reps=3)],
+    "smoke_rl_rollout": [dict(workload="gsm8k_test", n=16, group_size=8, B=64, cap=64,
+                              engines=("paged_kernel_graphs_bp_min4_shared", "paged_kernel_graphs_bp_min4_shared_t1"),
+                              reps=1)],
     "smoke_sharing": [dict(workload="gsm8k_test", n=16, group_size=8, B=64, cap=64,
                            engines=("paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min4_shared"),
                            reps=1)],
