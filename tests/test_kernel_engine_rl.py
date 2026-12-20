@@ -128,6 +128,18 @@ def test_draw_at_the_top_of_the_cdf_stays_in_the_nucleus(monkeypatch):
     assert ids.item() in (0, 2), ids
 
 
+def test_sampler_resolves_a_token_far_below_fp32_resolution(monkeypatch):
+    """A token holding ~4e-10 of the mass between two halves: in fp32 its CDF interval has zero
+    width and a uniform can't land in it. A float64 draw inside the interval must pick it."""
+    import paged_kernel_engine as pke
+    logits = torch.tensor([0.0, -21.0, 0.0])
+    p = torch.softmax(logits.double(), -1)
+    u = (p[0] + p[1] / 2).item()                 # the middle of token 1's interval
+    monkeypatch.setattr(pke.torch, "rand", lambda *a, **k: torch.tensor([u], dtype=k.get("dtype", torch.float32)))
+    ids, _ = pke.sample(logits[None], _fake_reqs(1, 1.0, 1.0))
+    assert ids.item() == 1
+
+
 def test_sampler_greedy_rows_take_argmax_in_a_mixed_batch():
     from paged_kernel_engine import sample
     logits = torch.randn(4, 50, generator=torch.Generator().manual_seed(1))

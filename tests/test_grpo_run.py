@@ -25,7 +25,7 @@ def test_resume_matches_an_uninterrupted_run(tmp_path, monkeypatch):
     # 3 steps, interrupted after 1: step 2's numbers depend on step 1's update, which uses the
     # restored optimizer state
     whole = grpo_run.run(steps=3, **SIZES)
-    first = grpo_run.run(steps=1, ckpt_dir=str(tmp_path), **SIZES)
+    grpo_run.run(steps=1, ckpt_dir=str(tmp_path), **SIZES)
     resumed = grpo_run.run(steps=3, ckpt_dir=str(tmp_path), **SIZES)
     again = grpo_run.run(steps=3, ckpt_dir=str(tmp_path), **SIZES)
 
@@ -33,6 +33,6 @@ def test_resume_matches_an_uninterrupted_run(tmp_path, monkeypatch):
     assert whole["resumed_from"] == 0 and resumed["resumed_from"] == 1 and again["resumed_from"] == 3
     assert _strip(resumed["log"]) == _strip(whole["log"])
     assert _strip(resumed["evals"]) == _strip(whole["evals"])
-    # the resumed run carries the first container's checkpointed time plus a training step
-    assert resumed["loop_s"] > first["loop_s"]
+    # `again` only re-runs the final eval; its loop time must still include every logged step
+    assert again["loop_s"] > sum(s["rollout_s"] + s["train_s"] for s in again["log"])
     assert all(torch.equal(a, b) for a, b in zip(base, model.model.layers[0].mlp.parameters()))

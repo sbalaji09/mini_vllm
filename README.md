@@ -45,7 +45,9 @@ section) made it the fastest engine here.
   its JSON records. Later engine changes apply to every configuration, including
   `SERIAL_EAGER`: since sampling landed, each decode step also computes a full-vocab fp32
   `log_softmax` for the logprobs, and generation stops on `<|endoftext|>` as well as
-  `<|im_end|>`. Compare engines within one result file, or rerun the baseline.
+  `<|im_end|>`; the sampler's uniforms became float64, so seeded samples (the GRPO and mismatch
+  results) are reproducible at their recorded commits, not at later ones. Compare engines within
+  one result file, or rerun the baseline.
 - **Workloads.** `dolly15k`: 1000 prompts sampled with seed 0 from databricks-dolly-15k
   (CC BY-SA 3.0, human-written instructions), prompts up to 1024 tokens. With a 128-token cap,
   outputs run from 3 tokens to the cap, median 98, and 41% hit the cap. `legacy`: the original 16
@@ -291,8 +293,8 @@ policy's logprob of every token. `sample()` runs outside the CUDA graph on its l
 `submit_group` group draws its own first token from the shared prompt logits. Temperature 0 is
 argmax of the raw logits, bit-identical to the greedy engine. The CDF is inverted in vocab
 order, in float64. The first version inverted it in probability-sorted order, where two
-near-tied tokens swapping places under tiny noise hands a draw to the other token; a CPU test
-shows the swap changing 100% of draws in sorted order and under 1% in vocab order. On the GPU
+near-tied tokens swapping places under tiny noise hands a draw to the other token; in vocab
+order a CPU test bounds the draws such a swap changes under 1%. On the GPU
 the fix is not visible in the first token: same-seed samples changed their first token between
 B=128 and a small batch in 4 of 16 sequences before it
 ([smoke](bench/results/bench_smoke_mismatch_20261218T234515Z.json)) and in 3 of 16 and 5 of 32
@@ -512,7 +514,7 @@ Source: [`bench/results/bench_rl_sharing_20261218T212357Z.json`](bench/results/b
 
 ### GRPO on GSM8K
 
-Source: [`bench/results/bench_grpo_20261219T010259Z.json`](bench/results/bench_grpo_20261219T010259Z.json) · 60 steps × 32 GSM8K train prompts × 8 samples (T=1), max_new_tokens=512, LoRA r=32 α=32 on q/k/v/o/gate/up/down, AdamW lr=2e-05, clip 0.2, no KL, NVIDIA L4, git `63d262e`, 64 GPU-min in one container. Eval: greedy on 500 fixed GSM8K test problems; strict = final line `#### <number>` and the number is right, lenient = last number in the answer is right.
+Source: [`bench/results/bench_grpo_20261219T010259Z.json`](bench/results/bench_grpo_20261219T010259Z.json) · 60 steps × 32 GSM8K train prompts × 8 samples (T=1), max_new_tokens=512, LoRA r=32 α=32 on q/k/v/o/gate/up/down, AdamW lr=2e-05, clip 0.2, no KL, NVIDIA L4, git `63d262e`, 64 GPU-min. Eval: greedy on 500 fixed GSM8K test problems; strict = final line `#### <number>` and the number is right, lenient = last number in the answer is right.
 
 | step | strict acc | lenient acc | format rate | mean answer tokens | hit cap |
 |---|---|---|---|---|---|
