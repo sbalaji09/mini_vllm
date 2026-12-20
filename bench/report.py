@@ -40,6 +40,12 @@ def group(runs):
     return out
 
 
+def _decoding(c):
+    # older files have no per-engine temperature: every engine was greedy then
+    sampled = {e: t for e, t in c.get("temperature", {}).items() if t}
+    return "greedy" if not sampled else "greedy except " + ", ".join(f"`{e}` sampled at T={t:g}" for e, t in sampled.items())
+
+
 def bench_table(path, doc):
     lines = []
     for b in doc["benches"]:
@@ -47,7 +53,7 @@ def bench_table(path, doc):
         lines.append(f"Source: [`{rel(path)}`]({rel(path)}) · workload `{c['workload']}`, N={c['n']}"
                      + (f" prompts × {c['group_size']} samples" if c.get("group_size", 1) > 1 else "") + ", "
                      f"B={c['max_batch_size']}, max_new_tokens={c['max_new_tokens']}, {c['reps']} reps, "
-                     f"{c['dtype']}, greedy, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`\n")
+                     f"{c['dtype']}, {_decoding(c)}, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`\n")
         g = group(b["runs"])
         rates = sorted({k[0] for k in g}, key=lambda x: -1 if x is None else x)
         for rate in rates:
@@ -188,6 +194,82 @@ def paging_section(path, doc):
     return "\n".join(lines)
 
 
+def mismatch_section(path, doc):
+    m = doc["mismatch"]
+    c, t, tm = m["config"], m["tokens"], m["timing"]
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · `{c['workload']}`, {c['n_prompts']} prompts × {c['group_size']} "
+             f"samples, B={c['max_batch_size']}, max_new_tokens={c['max_new_tokens']}, T={c['temperature']}, "
+             f"top_p={c['top_p']}, {t['output_tokens']} output tokens, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`. "
+             f"delta = engine logprob − teacher-forced HF logprob; ratio = exp(delta); "
+             f"rollout {tm['rollout_s']:.0f} s, recompute {tm['recompute_s']:.0f} s\n",
+             "| trainer | mean delta | mean \\|delta\\| | p50 | p90 | p99 | p99.9 | max | ratio p0.1% | p1% | p50% | p99% | p99.9% | ratio outside [0.8, 1.2] |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for name, s in m["trainer"].items():
+        a, r = s["abs_quantiles"], s["ratio_quantiles"]
+        lines.append(f"| {name} ({s['dtype'].removeprefix('torch.')}) | {s['mean']:.2e} | {s['mean_abs']:.2e} | "
+                     f"{a['0.5']:.1e} | {a['0.9']:.1e} | {a['0.99']:.1e} | {a['0.999']:.1e} | {s['max_abs']:.2e} | "
+                     f"{r['0.001']:.4f} | {r['0.01']:.4f} | {r['0.5']:.4f} | {r['0.99']:.4f} | {r['0.999']:.4f} | "
+                     f"{100 * s['frac_ratio_outside_clip']:.3f}% |")
+    lines += ["", "| trainer | slice | tokens | mean \\|delta\\| | p99 \\|delta\\| |", "|---|---|---|---|---|"]
+    for name, s in m["trainer"].items():
+        for kind in ("by_position", "by_source"):
+            for label, b in s[kind].items():
+                if b:
+                    lines.append(f"| {name} | {label} | {b['n']} | {b['mean_abs']:.2e} | {b['p99_abs']:.2e} |")
+    lines += ["", "| trainer | per-sequence summed delta: mean | mean \\|sum\\| | p50 \\|sum\\| | p90 | p99 | max \\|sum\\| |",
+              "|---|---|---|---|---|---|---|"]
+    for name, s in m["trainer"].items():
+        p, a = s["per_sequence_sum"], s["per_sequence_sum"]["abs_quantiles"]
+        lines.append(f"| {name} | {p['mean']:.2e} | {p['mean_abs']:.2e} | {a['0.5']:.1e} | {a['0.9']:.1e} | "
+                     f"{a['0.99']:.1e} | {p['max_abs']:.2e} |")
+    b = m["batch_composition"]
+    div = sorted(x for x in b["first_divergence_positions"] if x is not None)
+    lines += ["", f"**Batch composition**: the same {b['n_sequences']} seeded sequences at B={b['big_batch']} and "
+              f"B={b['small_batch']}. {b['n_identical']}/{b['n_sequences']} produce identical tokens; the rest first "
+              f"diverge at positions {div}. Over the {b['tokens_compared']}/{b['tokens_total']} tokens before each "
+              f"divergence, engine logprobs differ by mean {b['mean_abs']:.2e}, p99 {b['p99_abs']:.2e}, max {b['max_abs']:.2e}."]
+    return "\n".join(lines)
+
+
+def grpo_section(path, doc):
+    g = doc["grpo"]
+    c, log, evals = g["config"], g["log"], g["evals"]
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · {c['steps']} steps × {c['n_prompts']} GSM8K train prompts × "
+             f"{c['group']} samples (T=1), max_new_tokens={c['cap']}, LoRA r={c['rank']} α={c['alpha']} on q/k/v/o/gate/up/down, "
+             f"AdamW lr={c['lr']}, clip {c['clip']}, no KL, {doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`, "
+             + (f"{doc['container_s'] / 60:.0f} GPU-min in one container. " if g.get("resumed_from") == 0
+                else f"{doc['container_s'] / 60:.0f} GPU-min. " if "resumed_from" not in g
+                else f"resumed from step {g['resumed_from']}; training loop {g['loop_s'] / 60:.0f} min across containers. ")
+             + f"Eval: greedy on {evals[0]['n']} fixed GSM8K test problems; strict = "
+             f"final line `#### <number>` and the number is right, lenient = last number in the answer is right.\n",
+             "| step | strict acc | lenient acc | format rate | mean answer tokens | hit cap |", "|---|---|---|---|---|---|"]
+    for e in evals:
+        lines.append(f"| {e['step']} | {e['strict_acc']:.3f} | {e['lenient_acc']:.3f} | {e['format_rate']:.3f} | "
+                     f"{e['mean_output_tokens']:.0f} | {e['hit_cap']} |")
+    first, last = evals[0], evals[-1]
+    if "records" in first and "records" in last:
+        before = {r["id"]: r for r in first["records"]}
+        lines.append("")
+        for key in ("strict", "lenient"):
+            fixed = sum(1 for r in last["records"] if r[key] and not before[r["id"]][key])
+            broke = sum(1 for r in last["records"] if not r[key] and before[r["id"]][key])
+            z = (fixed - broke) / (fixed + broke) ** 0.5 if fixed + broke else 0.0
+            lines.append(f"{key.capitalize()}, step {first['step']} to {last['step']} on the same problems: {fixed} "
+                         f"wrong became right, {broke} right became wrong (McNemar z = {z:.1f}).  ")
+    lines += ["", "| steps | train reward | groups with one reward | answer tokens | engine−trainer mean \\|Δlogp\\| | "
+              f"ratio outside [{1 - c['clip']:g}, {1 + c['clip']:g}] | grad norm | rollout s | train s | peak GPU GB |", "|---|---|---|---|---|---|---|---|---|---|"]
+    k = max(1, len(log) // 10)
+    for i in range(0, len(log), k):
+        w = log[i:i + k]
+        # steps where every group had one reward train nothing and carry no loss statistics
+        avg = lambda key: sum(x[key] for x in w if key in x) / max(1, sum(key in x for x in w))
+        lines.append(f"| {w[0]['step']}–{w[-1]['step']} | {avg('reward_mean'):.3f} | {avg('groups_all_same'):.1f}/{c['n_prompts']} | "
+                     f"{avg('mean_output_tokens'):.0f} | {avg('mismatch_mean_abs'):.4f} | {100 * avg('clip_frac'):.2f}% | "
+                     f"{avg('grad_norm'):.3f} | {avg('rollout_s'):.1f} | {avg('train_s'):.1f} | "
+                     f"{max(x['peak_gpu_mb'] or 0 for x in w) / 1024:.1f} |")
+    return "\n".join(lines)
+
+
 def main():
     for title, prefix, render in [
         ("Legacy configuration", "bench_legacy", bench_table),
@@ -196,6 +278,9 @@ def main():
         ("Open loop, kernel engine admission policy", "bench_open_kernel", bench_table),
         ("Batch-size sweep", "bench_batch_sweep", bench_table),
         ("Prompt sharing, GRPO-shaped rollout", "bench_rl_sharing", bench_table),
+        ("GRPO on GSM8K", "bench_grpo", grpo_section),
+        ("GRPO-shaped rollout, sampled", "bench_rl_rollout", bench_table),
+        ("Engine vs trainer logprob mismatch", "bench_mismatch", mismatch_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("GPU tests", "bench_tests", tests_section),

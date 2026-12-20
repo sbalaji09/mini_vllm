@@ -25,6 +25,9 @@ triton 3.7.0, transformers 5.10.2.
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× static**, P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
+| Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1) | Mean \|Δ\| 0.0126 nats vs a bf16 trainer, 0.0115 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.25% of tokens | [mismatch](bench/results/bench_mismatch_20261218T235435Z.json) |
+| GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1); not yet shown to plateau after 60 steps. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
+| The engine as the GRPO loop runs it: 64 GSM8K prompts × 8 samples sampled at T=1, B=128 | **2,900.3 ± 3.5 tok/s**, vs 3,472.9 ± 37.1 for greedy groups in the same file. A sampled decode step costs 36.1 ms vs 31.6 ms (mean of 3 reps); sampled answers are also 4.8% shorter | [rollout](bench/results/bench_rl_rollout_20261220T210309Z.json) |
 | Kernel numerics | fp32 max error ≤ 3.6e-7. bf16 within one bf16 ulp of fp32 math. Over 192 decode steps, the kernel engine's logit error vs fp32 equals HF bf16's own (max 1.09, top-1 99.48% for both) | [tests](bench/results/bench_tests_20261218T054417Z.json) |
 
 What changed from the previous version of this README: the 1.50× throughput claim holds on
@@ -39,6 +42,13 @@ section) made it the fastest engine here.
 
 ## Methodology and caveats
 
+- **Engine code moves under old numbers.** Each throughput number was measured at the commit
+  its JSON records. Later engine changes apply to every configuration, including
+  `SERIAL_EAGER`: since sampling landed, each decode step also computes a full-vocab fp32
+  `log_softmax` for the logprobs, and generation stops on `<|endoftext|>` as well as
+  `<|im_end|>`; the sampler's uniforms became float64, so seeded samples (the GRPO and mismatch
+  results) are reproducible at their recorded commits, not at later ones. Compare engines within
+  one result file, or rerun the baseline.
 - **Workloads.** `dolly15k`: 1000 prompts sampled with seed 0 from databricks-dolly-15k
   (CC BY-SA 3.0, human-written instructions), prompts up to 1024 tokens. With a 128-token cap,
   outputs run from 3 tokens to the cap, median 98, and 41% hit the cap. `legacy`: the original 16
@@ -277,10 +287,71 @@ last block, one without) used 10 KV blocks shared against 28 separate ([tests](b
 cover reference counting, the fork layout and tail copy, that a sample growing past its copied
 block never touches the shared ones, and that any free order returns every block.
 
+**Sampling and logprobs.** GRPO needs a group's samples to differ and needs the sampling
+policy's logprob of every token. `sample()` runs outside the CUDA graph on its logits: fp32
+`log_softmax(logits / T)`, then one uniform per row from that request's own CPU
+`torch.Generator`, inverted through the CDF of the top-p nucleus. Each sample of a
+`submit_group` group draws its own first token from the shared prompt logits. Temperature 0 is
+argmax of the raw logits, bit-identical to the greedy engine. The CDF is inverted in vocab
+order, in float64. The first version inverted it in probability-sorted order, where two
+near-tied tokens swapping places under tiny noise hands a draw to the other token; in vocab
+order a CPU test bounds the draws such a swap changes under 1%. On the GPU
+the fix is not visible in the first token: same-seed samples changed their first token between
+B=128 and a small batch in 4 of 16 sequences before it
+([smoke](bench/results/bench_smoke_mismatch_20261218T234515Z.json)) and in 3 of 16 and 5 of 32
+after ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json),
+[tests](bench/results/bench_tests_20261218T235431Z.json)). The first token comes from the prefill
+forward, whose logits move most with batch shape (next paragraph). Same seeds in the same
+configuration reproduce tokens and logprobs exactly under CUDA graphs. Across batch shapes the
+samples diverge, so they are reproducible per configuration, not across configurations.
+
+**Engine vs trainer logprobs.** The trainer recomputes every sampled token's logprob with a
+teacher-forced HF forward, and the policy-gradient ratio is exp(trainer − engine). On 512
+sampled GSM8K answers (82k tokens) the two differ by a mean |Δ| of 0.0126 nats against the bf16
+trainer and 0.0115 against an fp32 one; 0.25% of tokens have a ratio outside PPO's [0.8, 1.2]
+clip range ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json)). An fp32 trainer barely helps because the error is the engine's: its bf16
+forward runs different kernels (Triton attention, batched GEMMs) than HF's. The first token is
+the outlier: it comes from the prefill forward, and its mismatch is about 4× a decode token's
+(0.048 vs 0.012 mean). The GRPO loss uses the engine's logprobs as the behaviour policy, so the
+clipped ratio absorbs this instead of assuming the two agree.
+
+**GRPO on GSM8K.** The engine is the rollout engine for a GRPO loop on one L4 (`grpo.py`,
+`bench/grpo_run.py`). Each step samples 8 answers for each of 32 train problems at T=1, scores
+them by exact match of the final `#### <number>` line, normalizes rewards within each group, and
+takes one AdamW step on a token-level clipped policy-gradient loss, no KL term. The policy is the
+model plus LoRA (rank 32 on every projection). Full fine-tuning with fp32 Adam state doesn't fit
+next to the engine. The CUDA graphs hold the weight tensors by address, so after each step the
+LoRA update is merged in place into those tensors (from a saved copy of the base weights, so
+small updates don't round away in bf16). The trainer's forward adds a term that is exactly zero
+in value and carries the LoRA gradient, so it computes logprobs with the very weights the engine
+sampled with. A GPU test checks that graphed logits after a merge equal eager ones and that the
+engine's samples track the merged weights ([tests](bench/results/bench_tests_20261218T235431Z.json)).
+Over 60 steps (64 GPU-minutes, about 49 s per step, peak 15 GB) held-out strict accuracy on 500
+fixed test problems went from 0.322 to 0.752 and lenient accuracy (last number in the answer)
+from 0.698 to 0.758 ([grpo](bench/results/bench_grpo_20261219T010259Z.json)). Most of the strict gain is the answer format: 45.6% of answers used
+it at step 0, 98.2% at step 60. The lenient gain is real but small. On the same 500 problems,
+62 went from wrong to right and 32 from right to wrong (McNemar z = 3.1). Over steps 48 to 59 about 19 of 32
+groups per step gave all 8 samples the same reward, so most of the batch carried no gradient.
+The defensible claim is strict 32% → 75%, with answer correctness up 6 points and significant
+on a paired test. Lenient accuracy went 0.742, 0.746, 0.758 at steps 40, 50, 60: within one
+eval's noise (about 2 points), on one seed, so 60 steps neither show a plateau nor rule one out.
+
+**Throughput of the engine as RL uses it.** The throughput numbers above were measured greedy,
+before sampling existed. Sampling 64 GSM8K prompts × 8 at T=1 and B=128 runs at 2,900.3 tok/s,
+against 3,472.9 for the same groups decoded greedily in the same file ([rollout](bench/results/bench_rl_rollout_20261220T210309Z.json)). Both
+runs take 1,020 decode steps; a sampled step costs 36.1 ms against 31.6 ms (mean of 3 reps).
+That 4.5 ms is what a
+sampled step adds, not profiled separately: float64 exp and cumsum over 128 × 151,936
+probabilities, a per-row draw from each request's CPU generator and its copy to the GPU. The
+three reps share seeds, so their spread is timing noise, not sampling variance. Every engine now also computes the fp32 log-softmax for the logprobs;
+the greedy groups here still produce exactly the 118,128 tokens of the earlier sharing run.
+
 ## Honest limitations
 
-- Greedy decoding only. No sampling, no logprobs. A group's samples are therefore identical;
-  RL needs sampling before `submit_group` produces useful rollouts.
+- Sampled trajectories are reproducible for a fixed configuration only; a different batch
+  size changes bf16 logits and so, after a few tokens, the samples.
+- The first token's logprob (from the prefill forward) disagrees with the trainer's about 4x
+  more than a decode token's. Not yet explained.
 - No HTTP API. Callers use the Python engine directly.
 - The engines are host-bound. Python work per step, not GPU time, limits throughput.
 - No preemption. When the paged pool runs out, `paged_kernel_engine.py` delays admission
@@ -455,6 +526,75 @@ Source: [`bench/results/bench_rl_sharing_20261218T212357Z.json`](bench/results/b
 | paged_kernel_graphs_bp_min4_shared | 3700.2 ± 30.1 | 16.04 ± 0.13 | 16.71 ± 0.13 | 30.92 ± 0.25 | 31.93 ± 0.26 | 31.93 ± 0.26 | 8.62 ± 0.07 | 25.28 ± 0.18 | 5420 ± 0 |
 
 
+### GRPO on GSM8K
+
+Source: [`bench/results/bench_grpo_20261219T010259Z.json`](bench/results/bench_grpo_20261219T010259Z.json) · 60 steps × 32 GSM8K train prompts × 8 samples (T=1), max_new_tokens=512, LoRA r=32 α=32 on q/k/v/o/gate/up/down, AdamW lr=2e-05, clip 0.2, no KL, NVIDIA L4, git `63d262e`, 64 GPU-min. Eval: greedy on 500 fixed GSM8K test problems; strict = final line `#### <number>` and the number is right, lenient = last number in the answer is right.
+
+| step | strict acc | lenient acc | format rate | mean answer tokens | hit cap |
+|---|---|---|---|---|---|
+| 0 | 0.322 | 0.698 | 0.456 | 185 | 1 |
+| 10 | 0.690 | 0.712 | 0.966 | 208 | 4 |
+| 20 | 0.716 | 0.716 | 0.984 | 202 | 5 |
+| 30 | 0.720 | 0.720 | 0.990 | 218 | 4 |
+| 40 | 0.742 | 0.742 | 0.992 | 221 | 3 |
+| 50 | 0.742 | 0.746 | 0.984 | 234 | 4 |
+| 60 | 0.752 | 0.758 | 0.982 | 213 | 4 |
+
+Strict, step 0 to 60 on the same problems: 227 wrong became right, 12 right became wrong (McNemar z = 13.9).  
+Lenient, step 0 to 60 on the same problems: 62 wrong became right, 32 right became wrong (McNemar z = 3.1).  
+
+| steps | train reward | groups with one reward | answer tokens | engine−trainer mean \|Δlogp\| | ratio outside [0.8, 1.2] | grad norm | rollout s | train s | peak GPU GB |
+|---|---|---|---|---|---|---|---|---|---|
+| 0–5 | 0.429 | 4.7/32 | 167 | 0.0110 | 0.23% | 0.102 | 19.0 | 33.5 | 14.4 |
+| 6–11 | 0.613 | 5.0/32 | 177 | 0.0102 | 0.21% | 0.097 | 20.0 | 35.2 | 14.4 |
+| 12–17 | 0.691 | 9.8/32 | 177 | 0.0098 | 0.20% | 0.101 | 19.8 | 29.5 | 14.5 |
+| 18–23 | 0.727 | 11.5/32 | 192 | 0.0088 | 0.25% | 0.098 | 20.3 | 30.2 | 14.4 |
+| 24–29 | 0.760 | 14.8/32 | 212 | 0.0080 | 0.29% | 0.102 | 21.7 | 27.0 | 14.5 |
+| 30–35 | 0.803 | 16.0/32 | 209 | 0.0070 | 0.28% | 0.099 | 21.5 | 25.2 | 14.4 |
+| 36–41 | 0.814 | 14.3/32 | 206 | 0.0070 | 0.29% | 0.102 | 21.7 | 27.1 | 15.0 |
+| 42–47 | 0.829 | 18.3/32 | 224 | 0.0075 | 0.31% | 0.107 | 22.7 | 22.7 | 14.5 |
+| 48–53 | 0.822 | 19.5/32 | 218 | 0.0068 | 0.33% | 0.110 | 22.9 | 20.9 | 14.5 |
+| 54–59 | 0.842 | 18.0/32 | 209 | 0.0068 | 0.39% | 0.114 | 21.6 | 22.3 | 14.4 |
+
+### GRPO-shaped rollout, sampled
+
+Source: [`bench/results/bench_rl_rollout_20261220T210309Z.json`](bench/results/bench_rl_rollout_20261220T210309Z.json) · workload `gsm8k_test`, N=64 prompts × 8 samples, B=128, max_new_tokens=256, 3 reps, bfloat16, greedy except `paged_kernel_graphs_bp_min4_shared_t1` sampled at T=1, NVIDIA L4, git `f950df3`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs_bp_min4_shared | 3472.9 ± 37.1 | 15.05 ± 0.16 | 17.90 ± 0.23 | 32.98 ± 0.36 | 34.02 ± 0.36 | 34.02 ± 0.36 | 9.27 ± 0.11 | 27.04 ± 0.31 | 5493 ± 0 |
+| paged_kernel_graphs_bp_min4_shared_t1 | 2900.3 ± 3.5 | 13.21 ± 0.02 | 20.73 ± 0.12 | 36.90 ± 0.05 | 38.76 ± 0.05 | 38.76 ± 0.05 | 11.06 ± 0.06 | 31.31 ± 0.10 | 5726 ± 0 |
+
+
+### Engine vs trainer logprob mismatch
+
+Source: [`bench/results/bench_mismatch_20261218T235435Z.json`](bench/results/bench_mismatch_20261218T235435Z.json) · `gsm8k test + system prompt`, 64 prompts × 8 samples, B=128, max_new_tokens=256, T=1.0, top_p=1.0, 81987 output tokens, NVIDIA L4, git `0fe1784`. delta = engine logprob − teacher-forced HF logprob; ratio = exp(delta); rollout 29 s, recompute 70 s
+
+| trainer | mean delta | mean \|delta\| | p50 | p90 | p99 | p99.9 | max | ratio p0.1% | p1% | p50% | p99% | p99.9% | ratio outside [0.8, 1.2] |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| bf16 (bfloat16) | 6.25e-04 | 1.26e-02 | 3.1e-04 | 4.5e-02 | 1.2e-01 | 2.3e-01 | 6.04e-01 | 0.8235 | 0.8972 | 1.0000 | 1.1215 | 1.2391 | 0.254% |
+| fp32 (float32) | 3.89e-04 | 1.15e-02 | 6.2e-04 | 3.8e-02 | 1.2e-01 | 2.2e-01 | 6.43e-01 | 0.8378 | 0.9129 | 1.0000 | 1.1000 | 1.2122 | 0.163% |
+
+| trainer | slice | tokens | mean \|delta\| | p99 \|delta\| |
+|---|---|---|---|---|
+| bf16 | 0-31 | 16262 | 1.77e-02 | 1.47e-01 |
+| bf16 | 32-127 | 40698 | 1.17e-02 | 1.23e-01 |
+| bf16 | 128+ | 25027 | 1.06e-02 | 1.21e-01 |
+| bf16 | prefill (position 0) | 512 | 4.78e-02 | 1.99e-01 |
+| bf16 | decode | 81475 | 1.23e-02 | 1.23e-01 |
+| fp32 | 0-31 | 16262 | 1.78e-02 | 1.54e-01 |
+| fp32 | 32-127 | 40698 | 1.03e-02 | 1.11e-01 |
+| fp32 | 128+ | 25027 | 9.24e-03 | 1.03e-01 |
+| fp32 | prefill (position 0) | 512 | 6.60e-02 | 2.74e-01 |
+| fp32 | decode | 81475 | 1.11e-02 | 1.15e-01 |
+
+| trainer | per-sequence summed delta: mean | mean \|sum\| | p50 \|sum\| | p90 | p99 | max \|sum\| |
+|---|---|---|---|---|---|---|
+| bf16 | 1.00e-01 | 3.22e-01 | 2.7e-01 | 7.0e-01 | 1.1e+00 | 1.61e+00 |
+| fp32 | 6.24e-02 | 2.73e-01 | 2.2e-01 | 5.8e-01 | 1.0e+00 | 1.66e+00 |
+
+**Batch composition**: the same 16 seeded sequences at B=128 and B=8. 3/16 produce identical tokens; the rest first diverge at positions [0, 0, 0, 9, 14, 26, 29, 35, 36, 40, 43, 48, 125]. Over the 636/2026 tokens before each divergence, engine logprobs differ by mean 1.24e-02, p99 1.24e-01, max 2.39e-01.
+
 ### Kernel engine profile
 
 Source: [`bench/results/bench_profile_20261218T233531Z.json`](bench/results/bench_profile_20261218T233531Z.json); traces `bench/results/bench_profile_20261218T233531Z.<decode_step|prefill_*>.trace.json.gz`. host ms = exclusive Python-frame time per category from the profiler call tree; scaled column = each category's share applied to the unprofiled median.
@@ -501,31 +641,34 @@ Source: [`bench/results/bench_microbench_20261218T010752Z.json`](bench/results/b
 
 ### GPU tests
 
-Source: [`bench/results/bench_tests_20261218T233909Z.json`](bench/results/bench_tests_20261218T233909Z.json)
+Source: [`bench/results/bench_tests_20261220T211539Z.json`](bench/results/bench_tests_20261220T211539Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 14.136 |
-| `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.001 |
-| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.143 |
-| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.854 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.775 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.675 |
-| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.388 |
-| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.448 |
-| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.135 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.553 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.95 |
-| `tests/test_kernels.py::test_k0_softmax` | passed | 0.099 |
-| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.333 |
-| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.257 |
-| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.242 |
-| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.021 |
-| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.008 |
+| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | passed | 5.176 |
+| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.496 |
+| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.287 |
+| `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.002 |
+| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.708 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 13.046 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.808 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.705 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.447 |
+| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.454 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.236 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.564 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.979 |
+| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | passed | 10.905 |
+| `tests/test_kernels.py::test_k0_softmax` | passed | 0.131 |
+| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.348 |
+| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.256 |
+| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.258 |
+| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.02 |
+| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.009 |
 
 ### Numerical checks (GPU)
 
-Source: [`bench/results/bench_tests_20261218T233909Z.json`](bench/results/bench_tests_20261218T233909Z.json)
+Source: [`bench/results/bench_tests_20261220T211539Z.json`](bench/results/bench_tests_20261220T211539Z.json)
 
 | check | measured | tolerance |
 |---|---|---|
@@ -541,30 +684,72 @@ Source: [`bench/results/bench_tests_20261218T233909Z.json`](bench/results/bench_
 
 ### CPU tests
 
-Source: [`bench/results/tests_cpu_20261218T233716Z.json`](bench/results/tests_cpu_20261218T233716Z.json)
+Source: [`bench/results/tests_cpu_20261220T034444Z.json`](bench/results/tests_cpu_20261220T034444Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.455 |
-| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 5.072 |
-| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 2.39 |
-| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 4.92 |
-| `tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill` | passed | 2.426 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-kw0]` | passed | 2.458 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-kw1]` | passed | 2.458 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-kw0]` | passed | 5.024 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-kw1]` | passed | 4.649 |
-| `tests/test_cpu_equivalence.py::test_paged_decode_torch_matches_dense_attention` | passed | 0.001 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-serial]` | passed | 9.494 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-batched_min4]` | passed | 9.32 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-serial]` | passed | 9.454 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-batched_min4]` | passed | 9.286 |
-| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[46]` | passed | 6.358 |
-| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[47]` | passed | 6.373 |
-| `tests/test_cpu_equivalence.py::test_request_that_can_never_fit_raises_and_is_dropped` | passed | 0.269 |
-| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[32]` | passed | 0.171 |
-| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[31]` | passed | 0.172 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.427 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 5.024 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 2.365 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 4.894 |
+| `tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill` | passed | 2.404 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-serial]` | passed | 2.561 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-default]` | passed | 2.77 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-serial]` | passed | 4.998 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-default]` | passed | 5.19 |
+| `tests/test_cpu_equivalence.py::test_paged_decode_torch_matches_dense_attention` | passed | 0.003 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-serial]` | passed | 11.406 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-batched_min4]` | passed | 9.611 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-serial]` | passed | 13.705 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-batched_min4]` | passed | 13.538 |
+| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[46]` | passed | 8.127 |
+| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[47]` | passed | 8.328 |
+| `tests/test_cpu_equivalence.py::test_request_that_can_never_fit_raises_and_is_dropped` | passed | 0.379 |
+| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[32]` | passed | 0.263 |
+| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[31]` | passed | 0.269 |
 | `tests/test_cpu_equivalence.py::test_zero_new_tokens_is_rejected` | passed | 0.0 |
+| `tests/test_grpo.py::test_sync_merges_from_the_base_weights_every_time` | passed | 0.012 |
+| `tests/test_grpo.py::test_attached_hooks_leave_the_forward_bit_identical` | passed | 0.006 |
+| `tests/test_grpo.py::test_lora_gradient_matches_explicit_merged_weights` | passed | 0.019 |
+| `tests/test_grpo.py::test_token_logprobs_match_a_full_forward_per_sequence` | passed | 0.006 |
+| `tests/test_grpo.py::test_group_advantages` | passed | 0.0 |
+| `tests/test_grpo.py::test_clipped_loss_values` | passed | 0.0 |
+| `tests/test_grpo.py::test_micro_batches_cover_every_sample_once_within_budget` | passed | 0.0 |
+| `tests/test_grpo.py::test_train_step_moves_logprobs_toward_the_advantage` | passed | 0.011 |
+| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | skipped | 0.0 |
+| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | skipped | 0.0 |
+| `tests/test_grpo_run.py::test_resume_matches_an_uninterrupted_run` | passed | 232.949 |
+| `tests/test_gsm8k.py::test_strict_accepts[step\n#### 18-18]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[step\n#### 18\n\n  \n-18]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[####18-18]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[#### 1,234-1234]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[#### -7--7]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[#### +7-7]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[#### $5-5]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[#### -$5--5]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[#### 18.0-18]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[#### 18.50-18.5]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[#### 0.0-0]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[#### -0-0]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_accepts[#### 18   -18]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[   \n]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[The answer is 18]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[#### 18\nHope that helps!]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[#### 18 dollars]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[#### abc]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[#### ]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[#### 18.]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[answer: #### 18]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[#### 18 #### 19]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_strict_rejects[####\n18]` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_lenient_takes_last_number_anywhere` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_reward` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_gold_parses_back` | passed | 0.014 |
+| `tests/test_gsm8k.py::test_eval_ids` | passed | 0.002 |
+| `tests/test_gsm8k.py::test_messages` | passed | 0.0 |
+| `tests/test_gsm8k.py::test_evaluate_smoke` | passed | 1.904 |
+| `tests/test_gsm8k.py::test_evaluate_scores_outputs` | passed | 0.0 |
 | `tests/test_kernel_engine.py::test_t2a_single_decode_step` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | skipped | 0.0 |
@@ -576,13 +761,31 @@ Source: [`bench/results/tests_cpu_20261218T233716Z.json`](bench/results/tests_cp
 | `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | skipped | 0.0 |
+| `tests/test_kernel_engine_rl.py::test_eos_ids_are_both_qwen_end_tokens` | passed | 0.0 |
+| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[0]` | passed | 1.114 |
+| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[3]` | passed | 1.387 |
+| `tests/test_kernel_engine_rl.py::test_max_new_tokens_one_yields_one_token` | passed | 0.286 |
+| `tests/test_kernel_engine_rl.py::test_run_returns_only_this_calls_completions` | passed | 0.583 |
+| `tests/test_kernel_engine_rl.py::test_prompt_forms_agree` | passed | 2.342 |
+| `tests/test_kernel_engine_rl.py::test_system_message_changes_the_prompt` | passed | 0.284 |
+| `tests/test_kernel_engine_rl.py::test_sampler_draws_the_truncated_tempered_distribution` | passed | 0.086 |
+| `tests/test_kernel_engine_rl.py::test_full_distribution_rows_ignore_other_rows_top_p` | passed | 0.258 |
+| `tests/test_kernel_engine_rl.py::test_draw_at_the_top_of_the_cdf_stays_in_the_nucleus` | passed | 0.0 |
+| `tests/test_kernel_engine_rl.py::test_sampler_resolves_a_token_far_below_fp32_resolution` | passed | 0.0 |
+| `tests/test_kernel_engine_rl.py::test_sampler_greedy_rows_take_argmax_in_a_mixed_batch` | passed | 0.0 |
+| `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[1.0]` | passed | 0.027 |
+| `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[0.95]` | passed | 0.028 |
+| `tests/test_kernel_engine_rl.py::test_fixed_seed_reproduces_samples_and_is_batch_independent` | passed | 9.267 |
+| `tests/test_kernel_engine_rl.py::test_group_samples_differ_and_draw_their_own_first_token` | passed | 2.402 |
+| `tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute` | passed | 2.653 |
 | `tests/test_kernels.py::test_k0_softmax` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k1_flash_decode` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k2_paged_decode` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k3_batched_gqa_fp32` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | skipped | 0.0 |
-| `tests/test_kv_cache.py::test_kv_cache_a1_b1` | passed | 0.004 |
+| `tests/test_kv_cache.py::test_kv_cache_a1_b1` | passed | 0.006 |
 | `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[1]` | passed | 0.0 |
 | `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[15]` | passed | 0.001 |
 | `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[16]` | passed | 0.001 |
@@ -599,6 +802,10 @@ Source: [`bench/results/tests_cpu_20261218T233716Z.json`](bench/results/tests_cp
 | `tests/test_kv_cache.py::test_child_writes_never_touch_shared_blocks` | passed | 0.0 |
 | `tests/test_kv_cache.py::test_freeing_a_forked_group_in_any_order_returns_every_block` | passed | 0.0 |
 | `tests/test_kv_cache.py::test_fork_is_all_or_nothing_when_tail_blocks_run_out` | passed | 0.0 |
+| `tests/test_logprob_mismatch.py::test_fp32_trainer_matches_engine` | passed | 0.0 |
+| `tests/test_logprob_mismatch.py::test_buckets_cover_every_token` | passed | 0.0 |
+| `tests/test_logprob_mismatch.py::test_batch_composition_compares_same_seeds` | passed | 0.0 |
+| `tests/test_logprob_mismatch.py::test_result_is_json_serializable` | passed | 0.0 |
 
 ### Paging accounting
 

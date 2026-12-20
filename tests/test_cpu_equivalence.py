@@ -73,7 +73,7 @@ def test_left_padded_prefill_matches_single_prompt_prefill():
     assert worst < 1e-4, worst   # measured 8e-6 at layer 27; a wrong position or mask is O(1)
 
 
-@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": 8192, "min_admit": 4}])
+@pytest.mark.parametrize("kw", [{"prefill_batch_tokens": None, "min_admit": 1}, {}], ids=["serial", "default"])
 @pytest.mark.parametrize("batch", [1, 4])
 def test_kernel_engine_matches_generate(reference, batch, kw):
     """paged_kernel_engine on CPU runs decode attention through _paged_decode_torch (Triton has

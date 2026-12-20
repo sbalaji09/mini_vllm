@@ -23,8 +23,10 @@ N_Q = cfg.num_attention_heads
 N_KV = cfg.num_key_value_heads
 HEAD_DIM = getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads)
 SCALE = HEAD_DIM ** -0.5
-# tok.eos_token_id goes through a tokenizer lookup on every access in transformers 5.x
-EOS = tok.eos_token_id
+# The model ends a turn with <|im_end|> (151645) but also emits <|endoftext|> (151643); both
+# stop. Ints read once: tok.eos_token_id is a tokenizer lookup on every access in transformers 5.x.
+_eos = model.generation_config.eos_token_id
+EOS_IDS = frozenset(int(t) for t in (_eos if isinstance(_eos, list) else [_eos]))
 
 # the model's own submodules — we reuse these, only attention is replaced
 _m = model.model
@@ -206,24 +208,91 @@ def test_decode_step():
     print("T2a OK — custom kernel decode step matches the model.")
 
 
+def _generator(seed):
+    # CPU generator: a draw is one scalar per row per step, so it never needs the GPU, and a
+    # request's stream of draws doesn't depend on what else is in the batch.
+    g = torch.Generator()
+    if seed is None:
+        g.seed()
+    else:
+        g.manual_seed(seed)
+    return g
+
+
+@torch.no_grad()
+def sample(logits, reqs):
+    """Next token and its logprob for each row of logits [R, vocab], under each request's
+    temperature / top_p / generator. Returns ([R] long ids, [R] fp32 logprobs) on logits' device.
+
+    The logprob is log_softmax(logits / T) at the chosen token in fp32, T=1 for greedy rows:
+    the quantity a policy-gradient trainer recomputes. With top_p < 1 it is the full tempered
+    distribution's logprob, not the nucleus's (the sampling probability is higher by 1/nucleus
+    mass), so a GRPO rollout samples with top_p = 1.
+    Sampled rows draw one float64 uniform each from their own generator and invert the CDF, in
+    vocab order, of their distribution (top-p rows: restricted to the nucleus; tokens tied with
+    its smallest probability are kept). Greedy rows (temperature 0) take argmax of the raw
+    logits, exactly as before sampling existed.
+    """
+    dev = logits.device
+    temps = torch.tensor([r.temperature if r.temperature > 0 else 1.0 for r in reqs], device=dev)
+    logp = torch.log_softmax(logits.float() / temps[:, None], dim=-1)
+    ids = logits.argmax(-1)
+    sampled = [i for i, r in enumerate(reqs) if r.temperature > 0]
+    if sampled:
+        rows = torch.tensor(sampled, device=dev)
+        top_p = torch.tensor([reqs[i].top_p for i in sampled], device=dev)
+        u = torch.cat([torch.rand(1, generator=reqs[i].generator, dtype=torch.float64) for i in sampled]).to(dev)
+        # float64: an fp32 CDF over 151,936 tokens can't resolve tokens below ~1e-7 of mass
+        probs = logp[rows].double().exp()
+        nucleus = top_p < 1
+        if nucleus.any():
+            # Only top-p rows: the nucleus is the smallest set of most likely tokens whose mass
+            # reaches top_p (the top token always survives). The sort only finds its smallest
+            # probability.
+            sub = probs[nucleus]
+            sp = sub.sort(-1, descending=True).values
+            kept = ((sp.cumsum(-1) - sp) < top_p[nucleus, None]).sum(-1, keepdim=True)
+            probs[nucleus] = sub * (sub >= sp.gather(1, kept - 1))
+        # Invert the CDF in vocab order, not sorted order: then logit noise (bf16, batch shape)
+        # moves each token's interval by the noise, while in sorted order two near-tied tokens
+        # trading places would hand a draw to a different token.
+        cdf = probs.cumsum(-1)
+        total = cdf[:, -1]
+        # strictly below total, so a right-sided search always lands on a token with mass (u * total
+        # rounding up to total would run past the end, onto the padded last vocab id)
+        x = torch.minimum(u * total, torch.nextafter(total, torch.zeros_like(total)))
+        ids[rows] = torch.searchsorted(cdf, x[:, None], right=True).squeeze(1)
+    return ids, logp.gather(1, ids[:, None]).squeeze(1)
+
+
 # full continuous batching generation through the kernel
 @dataclass
 class Req:
     id: int
-    prompt: str
+    prompt: object                # str (one user turn) | list of chat messages | list of token ids
     max_new_tokens: int = 64
     table: object = None
     prompt_ids: list = None       # tokenized once, kept if admission is deferred
     siblings: list = field(default_factory=list)   # other samples of this prompt (submit_group)
+    temperature: float = 0.0      # 0 = greedy
+    top_p: float = 1.0
+    generator: torch.Generator = None
+    logprobs: list = field(default_factory=list)    # fp32 logprob of each output token, see sample()
     last_token: torch.Tensor = None
     output_ids: list = field(default_factory=list)
     finished: bool = False
 
 
+# The configuration every result before batched prefill was measured with: eager decode,
+# one prefill forward per request, admit as soon as a slot frees.
+SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1)
+
+
 class PagedKernelEngine:
-    def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=False, max_seq_len=2048,
-                 prefill_batch_tokens=None, min_admit=1):
-        """prefill_batch_tokens: padded-token budget for one batched prefill forward; None
+    def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=DEVICE == "cuda",
+                 max_seq_len=2048, prefill_batch_tokens=8192, min_admit=4):
+        """Defaults are the fastest measured configuration; SERIAL_EAGER gives the old one.
+        prefill_batch_tokens: padded-token budget for one batched prefill forward; None
         prefills each request alone. min_admit: while rows are running, wait until this many
         slots are free (or the queue is shorter) before admitting, so admissions share a
         prefill forward instead of paying one each. 1 admits as soon as any slot frees."""
@@ -236,30 +305,44 @@ class PagedKernelEngine:
         self.waiting, self.running, self.completed = [], [], []
         self._ids = itertools.count()
 
-    def submit(self, prompt, max_new_tokens=64):
+    def _req(self, prompt, max_new_tokens, temperature, top_p, seed):
         if max_new_tokens < 1:
             raise ValueError(f"max_new_tokens={max_new_tokens}: admission reserves at least one token")
-        r = Req(next(self._ids), prompt, max_new_tokens)
+        if temperature < 0 or not 0 < top_p <= 1:
+            raise ValueError(f"temperature={temperature}, top_p={top_p}")
+        return Req(next(self._ids), prompt, max_new_tokens, temperature=temperature, top_p=top_p,
+                   generator=_generator(seed))
+
+    def submit(self, prompt, max_new_tokens=64, temperature=0.0, top_p=1.0, seed=None):
+        """prompt: a string (sent as one user turn), a list of chat messages, or token ids.
+        seed fixes the request's samples; None draws a fresh seed."""
+        r = self._req(prompt, max_new_tokens, temperature, top_p, seed)
         self.waiting.append(r)
         return r
 
-    def submit_group(self, prompt, n, max_new_tokens=64):
+    def submit_group(self, prompt, n, max_new_tokens=64, temperature=0.0, top_p=1.0, seed=None):
         """n sequences continuing one prompt (n samples per prompt, as in GRPO). The prompt is
-        prefilled once; the n sequences share its KV blocks and are admitted together."""
-        if max_new_tokens < 1:
-            raise ValueError(f"max_new_tokens={max_new_tokens}: admission reserves at least one token")
+        prefilled once; the n sequences share its KV blocks and are admitted together. Each
+        sample has its own generator (seeded from (seed, j)), so each draws its own first token
+        from the shared prompt logits."""
         if not 1 <= n <= self.max_batch_size:
             raise ValueError(f"group of {n} can't fit max_batch_size={self.max_batch_size}")
-        reqs = [Req(next(self._ids), prompt, max_new_tokens) for _ in range(n)]
+        reqs = [self._req(prompt, max_new_tokens, temperature, top_p,
+                          None if seed is None else hash((seed, j)) & (2 ** 63 - 1)) for j in range(n)]
         reqs[0].siblings = reqs[1:]
         self.waiting.append(reqs[0])
         return reqs
 
     def _prompt_ids(self, r):
         if r.prompt_ids is None:
-            text = tok.apply_chat_template([{"role": "user", "content": r.prompt}],
-                                           add_generation_prompt=True, tokenize=False)
-            r.prompt_ids = tok(text)["input_ids"]
+            p = r.prompt
+            if isinstance(p, str):
+                p = [{"role": "user", "content": p}]
+            if p and all(isinstance(t, int) for t in p):
+                r.prompt_ids = list(p)
+            else:
+                text = tok.apply_chat_template(p, add_generation_prompt=True, tokenize=False)
+                r.prompt_ids = tok(text)["input_ids"]
         return r.prompt_ids
 
     @torch.no_grad()
@@ -320,17 +403,26 @@ class PagedKernelEngine:
         tables = [self.kv.new_table() for _ in group]
         if not self.kv.write_prompts(tables, out.past_key_values, lens):
             raise RuntimeError("KV pool short after the admission check")
-        first = out.logits[:, -1, :].argmax(-1, keepdim=True)        # [n, 1]
-        for i, (r, tid) in enumerate(zip(group, first.squeeze(1).tolist())):
+        # every sequence draws its first token from its prompt's logits row; a group's samples
+        # share the row but not the draw
+        seqs = [s for r in group for s in (r, *r.siblings)]
+        rows = torch.tensor([i for i, r in enumerate(group) for _ in range(1 + len(r.siblings))],
+                            device=out.logits.device)
+        first, first_lp = sample(out.logits[rows, -1, :], seqs)
+        first_ids, first_lps = first.tolist(), first_lp.tolist()
+        j = 0
+        for i, r in enumerate(group):
             r.table = tables[i]
             children = self.kv.fork(r.table, len(r.siblings)) if r.siblings else []
             if children is None:
                 raise RuntimeError("KV pool short for a group after the admission check")
             for seq, table in zip([r, *r.siblings], [r.table, *children]):
-                # Greedy decoding: every sample of a prompt starts from the same first token.
-                seq.table, seq.last_token = table, first[i:i + 1]
+                tid = first_ids[j]
+                seq.table, seq.last_token, seq.prompt_ids = table, first[j:j + 1, None], r.prompt_ids
                 seq.output_ids.append(tid)
-                if tid == EOS or seq.max_new_tokens <= 1:
+                seq.logprobs.append(first_lps[j])
+                j += 1
+                if tid in EOS_IDS or seq.max_new_tokens <= 1:
                     seq.finished = True
                     seq.table.free_all()
                     self.completed.append(seq)
@@ -353,11 +445,13 @@ class PagedKernelEngine:
             logits = self.graphs(last, tables)
         else:
             logits = decode_logits(self.kv, last, tables)
-        nxt = logits.argmax(-1, keepdim=True)
-        for i, (r, tid) in enumerate(zip(live, nxt.squeeze(1).tolist())):
+        # logits may be the graph's static output: sample() consumes it before the next replay
+        nxt, lp = sample(logits, live)
+        for i, (r, tid, lpi) in enumerate(zip(live, nxt.tolist(), lp.tolist())):
             r.output_ids.append(tid)
-            r.last_token = nxt[i:i+1]
-            if tid == EOS or len(r.output_ids) >= r.max_new_tokens:
+            r.logprobs.append(lpi)
+            r.last_token = nxt[i:i + 1, None]
+            if tid in EOS_IDS or len(r.output_ids) >= r.max_new_tokens:
                 r.finished = True
 
     @torch.no_grad()
@@ -375,9 +469,11 @@ class PagedKernelEngine:
         self._admit(); self._decode_step(); self._retire()
 
     def run(self):
+        """Runs until idle and returns the requests completed since the last run()."""
         while self.waiting or self.running:
             self.step()
-        return self.completed
+        done, self.completed = self.completed, []
+        return done
 
 
 def test_generate_matches():

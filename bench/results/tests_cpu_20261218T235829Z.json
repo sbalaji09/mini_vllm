@@ -1,0 +1,493 @@
+{
+ "name": "tests_cpu",
+ "written_utc": "20261218T235829Z",
+ "git": {
+  "sha": "1f985a31f2f2b63d893fac6dfc9da1af15e1f13a",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "env": {
+  "python": "3.13.7",
+  "platform": "macOS-26.2-arm64-arm-64bit-Mach-O",
+  "torch": "2.12.0",
+  "cuda": null,
+  "gpu": null,
+  "cpu": "arm",
+  "cpu_count": 10,
+  "triton": null,
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6"
+ },
+ "exit_status": 0,
+ "outcomes": {
+  "tests/test_cpu_equivalence.py::test_paged_engine_b2[1]": {
+   "outcome": "passed",
+   "duration_s": 2.569
+  },
+  "tests/test_cpu_equivalence.py::test_paged_engine_b2[4]": {
+   "outcome": "passed",
+   "duration_s": 5.397
+  },
+  "tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]": {
+   "outcome": "passed",
+   "duration_s": 2.523
+  },
+  "tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]": {
+   "outcome": "passed",
+   "duration_s": 5.171
+  },
+  "tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill": {
+   "outcome": "passed",
+   "duration_s": 2.491
+  },
+  "tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-serial]": {
+   "outcome": "passed",
+   "duration_s": 2.546
+  },
+  "tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-default]": {
+   "outcome": "passed",
+   "duration_s": 2.527
+  },
+  "tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-serial]": {
+   "outcome": "passed",
+   "duration_s": 5.208
+  },
+  "tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-default]": {
+   "outcome": "passed",
+   "duration_s": 4.808
+  },
+  "tests/test_cpu_equivalence.py::test_paged_decode_torch_matches_dense_attention": {
+   "outcome": "passed",
+   "duration_s": 0.008
+  },
+  "tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-serial]": {
+   "outcome": "passed",
+   "duration_s": 9.697
+  },
+  "tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-batched_min4]": {
+   "outcome": "passed",
+   "duration_s": 10.503
+  },
+  "tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-serial]": {
+   "outcome": "passed",
+   "duration_s": 10.012
+  },
+  "tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-batched_min4]": {
+   "outcome": "passed",
+   "duration_s": 10.046
+  },
+  "tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[46]": {
+   "outcome": "passed",
+   "duration_s": 7.086
+  },
+  "tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[47]": {
+   "outcome": "passed",
+   "duration_s": 6.696
+  },
+  "tests/test_cpu_equivalence.py::test_request_that_can_never_fit_raises_and_is_dropped": {
+   "outcome": "passed",
+   "duration_s": 0.279
+  },
+  "tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[32]": {
+   "outcome": "passed",
+   "duration_s": 0.178
+  },
+  "tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[31]": {
+   "outcome": "passed",
+   "duration_s": 0.179
+  },
+  "tests/test_cpu_equivalence.py::test_zero_new_tokens_is_rejected": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_grpo.py::test_sync_merges_from_the_base_weights_every_time": {
+   "outcome": "passed",
+   "duration_s": 0.016
+  },
+  "tests/test_grpo.py::test_attached_hooks_leave_the_forward_bit_identical": {
+   "outcome": "passed",
+   "duration_s": 0.007
+  },
+  "tests/test_grpo.py::test_lora_gradient_matches_explicit_merged_weights": {
+   "outcome": "passed",
+   "duration_s": 0.033
+  },
+  "tests/test_grpo.py::test_token_logprobs_match_a_full_forward_per_sequence": {
+   "outcome": "passed",
+   "duration_s": 0.008
+  },
+  "tests/test_grpo.py::test_group_advantages": {
+   "outcome": "passed",
+   "duration_s": 0.002
+  },
+  "tests/test_grpo.py::test_clipped_loss_values": {
+   "outcome": "passed",
+   "duration_s": 0.005
+  },
+  "tests/test_grpo.py::test_micro_batches_cover_every_sample_once_within_budget": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_grpo.py::test_train_step_moves_logprobs_toward_the_advantage": {
+   "outcome": "passed",
+   "duration_s": 0.018
+  },
+  "tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[step\\n#### 18-18]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[step\\n#### 18\\n\\n  \\n-18]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[####18-18]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[#### 1,234-1234]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[#### -7--7]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[#### +7-7]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[#### $5-5]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[#### -$5--5]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[#### 18.0-18]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[#### 18.50-18.5]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[#### 0.0-0]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[#### -0-0]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_accepts[#### 18   -18]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[   \\n]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[The answer is 18]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[#### 18\\nHope that helps!]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[#### 18 dollars]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[#### abc]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[#### ]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[#### 18.]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[answer: #### 18]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[#### 18 #### 19]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_strict_rejects[####\\n18]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_lenient_takes_last_number_anywhere": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_reward": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_gold_parses_back": {
+   "outcome": "passed",
+   "duration_s": 0.016
+  },
+  "tests/test_gsm8k.py::test_eval_ids": {
+   "outcome": "passed",
+   "duration_s": 0.002
+  },
+  "tests/test_gsm8k.py::test_messages": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_gsm8k.py::test_evaluate_smoke": {
+   "outcome": "passed",
+   "duration_s": 1.971
+  },
+  "tests/test_gsm8k.py::test_evaluate_scores_outputs": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_t2a_single_decode_step": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_decode_logits_vs_hf": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_batched_prefill_matches_serial": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine_rl.py::test_eos_ids_are_both_qwen_end_tokens": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[0]": {
+   "outcome": "passed",
+   "duration_s": 1.156
+  },
+  "tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[3]": {
+   "outcome": "passed",
+   "duration_s": 1.446
+  },
+  "tests/test_kernel_engine_rl.py::test_max_new_tokens_one_yields_one_token": {
+   "outcome": "passed",
+   "duration_s": 0.291
+  },
+  "tests/test_kernel_engine_rl.py::test_run_returns_only_this_calls_completions": {
+   "outcome": "passed",
+   "duration_s": 0.598
+  },
+  "tests/test_kernel_engine_rl.py::test_prompt_forms_agree": {
+   "outcome": "passed",
+   "duration_s": 11.507
+  },
+  "tests/test_kernel_engine_rl.py::test_system_message_changes_the_prompt": {
+   "outcome": "passed",
+   "duration_s": 0.559
+  },
+  "tests/test_kernel_engine_rl.py::test_sampler_draws_the_truncated_tempered_distribution": {
+   "outcome": "passed",
+   "duration_s": 0.291
+  },
+  "tests/test_kernel_engine_rl.py::test_sampler_greedy_rows_take_argmax_in_a_mixed_batch": {
+   "outcome": "passed",
+   "duration_s": 0.001
+  },
+  "tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[1.0]": {
+   "outcome": "passed",
+   "duration_s": 0.036
+  },
+  "tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[0.95]": {
+   "outcome": "passed",
+   "duration_s": 0.039
+  },
+  "tests/test_kernel_engine_rl.py::test_fixed_seed_reproduces_samples_and_is_batch_independent": {
+   "outcome": "passed",
+   "duration_s": 24.473
+  },
+  "tests/test_kernel_engine_rl.py::test_group_samples_differ_and_draw_their_own_first_token": {
+   "outcome": "passed",
+   "duration_s": 2.795
+  },
+  "tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute": {
+   "outcome": "passed",
+   "duration_s": 3.043
+  },
+  "tests/test_kernels.py::test_k0_softmax": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernels.py::test_k1_flash_decode": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernels.py::test_k2_paged_decode": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernels.py::test_k3_batched_gqa_fp32": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernels.py::test_k3_bf16_vs_fp32_reference": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block": {
+   "outcome": "skipped",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_kv_cache_a1_b1": {
+   "outcome": "passed",
+   "duration_s": 0.005
+  },
+  "tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[1]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[15]": {
+   "outcome": "passed",
+   "duration_s": 0.001
+  },
+  "tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[16]": {
+   "outcome": "passed",
+   "duration_s": 0.001
+  },
+  "tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[17]": {
+   "outcome": "passed",
+   "duration_s": 0.001
+  },
+  "tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[50]": {
+   "outcome": "passed",
+   "duration_s": 0.001
+  },
+  "tests/test_kv_cache.py::test_reserve_is_all_or_nothing": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_write_prompt_refuses_when_pool_is_short": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_last_token_slots_match_block_table_physical": {
+   "outcome": "passed",
+   "duration_s": 0.001
+  },
+  "tests/test_kv_cache.py::test_write_prompts_batched_matches_one_at_a_time": {
+   "outcome": "passed",
+   "duration_s": 0.001
+  },
+  "tests/test_kv_cache.py::test_write_prompts_is_all_or_nothing": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_refcounted_free_returns_block_only_at_zero": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_fork_shares_full_blocks_and_copies_the_tail[16]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_fork_shares_full_blocks_and_copies_the_tail[40]": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_child_writes_never_touch_shared_blocks": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_freeing_a_forked_group_in_any_order_returns_every_block": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_kv_cache.py::test_fork_is_all_or_nothing_when_tail_blocks_run_out": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_logprob_mismatch.py::test_fp32_trainer_matches_engine": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_logprob_mismatch.py::test_buckets_cover_every_token": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_logprob_mismatch.py::test_batch_composition_compares_same_seeds": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  },
+  "tests/test_logprob_mismatch.py::test_result_is_json_serializable": {
+   "outcome": "passed",
+   "duration_s": 0.0
+  }
+ },
+ "measurements": {
+  "test_fp32_trainer_matches_engine": {
+   "bf16": {
+    "max_abs": 3.445148468017578e-05,
+    "mean_abs": 4.263329174136743e-06
+   },
+   "fp32": {
+    "max_abs": 3.445148468017578e-05,
+    "mean_abs": 4.263329174136743e-06
+   }
+  }
+ }
+}

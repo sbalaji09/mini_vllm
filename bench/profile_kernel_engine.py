@@ -202,7 +202,7 @@ def run(B=32, workload="dolly15k"):
     big = 2000
 
     # decode: B rows in flight and no retire, so every timed step sees the same R
-    eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * 200)
+    eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * 200, **pke.SERIAL_EAGER)
     for p in prompts:
         eng.submit(p, max_new_tokens=big)
     eng._admit()
@@ -215,7 +215,7 @@ def run(B=32, workload="dolly15k"):
     decode = {"rows": len(eng.running), "unprofiled_step": clean}
 
     # same batch, same engine, decode step replayed from CUDA graphs
-    g_eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * 200, cuda_graphs=True)
+    g_eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * 200, **{**pke.SERIAL_EAGER, "cuda_graphs": True})
     for p in prompts:
         g_eng.submit(p, max_new_tokens=big)
     g_eng._admit()
@@ -241,7 +241,7 @@ def run(B=32, workload="dolly15k"):
     prefill, traces = {}, {"decode_step": decode_trace}
     for label, i in (("median_prompt", order[B // 2]), ("longest_prompt", order[-1])):
         def fresh():
-            e = pke.PagedKernelEngine(max_batch_size=1, num_blocks=200)
+            e = pke.PagedKernelEngine(max_batch_size=1, num_blocks=200, **pke.SERIAL_EAGER)
             e.submit(prompts[i], max_new_tokens=big)
             return e
         admit = lambda e: e._admit()
