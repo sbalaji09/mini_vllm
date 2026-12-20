@@ -257,10 +257,11 @@ def sample(logits, reqs):
         # moves each token's interval by the noise, while in sorted order two near-tied tokens
         # trading places would hand a draw to a different token.
         cdf = probs.cumsum(-1)
-        k = torch.searchsorted(cdf, (u * cdf[:, -1])[:, None], right=True)
-        # u * total rounding up to total would run past the end; stop at the last token with mass
-        last = (probs > 0).long().cumsum(-1).argmax(-1, keepdim=True)
-        ids[rows] = torch.minimum(k, last).squeeze(1)
+        total = cdf[:, -1]
+        # strictly below total, so a right-sided search always lands on a token with mass (u * total
+        # rounding up to total would run past the end, onto the padded last vocab id)
+        x = torch.minimum(u * total, torch.nextafter(total, torch.zeros_like(total)))
+        ids[rows] = torch.searchsorted(cdf, x[:, None], right=True).squeeze(1)
     return ids, logp.gather(1, ids[:, None]).squeeze(1)
 
 
