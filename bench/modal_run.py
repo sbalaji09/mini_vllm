@@ -77,6 +77,9 @@ JOBS = {
     "smoke_rl_rollout": [dict(workload="gsm8k_test", n=16, group_size=8, B=64, cap=64,
                               engines=("paged_kernel_graphs_bp_min4_shared", "paged_kernel_graphs_bp_min4_shared_t1"),
                               reps=1)],
+    # Why the first answer token's logprob mismatch is ~4x a decode token's (bench/first_token.py)
+    "first_token": [dict(n_prompts=128, pad=64, rollout_prompts=64, group=8, cap=256)],
+    "smoke_first_token": [dict(n_prompts=8, pad=16, rollout_prompts=4, group=4, cap=32)],
     "smoke_sharing": [dict(workload="gsm8k_test", n=16, group_size=8, B=64, cap=64,
                            engines=("paged_kernel_graphs_bp_min4", "paged_kernel_graphs_bp_min4_shared"),
                            reps=1)],
@@ -111,6 +114,9 @@ def run_job(job: str, specs: list):
     elif job in ("mismatch", "smoke_mismatch"):
         import logprob_mismatch
         payload = {"mismatch": logprob_mismatch.run(**specs[0])}
+    elif job in ("first_token", "smoke_first_token"):
+        import first_token
+        payload = {"first_token": first_token.run(**specs[0])}
     elif job in ("grpo", "smoke_grpo"):
         import grpo_run
         payload = {"grpo": grpo_run.run(**specs[0], commit=ckpt.commit)}

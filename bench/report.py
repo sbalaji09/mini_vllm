@@ -270,6 +270,32 @@ def grpo_section(path, doc):
     return "\n".join(lines)
 
 
+def first_token_section(path, doc):
+    f = doc["first_token"]
+    c = f["config"]
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · {c['n_prompts']} GSM8K test prompts with the system prompt, "
+             f"{doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`. Each path's first-token log-softmax against a reference; "
+             f"|Δ| at one token per prompt sampled from the fp32 distribution, at the fp32 argmax, and total variation.\n",
+             "| path | vs | mean \\|Δ\\| sampled | p90 | max | mean \\|Δ\\| argmax | mean TV |", "|---|---|---|---|---|---|---|"]
+    for ref, block in (("fp32 alone", f["vs_fp32"]), ("trainer (bf16)", f["vs_trainer"])):
+        for name, s in block.items():
+            lines.append(f"| {name} | {ref} | {s['sampled_mean_abs']:.4f} | {s['sampled_abs_q']['0.9']:.4f} | "
+                         f"{s['sampled_max_abs']:.4f} | {s['argmax_mean_abs']:.4f} | {s['tv_mean']:.4f} |")
+    bp = f["engine_batched_error_by_padding"]
+    lines += ["", "Batched engine vs fp32 by the left padding a prompt got: " +
+              ", ".join(f"{k} tokens: {v['mean_abs']:.4f} (n={v['n']})" for k, v in bp.items() if v["n"]) + ".", ""]
+    e = f["entropy_curve"]
+    lines += [f"Rollout ({e['sequences']} sequences, {e['tokens']} tokens, T=1): engine−trainer mean \\|Δ\\| "
+              f"{e['token0']['mean_abs']:.4f} at token 0 (mean entropy {e['token0']['mean_entropy']:.2f} nats), "
+              f"{e['decode']['mean_abs']:.4f} for decode tokens (mean entropy {e['decode']['mean_entropy']:.2f}).", "",
+              "| entropy bin (nats) | token 0: n | mean \\|Δ\\| | decode: n | mean \\|Δ\\| |", "|---|---|---|---|---|"]
+    fmt = lambda v: f"{v:.4f}" if v is not None else "–"
+    for b in e["by_entropy"]:
+        lines.append(f"| {b['entropy_lo']:.2f}–{b['entropy_hi']:.2f} | {b['token0']['n']} | {fmt(b['token0']['mean_abs'])} | "
+                     f"{b['decode']['n']} | {fmt(b['decode']['mean_abs'])} |")
+    return "\n".join(lines)
+
+
 def main():
     for title, prefix, render in [
         ("Legacy configuration", "bench_legacy", bench_table),
@@ -281,6 +307,7 @@ def main():
         ("GRPO on GSM8K", "bench_grpo", grpo_section),
         ("GRPO-shaped rollout, sampled", "bench_rl_rollout", bench_table),
         ("Engine vs trainer logprob mismatch", "bench_mismatch", mismatch_section),
+        ("First-token mismatch: where it comes from", "bench_first_token", first_token_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("GPU tests", "bench_tests", tests_section),
