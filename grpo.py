@@ -96,11 +96,11 @@ def group_advantages(rewards):
     return (rewards - rewards.mean(1, keepdim=True)) / (rewards.std(1, keepdim=True, unbiased=False) + 1e-4)
 
 
-def token_logprobs(model, seqs, temperature=1.0):
+def token_logits(model, seqs, temperature=1.0):
     """seqs: list of (prompt_ids, output_ids). One forward over prompt+output, right-padded;
-    returns fp32 log_softmax(logits / T) at each output token, concatenated in seqs order.
-    The vocab projection runs only at output positions, so full-vocab logits exist for this
-    micro-batch's output tokens alone."""
+    returns (fp32 logits / T at each position whose next token is an output token [tokens, vocab],
+    the output tokens [tokens]), concatenated in seqs order. The vocab projection runs only at
+    output positions, so full-vocab logits exist for this micro-batch's output tokens alone."""
     dev = next(model.parameters()).device
     L = max(len(p) + len(o) for p, o in seqs)
     ids = torch.zeros(len(seqs), L, dtype=torch.long)
@@ -113,7 +113,12 @@ def token_logprobs(model, seqs, temperature=1.0):
     ids, mask, pred = ids.to(dev), mask.to(dev), pred.to(dev)
     h = model.model(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
     logits = model.lm_head(h[pred]).float() / temperature
-    targets = torch.cat([torch.tensor(o) for _, o in seqs]).to(dev)
+    return logits, torch.cat([torch.tensor(o) for _, o in seqs]).to(dev)
+
+
+def token_logprobs(model, seqs, temperature=1.0):
+    """fp32 log_softmax(logits / T) at each output token of seqs, concatenated (see token_logits)."""
+    logits, targets = token_logits(model, seqs, temperature)
     # fused: autograd keeps the fp32 logits only, not a second [tokens, vocab] log_softmax
     return -torch.nn.functional.cross_entropy(logits, targets, reduction="none")
 

@@ -222,6 +222,15 @@ def mismatch_section(path, doc):
         p, a = s["per_sequence_sum"], s["per_sequence_sum"]["abs_quantiles"]
         lines.append(f"| {name} | {p['mean']:.2e} | {p['mean_abs']:.2e} | {a['0.5']:.1e} | {a['0.9']:.1e} | "
                      f"{a['0.99']:.1e} | {p['max_abs']:.2e} |")
+    if all("rank_flips" in s for s in m["trainer"].values()):
+        lines += ["", "| trainer | sampled token's rank differs | top-1 differs | sampled token was the engine's top-1, not the trainer's |",
+                  "|---|---|---|---|"]
+        for name, s in m["trainer"].items():
+            f = s["rank_flips"]
+            lines.append(f"| {name} | {100 * f['rank_differs']:.2f}% | {100 * f['top1_differs']:.2f}% | "
+                         f"{100 * f['sampled_engine_top1_not_trainer_top1']:.2f}% |")
+        lines.append("Rank = how many logits are strictly greater; bf16 logits tie often, so against the fp32 trainer "
+                     "some rank differences are ties resolving.")
     b = m["batch_composition"]
     div = sorted(x for x in b["first_divergence_positions"] if x is not None)
     lines += ["", f"**Batch composition**: the same {b['n_sequences']} seeded sequences at B={b['big_batch']} and "
