@@ -176,6 +176,7 @@ def entropy_curve(prompts, group, cap, micro_batch, bins):
             "by_entropy": table}
 
 
+@torch.no_grad()   # the fp32 reference model's weights require grad; without this its forwards keep their graphs
 def run(n_prompts=128, pad=64, rollout_prompts=64, group=8, cap=256, micro_batch=8, bins=8, seed=0):
     import engine as E
     from transformers import AutoModelForCausalLM
