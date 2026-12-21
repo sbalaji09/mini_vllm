@@ -300,8 +300,8 @@ the fix is not visible in the first token: same-seed samples changed their first
 B=128 and a small batch in 4 of 16 sequences before it
 ([smoke](bench/results/bench_smoke_mismatch_20261218T234515Z.json)) and in 3 of 16 and 5 of 32
 after ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json),
-[tests](bench/results/bench_tests_20261218T235431Z.json)). The first token comes from the prefill
-forward, whose logits move most with batch shape (next paragraph). Same seeds in the same
+[tests](bench/results/bench_tests_20261218T235431Z.json)). The first token's distribution is the
+flattest in an answer (next paragraph), so small logit noise flips its draw most often. Same seeds in the same
 configuration reproduce tokens and logprobs exactly under CUDA graphs. Across batch shapes the
 samples diverge, so they are reproducible per configuration, not across configurations.
 
@@ -310,9 +310,16 @@ teacher-forced HF forward, and the policy-gradient ratio is exp(trainer − engi
 sampled GSM8K answers (82k tokens) the two differ by a mean |Δ| of 0.0126 nats against the bf16
 trainer and 0.0115 against an fp32 one; 0.25% of tokens have a ratio outside PPO's [0.8, 1.2]
 clip range ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json)). An fp32 trainer barely helps because the error is the engine's: its bf16
-forward runs different kernels (Triton attention, batched GEMMs) than HF's. The first token is
-the outlier: it comes from the prefill forward, and its mismatch is about 4× a decode token's
-(0.048 vs 0.012 mean). The GRPO loss uses the engine's logprobs as the behaviour policy, so the
+forward runs different kernels (Triton attention, batched GEMMs) than HF's. The first token's
+mismatch is about 4× a decode token's (0.048 vs 0.012 mean), and that is not a prefill or
+padding bug. The first answer token has the flattest distribution in an answer: 2.03 nats of
+entropy on average against 0.47 for decode tokens, since an answer can open many ways and most
+later tokens are nearly determined. Bf16 noise moves a sampled token's logprob more when its
+distribution is flat, and at equal entropy the first token matches decode tokens: 0.047 vs 0.044
+mean |Δ| above 1.33 nats, 0.034 vs 0.032 between 0.77 and 1.33 ([first-token](bench/results/bench_first_token_20261221T025944Z.json)). Prefilling a prompt alone
+instead of batched and left-padded doesn't move it either: alone, batched, and batched without
+padding all sit 0.047 to 0.048 from the trainer, and batched prefill is no further from fp32
+than prefilling alone (0.057 vs 0.077). The GRPO loss uses the engine's logprobs as the behaviour policy, so the
 clipped ratio absorbs this instead of assuming the two agree.
 
 **GRPO on GSM8K.** The engine is the rollout engine for a GRPO loop on one L4 (`grpo.py`,
@@ -350,8 +357,9 @@ the greedy groups here still produce exactly the 118,128 tokens of the earlier s
 
 - Sampled trajectories are reproducible for a fixed configuration only; a different batch
   size changes bf16 logits and so, after a few tokens, the samples.
-- The first token's logprob (from the prefill forward) disagrees with the trainer's about 4x
-  more than a decode token's. Not yet explained.
+- The engine and trainer disagree most on high-entropy tokens (0.044 mean |Δlogp| above 1.33
+  nats, against 0.013 overall), which are the tokens where sampling explores. The clipped
+  ratio absorbs it; nothing here reduces it.
 - No HTTP API. Callers use the Python engine directly.
 - The engines are host-bound. Python work per step, not GPU time, limits throughput.
 - No preemption. When the paged pool runs out, `paged_kernel_engine.py` delays admission
@@ -594,6 +602,36 @@ Source: [`bench/results/bench_mismatch_20261218T235435Z.json`](bench/results/ben
 | fp32 | 6.24e-02 | 2.73e-01 | 2.2e-01 | 5.8e-01 | 1.0e+00 | 1.66e+00 |
 
 **Batch composition**: the same 16 seeded sequences at B=128 and B=8. 3/16 produce identical tokens; the rest first diverge at positions [0, 0, 0, 9, 14, 26, 29, 35, 36, 40, 43, 48, 125]. Over the 636/2026 tokens before each divergence, engine logprobs differ by mean 1.24e-02, p99 1.24e-01, max 2.39e-01.
+
+### First-token mismatch: where it comes from
+
+Source: [`bench/results/bench_first_token_20261221T025944Z.json`](bench/results/bench_first_token_20261221T025944Z.json) · 128 GSM8K test prompts with the system prompt, NVIDIA L4, git `b22c0a1`. Each path's first-token log-softmax against a reference; |Δ| at one token per prompt sampled from the fp32 distribution, at the fp32 argmax, and total variation.
+
+| path | vs | mean \|Δ\| sampled | p90 | max | mean \|Δ\| argmax | mean TV |
+|---|---|---|---|---|---|---|
+| A_engine_batched | fp32 alone | 0.0572 | 0.1257 | 0.3132 | 0.0411 | 0.0280 |
+| B_engine_alone | fp32 alone | 0.0773 | 0.1697 | 0.4290 | 0.0554 | 0.0356 |
+| C_batched_no_padding | fp32 alone | 0.0713 | 0.1474 | 0.3196 | 0.0514 | 0.0334 |
+| P_padded_alone | fp32 alone | 0.0727 | 0.1502 | 0.3231 | 0.0601 | 0.0365 |
+| D_trainer | fp32 alone | 0.0697 | 0.1457 | 0.3074 | 0.0510 | 0.0327 |
+| A_engine_batched | trainer (bf16) | 0.0479 | 0.1053 | 0.1683 | 0.0415 | 0.0258 |
+| B_engine_alone | trainer (bf16) | 0.0474 | 0.1026 | 0.2548 | 0.0383 | 0.0246 |
+| C_batched_no_padding | trainer (bf16) | 0.0477 | 0.1044 | 0.2069 | 0.0416 | 0.0245 |
+
+Batched engine vs fp32 by the left padding a prompt got: 0 tokens: 0.0481 (n=3), 1-31 tokens: 0.0601 (n=110), 32+ tokens: 0.0379 (n=15).
+
+Rollout (512 sequences, 79697 tokens, T=1): engine−trainer mean \|Δ\| 0.0458 at token 0 (mean entropy 2.03 nats), 0.0126 for decode tokens (mean entropy 0.47).
+
+| entropy bin (nats) | token 0: n | mean \|Δ\| | decode: n | mean \|Δ\| |
+|---|---|---|---|---|
+| 0.00–0.00 | 0 | – | 9962 | 0.0000 |
+| 0.00–0.00 | 0 | – | 9962 | 0.0001 |
+| 0.00–0.02 | 0 | – | 9962 | 0.0002 |
+| 0.02–0.10 | 0 | – | 9962 | 0.0011 |
+| 0.10–0.38 | 0 | – | 9962 | 0.0061 |
+| 0.38–0.77 | 8 | 0.0089 | 9954 | 0.0193 |
+| 0.77–1.33 | 18 | 0.0339 | 9944 | 0.0317 |
+| 1.33–6.18 | 486 | 0.0468 | 9477 | 0.0437 |
 
 ### Kernel engine profile
 
