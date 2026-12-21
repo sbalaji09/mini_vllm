@@ -300,8 +300,9 @@ the fix is not visible in the first token: same-seed samples changed their first
 B=128 and a small batch in 4 of 16 sequences before it
 ([smoke](bench/results/bench_smoke_mismatch_20261218T234515Z.json)) and in 3 of 16 and 5 of 32
 after ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json),
-[tests](bench/results/bench_tests_20261218T235431Z.json)). The first token's distribution is the
-flattest in an answer (next paragraph), so small logit noise flips its draw most often. Same seeds in the same
+[tests](bench/results/bench_tests_20261218T235431Z.json)). The first token is the highest-entropy
+position on average (next paragraph), which may be why its draw flips most often; that wasn't
+measured. Same seeds in the same
 configuration reproduce tokens and logprobs exactly under CUDA graphs. Across batch shapes the
 samples diverge, so they are reproducible per configuration, not across configurations.
 
@@ -311,15 +312,19 @@ sampled GSM8K answers (82k tokens) the two differ by a mean |Δ| of 0.0126 nats 
 trainer and 0.0115 against an fp32 one; 0.25% of tokens have a ratio outside PPO's [0.8, 1.2]
 clip range ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json)). An fp32 trainer barely helps because the error is the engine's: its bf16
 forward runs different kernels (Triton attention, batched GEMMs) than HF's. The first token's
-mismatch is about 4× a decode token's (0.048 vs 0.012 mean), and that is not a prefill or
-padding bug. The first answer token has the flattest distribution in an answer: 2.03 nats of
-entropy on average against 0.47 for decode tokens, since an answer can open many ways and most
-later tokens are nearly determined. Bf16 noise moves a sampled token's logprob more when its
-distribution is flat, and at equal entropy the first token matches decode tokens: 0.047 vs 0.044
-mean |Δ| above 1.33 nats, 0.034 vs 0.032 between 0.77 and 1.33 ([first-token](bench/results/bench_first_token_20261221T025944Z.json)). Prefilling a prompt alone
-instead of batched and left-padded doesn't move it either: alone, batched, and batched without
-padding all sit 0.047 to 0.048 from the trainer, and batched prefill is no further from fp32
-than prefilling alone (0.057 vs 0.077). The GRPO loss uses the engine's logprobs as the behaviour policy, so the
+mismatch is about 3.6× a decode token's (0.046 vs 0.013 mean in [first-token](bench/results/bench_first_token_20261221T031513Z.json)), and it is not
+a prefill or padding problem: the first answer token is uncertain far more often. Its
+distribution averages 2.03 nats of entropy against 0.47 for the average decode token, since an
+answer can open many ways and most later tokens are nearly determined, and the engine-trainer
+gap grows with entropy (0.001 below 0.25 nats, about 0.045 around 2 nats). Matched on entropy
+(0.25-nat bins, averaged per prompt, since a group's 8 samples share one prefill), the first
+token is where decode tokens of the same entropy are: 0.0458 observed against 0.0440 predicted,
+a difference of +0.0017 ± 0.0024 over 64 prompts. Prefill batching doesn't explain it either:
+real rollouts prefilled 44 of 46 times one prompt alone, and against the trainer, prefilling
+alone, in a large left-padded batch, or batched without padding all sit 0.047 to 0.048. A
+large left-padded batch is measurably closer to fp32 than prefilling alone (paired difference
+0.020 ± 0.005, unexplained); padding alone and batching without padding are within noise.
+The GRPO loss uses the engine's logprobs as the behaviour policy, so the
 clipped ratio absorbs this instead of assuming the two agree.
 
 **GRPO on GSM8K.** The engine is the rollout engine for a GRPO loop on one L4 (`grpo.py`,
@@ -357,9 +362,9 @@ the greedy groups here still produce exactly the 118,128 tokens of the earlier s
 
 - Sampled trajectories are reproducible for a fixed configuration only; a different batch
   size changes bf16 logits and so, after a few tokens, the samples.
-- The engine and trainer disagree most on high-entropy tokens (0.044 mean |Δlogp| above 1.33
-  nats, against 0.013 overall), which are the tokens where sampling explores. The clipped
-  ratio absorbs it; nothing here reduces it.
+- The engine and trainer disagree most on high-entropy tokens (about 0.045 mean |Δlogp| near 2
+  nats, against 0.013 overall), which are the tokens where sampling explores. The clipped ratio
+  absorbs it; nothing here reduces it.
 - No HTTP API. Callers use the Python engine directly.
 - The engines are host-bound. Python work per step, not GPU time, limits throughput.
 - No preemption. When the paged pool runs out, `paged_kernel_engine.py` delays admission
