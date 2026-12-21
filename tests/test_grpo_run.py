@@ -37,3 +37,35 @@ def test_resume_matches_an_uninterrupted_run(tmp_path, monkeypatch):
     # `again` only re-runs the final eval; its loop time must still include every logged step
     assert again["loop_s"] > sum(s["rollout_s"] + s["train_s"] for s in again["log"])
     assert all(torch.equal(a, b) for a, b in zip(base, model.model.layers[0].mlp.parameters()))
+
+
+def test_a_rollout_that_fails_raises_its_own_error_and_restores_the_base_weights(monkeypatch):
+    """An error mid-rollout leaves requests in the engine. The run's cleanup must not turn that
+    into a 'weights written with requests in flight' error, and must put the shared model's base
+    weights back (they are a module global: whatever runs next in the process uses them)."""
+    import zlib
+    import grpo_run, gsm8k
+    import paged_kernel_engine as pke
+    from engine import model
+    monkeypatch.setattr(gsm8k, "reward", lambda text, gold: float(zlib.crc32(text.encode()) % 2))
+    base = [p.detach().clone() for p in model.model.layers[0].mlp.parameters()]
+    import grpo
+    real_step, real_train, state = pke.PagedKernelEngine._decode_step, grpo.train_step, {"trained": 0, "after": 0}
+
+    def train(*a, **k):                # count training steps: the failure must come after a merge
+        state["trained"] += 1
+        return real_train(*a, **k)
+
+    def failing(self):
+        if state["trained"]:
+            state["after"] += 1
+            if state["after"] > 2:     # two decode steps into the rollout after the first update
+                raise MemoryError("simulated CUDA OOM mid-rollout")
+        return real_step(self)
+
+    monkeypatch.setattr(grpo, "train_step", train)
+    monkeypatch.setattr(pke.PagedKernelEngine, "_decode_step", failing)
+    with pytest.raises(MemoryError, match="simulated"):
+        grpo_run.run(steps=3, **SIZES)
+    assert state["trained"] == 1
+    assert all(torch.equal(a, b) for a, b in zip(base, model.model.layers[0].mlp.parameters()))

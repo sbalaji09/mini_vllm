@@ -102,6 +102,11 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
                 if commit:
                     commit()
     finally:
+        # On an error the engine still holds that rollout's requests. It is abandoned with the
+        # error, so drop them; then put the shared model's base weights back for whatever runs
+        # next in this process. The original exception propagates.
+        engine.waiting.clear()
+        engine.running.clear()
         lora.restore()
     # loop_s spans every container that worked on this run; resumed_from > 0 means this
     # container picked up a checkpoint, so its own container time undercounts the run
