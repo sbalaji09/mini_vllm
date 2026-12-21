@@ -67,6 +67,8 @@ def test_a_rollout_that_fails_raises_its_own_error_and_restores_the_base_weights
     monkeypatch.setattr(grpo, "train_step", train)
     monkeypatch.setattr(pke.PagedKernelEngine, "_decode_step", failing)
     with pytest.raises(MemoryError, match="simulated"):
-        grpo_run.run(steps=3, **SIZES)
+        # eval only at step 0, so the decode steps after the first update are step 1's rollout
+        # and B=4 for two groups of 4: one group is still waiting when the failure hits
+        grpo_run.run(steps=3, **{**SIZES, "eval_every": 10, "B": 4})
     assert state["trained"] == 1
     assert all(torch.equal(a, b) for a, b in zip(base, model.model.layers[0].mlp.parameters()))

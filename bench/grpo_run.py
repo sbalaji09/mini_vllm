@@ -47,12 +47,6 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
     opt = torch.optim.AdamW(lora.params(), lr=lr, weight_decay=0.0)
     log, evals, start, loop_s = [], [], 0, 0.0
     path = _ckpt_path(ckpt_dir)
-    if path and os.path.exists(path):
-        st = torch.load(path, weights_only=False)
-        lora.load(st["lora"])
-        opt.load_state_dict(st["opt"])
-        log, evals, start, loop_s = st["log"], st["evals"], st["step"], st["loop_s"]
-    t_start = time.perf_counter() - loop_s   # time this run has spent in the loop, across containers
 
     def evaluate(step):
         t = time.perf_counter()
@@ -65,6 +59,13 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
               f"format {ev['format_rate']:.3f}", flush=True)
 
     try:
+        # inside the try: load() merges into the shared model, and the finally puts it back
+        if path and os.path.exists(path):
+            st = torch.load(path, weights_only=False)
+            lora.load(st["lora"])
+            opt.load_state_dict(st["opt"])
+            log, evals, start, loop_s = st["log"], st["evals"], st["step"], st["loop_s"]
+        t_start = time.perf_counter() - loop_s   # time this run has spent in the loop, across containers
         for step in range(start, steps + 1):
             if (step % eval_every == 0 or step == steps) and not any(e["step"] == step for e in evals):
                 evaluate(step)
