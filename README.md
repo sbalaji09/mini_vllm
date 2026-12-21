@@ -402,10 +402,9 @@ the same workload:
 Two vLLM configurations. **Shipped** uses its defaults except max_num_seqs. On the L4 that
 resolves to chunked prefill with 8,192 tokens per step, prefix caching with 64-token blocks,
 torch.compile with full and piecewise CUDA graphs, and a 9,824-block pool at B=32 (628,736
-tokens; 9,696 blocks at B=128). Its memory fraction shows as `null` in the settings below:
-the run recorded the unresolved field, and vLLM 0.35.0 resolves it to 1.0 with its default
-extensible KV cache (0.92 otherwise; `config/cache.py`). The baseline now records the
-resolved value.
+tokens; 9,696 blocks at B=128). Its memory fraction shows as `null` in the settings below,
+which means vLLM chose its own. What it actually took is that pool, and 22.4 to 22.8 GB in
+use on the device after each pass.
 **Matched** turns prefix caching off, uses 16-token blocks, caps the pool to my engine's block
 count with `num_gpu_blocks_override` (2,248 blocks at B=32, 8,968 at B=128; the prefill-only
 passes reuse that pool) and sets max_model_len to my engine's 2,048. vLLM refuses to start a
@@ -435,22 +434,24 @@ steps leave the full CUDA graph), so vLLM's decode figure and the split below ar
 | engine steps | 2,755 | 2,714 | 723 | 734 |
 | TPOT p50 | 28.0 ms | 17.3 ms | 63.7 ms | 32.0 ms |
 
-Splitting the gap (33.8 s at B=32, 21.7 s at B=128) three ways, under that assumption (the
-split is computed in the full results below):
+Splitting the gap (33.8 s at B=32, 21.7 s at B=128) under that assumption; the split and the
+per-token prefill costs are computed in the full results below.
 
-- **Prefill work, 43% at B=32 and 33% at B=128.** Prefilling all 1000 prompts alone takes my
-  engine 21.6 s against vLLM's 7.2 s at B=32, and 14.2 s against 7.0 s at B=128. Padding
-  accounts for most of it. My batched prefill left-pads each forward to its longest prompt, so
-  it runs 2.56× the real tokens through the model at B=32 and 1.63× at B=128 (replaying its
-  admission rule over the recorded prompt lengths). vLLM concatenates prompts into one
-  unpadded batch and hands FlashAttention the sequence boundaries.
-- **Admitting in small pieces, 3% at B=32 and 31% at B=128.** Inside the run my engine spends
-  more on prefill than the prefill-only pass does: 1.1 s more at B=32, 6.8 s more at B=128.
-  In the run it admits as slots free up, in 170 admissions of about 6 prompts at B=128, and
-  each one is a separate eager HF forward with its own fixed cost, while the running rows
-  wait. That waiting is also why my TPOT (28.0 ms at B=32) sits above my decode step
-  (21.4 ms). vLLM's chunked prefill puts prompt chunks into the same step as the decode
-  tokens, so it has no separate admission forward and no stall.
+- **Prefill, about 46% of the gap at B=32 and 65% at B=128.** Inside the run my engine
+  spends 22.8 s (B=32) and 21.0 s (B=128) admitting and prefilling. vLLM's prefill-only pass
+  takes 7.2 s and 7.0 s. Almost all of the difference is padding. Per token actually run
+  through the model, my prefill costs a steady 76 to 80 µs in every pass, against vLLM's 63
+  to 66 µs per real token. But my batched prefill left-pads each forward to its longest
+  prompt, so inside the run it processes 2.56× the real tokens at B=32 and 2.44× at B=128
+  (replaying its admission rule over the requests each step admitted). The prefill-only pass
+  at B=128 pads less (1.63×) because it sorts 128 prompts at once into even-length forwards.
+  Mid-run, slots free up a few at a time, and about 6 mixed-length prompts share each
+  forward. vLLM concatenates prompts without padding and hands FlashAttention the sequence
+  boundaries. The fixed cost per forward is small: at B=32 the run issues 152 more forwards
+  than the prefill-only pass on the same padded tokens and spends 1.1 s more, about 7 ms
+  each. My prefill also stalls decode. While it admits, the running rows wait, which is why
+  my TPOT (28.0 ms at B=32) sits above my decode step (21.4 ms). vLLM's chunked prefill puts
+  prompt chunks into the same step as the decode tokens, so nothing waits.
 - **Decode, about 54% at B=32 and 35% at B=128.** My decode step costs about 1.4× vLLM's.
   It already replays from a CUDA graph. The Dec 18 profile below (B=32) measured 19.6 ms of
   GPU kernels in the eager step, and the graphed step took 21.7 ms. So most of what is left
@@ -464,12 +465,13 @@ split is computed in the full results below):
 It is not the scheduler. Both sides take about the same number of steps (2,755 vs 2,714 at
 B=32, 723 vs 734 at B=128), so batching decisions match.
 
-What I'd go after first: putting prefill into the decode step, as vLLM's chunked prefill
-does. Admitted prompts would go in unpadded (varlen attention writing K/V straight into the
-pool's slots), packed into the same forward as the running rows. That one change goes after
-the padding and the separate admission forwards, about two thirds of the gap at B=128 and
-under half at B=32. Decode
-is the larger share at B=32, so compiling the decode step with torch.compile comes next.
+What I'd go after first is prefill without padding, folded into the decode step the way
+vLLM's chunked prefill does it: admitted prompts packed unpadded (varlen attention writing
+K/V straight into the pool's slots) into the same forward as the running rows. At my measured
+per-token cost, the 110,213 real prompt tokens would take about 8.6 s instead of 21 to 23 s.
+That estimate would recover roughly 42% of the gap at B=32 and 57% at B=128, and it would
+also end the decode stall. Decode is the larger share at B=32, so compiling the decode step
+with torch.compile comes next.
 
 ## Honest limitations
 
@@ -787,9 +789,18 @@ vLLM 0.35.0 on NVIDIA L4 (torch 2.14.0+cu130), engine-side torch 2.12.0+cu130. G
 | 128 | vllm_shipped | 23.4 | mixed into steps | 734 | 31.8 | 32.0 | 7.0 | 0 |
 | 128 | vllm_matched | 23.3 | mixed into steps | 733 | 31.7 | 32.0 | 7.0 | 0 |
 
-Gap split, assuming vLLM's in-run prefill costs what its prefill-only pass does (unmeasured; the error could go either way): B=32: gap 33.8 s = prefill work 14.4 s (43%) + admission beyond the prefill-only pass 1.1 s (3%) + decode 18.2 s (54%); vLLM decode ≈ 15.0 ms per step; B=128: gap 21.7 s = prefill work 7.2 s (33%) + admission beyond the prefill-only pass 6.8 s (31%) + decode 7.7 s (35%); vLLM decode ≈ 22.3 ms per step.
+Gap split, assuming vLLM's in-run prefill costs what its prefill-only pass does (unmeasured; the error could go either way): B=32: gap 33.8 s = prefill 15.5 s (46%) + decode 18.2 s (54%); vLLM decode ≈ 15.0 ms per step; B=128: gap 21.7 s = prefill 14.0 s (65%) + decode 7.7 s (35%); vLLM decode ≈ 22.3 ms per step.
 
-Kernel engine's prefill-only pass, from its admission rule: B=32: 282,350 padded tokens in 61 forwards, 2.56× the 110,213 real ones; B=128: 179,230 padded tokens in 28 forwards, 1.63× the 110,213 real ones.
+Prefill cost per token (rep 0; the engine's padding replayed from its admission rule over the requests each step admitted):
+
+| B | pass | side | admissions | forwards | prefill tokens | × real | prefill s | µs per prefill token |
+|---|---|---|---|---|---|---|---|---|
+| 32 | run | paged_kernel_graphs_bp_min4 (padded) | 212 | 213 | 282,366 | 2.56 | 22.7 | 80 |
+| 32 | prefill-only | paged_kernel_graphs_bp_min4 (padded) | 32 | 61 | 282,350 | 2.56 | 21.6 | 76 |
+| 32 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 7.2 | 66 |
+| 128 | run | paged_kernel_graphs_bp_min4 (padded) | 170 | 175 | 269,150 | 2.44 | 21.1 | 78 |
+| 128 | prefill-only | paged_kernel_graphs_bp_min4 (padded) | 8 | 28 | 179,230 | 1.63 | 14.2 | 79 |
+| 128 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 7.0 | 63 |
 
 vLLM settings (requested, then as vLLM resolved them):
 

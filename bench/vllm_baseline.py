@@ -108,7 +108,7 @@ async def _run_config(name, B, specs, ids):
                 "enable_prefix_caching": cc.cache_config.enable_prefix_caching,
                 "block_size": cc.cache_config.block_size,
                 "num_gpu_blocks": cc.cache_config.num_gpu_blocks,
-                "gpu_memory_utilization": cc.cache_config.resolved_gpu_memory_utilization,
+                "gpu_memory_utilization": cc.cache_config.gpu_memory_utilization,
                 "cudagraph_mode": str(cc.compilation_config.cudagraph_mode),
                 "compilation_mode": str(cc.compilation_config.mode),
                 "max_model_len": cc.model_config.max_model_len}

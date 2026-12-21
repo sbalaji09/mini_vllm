@@ -317,44 +317,62 @@ def first_token_section(path, doc):
     return "\n".join(lines)
 
 
-def _padded_prefill(records, batch_sizes, budget=8192):
-    """Tokens the kernel engine's prefill-only pass pushes through the model, replaying
-    PagedKernelEngine._admit: take B prompts FIFO, sort by length, split into left-padded forwards
-    of at most prefill_batch_tokens (8192) padded tokens. vLLM packs prompts without padding."""
-    lens = [r["prompt_tokens"] for r in records]
-    out = []
-    for B in batch_sizes:
-        padded = forwards = 0
-        for i in range(0, len(lens), B):
-            group = []
-            for x in sorted(lens[i:i + B]):
-                if group and (len(group) + 1) * x > budget:
-                    padded, forwards, group = padded + len(group) * group[-1], forwards + 1, []
-                group.append(x)
-            padded, forwards = padded + len(group) * group[-1], forwards + 1
-        out.append(f"B={B}: {padded:,} padded tokens in {forwards} forwards, {padded / sum(lens):.2f}× the {sum(lens):,} real ones")
-    return "Kernel engine's prefill-only pass, from its admission rule: " + "; ".join(out) + "."
+def _padded(records, budget=8192):
+    """(padded tokens, forwards) the kernel engine's prefill ran for these records, replaying
+    PagedKernelEngine._admit: the requests admitted in one step (same first-token stamp) are
+    sorted by length and split into left-padded forwards of at most prefill_batch_tokens (8192)."""
+    steps = {}
+    for r in records:
+        steps.setdefault(r["first"], []).append(r["prompt_tokens"])
+    padded = forwards = 0
+    for lens in steps.values():
+        group = []
+        for x in sorted(lens):
+            if group and (len(group) + 1) * x > budget:
+                padded, forwards, group = padded + len(group) * group[-1], forwards + 1, []
+            group.append(x)
+        padded, forwards = padded + len(group) * group[-1], forwards + 1
+    return padded, forwards
+
+
+def _prefill_lines(doc):
+    """Prefill cost per token on both sides: the engine's per padded token (in-run and
+    prefill-only), vLLM's per real token (prefill-only pass, which has no padding)."""
+    lines = ["| B | pass | side | admissions | forwards | prefill tokens | × real | prefill s | µs per prefill token |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for b in doc["benches"]:
+        c = b["config"]
+        kind = "run" if c["max_new_tokens"] > 1 else "prefill-only"
+        for e, rs in ((e, rs) for (rate, e), rs in group(b["runs"]).items()):
+            r = rs[0]
+            real = sum(x["prompt_tokens"] for x in r["records"])
+            if "phases" in r:
+                padded, fw = _padded(r["records"])
+                t = r["phases"]["admit_s"]
+                lines.append(f"| {c['max_batch_size']} | {kind} | {e} (padded) | {r['phases']['admitting_steps']} | {fw} | "
+                             f"{padded:,} | {padded / real:.2f} | {t:.1f} | {1e6 * t / padded:.0f} |")
+            elif kind == "prefill-only" and e == "vllm_shipped":
+                t = r["summary"]["span_s"]
+                lines.append(f"| {c['max_batch_size']} | {kind} | {e} (unpadded) | – | – | {real:,} | 1.00 | {t:.1f} | {1e6 * t / real:.0f} |")
+    return lines
 
 
 def _gap_split(full, prefill):
-    """Engine vs vLLM shipped run-time gap, split three ways. vLLM's chunked prefill shares steps
-    with decode, so its in-run prefill cost is unmeasured; this assumes it equals its prefill-only
+    """Engine vs vLLM shipped run-time gap: prefill (the engine's in-run admission time minus
+    vLLM's prefill-only pass) and decode (the rest). vLLM's chunked prefill shares steps with
+    decode, so its in-run prefill cost is unmeasured; this assumes it equals its prefill-only
     pass (it could be lower, riding on decode steps, or higher, off the full CUDA graph)."""
     out = []
     for b in full:
         B, g = b["config"]["max_batch_size"], group(b["runs"])
         mine, ship = g[(None, b["config"]["engines"][0])], g[(None, "vllm_shipped")]
         span = lambda rs: statistics.mean(r["summary"]["span_s"] for r in rs)
-        pf = lambda e: span(prefill[B][(None, e)])
-        admit = statistics.mean(r["phases"]["admit_s"] for r in mine)
+        vpf = span(prefill[B][(None, "vllm_shipped")])
         gap = span(mine) - span(ship)
-        work = pf(b["config"]["engines"][0]) - pf("vllm_shipped")
-        small = admit - pf(b["config"]["engines"][0])
-        decode = gap - work - small
+        pf = statistics.mean(r["phases"]["admit_s"] for r in mine) - vpf
         steps = statistics.mean(r["vllm_stats"]["engine_steps"] for r in ship)
-        out.append(f"B={B}: gap {gap:.1f} s = prefill work {work:.1f} s ({100 * work / gap:.0f}%) + admission beyond "
-                   f"the prefill-only pass {small:.1f} s ({100 * small / gap:.0f}%) + decode {decode:.1f} s "
-                   f"({100 * decode / gap:.0f}%); vLLM decode ≈ {1000 * (span(ship) - pf('vllm_shipped')) / steps:.1f} ms per step")
+        out.append(f"B={B}: gap {gap:.1f} s = prefill {pf:.1f} s ({100 * pf / gap:.0f}%) + decode {gap - pf:.1f} s "
+                   f"({100 * (gap - pf) / gap:.0f}%); vLLM decode ≈ {1000 * (span(ship) - vpf) / steps:.1f} ms per step")
     return ("Gap split, assuming vLLM's in-run prefill costs what its prefill-only pass does (unmeasured; the "
             "error could go either way): " + "; ".join(out) + ".")
 
@@ -394,7 +412,8 @@ def vllm_section(path, doc):
             admit = f"{mean(rs, lambda r: r['phases']['admit_s']):.1f}" if "phases" in rs[0] else "mixed into steps"
             lines.append(f"| {B} | {e} | {span:.1f} | {admit} | {steps:,.0f} | {1000 * span / steps:.1f} | "
                          f"{1000 * mean(rs, lambda r: r['summary']['tpot_s']['p50']):.1f} | {pf_s} | {cached:,.0f} |")
-    lines += ["", _gap_split(full, prefill), "", _padded_prefill(full[0]["runs"][0]["records"], sorted(prefill)), "",
+    lines += ["", _gap_split(full, prefill), "", "Prefill cost per token (rep 0; the engine's padding replayed from its "
+              "admission rule over the requests each step admitted):", "", *_prefill_lines(doc), "",
               "vLLM settings (requested, then as vLLM resolved them):", ""]
     for k, s in v["settings"].items():
         lines.append(f"- `{k}`: `{json.dumps(s['args'])}` → `{json.dumps(s['resolved'])}`")
