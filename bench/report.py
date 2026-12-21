@@ -317,6 +317,25 @@ def first_token_section(path, doc):
     return "\n".join(lines)
 
 
+def _padded_prefill(records, batch_sizes, budget=8192):
+    """Tokens the kernel engine's prefill-only pass pushes through the model, replaying
+    PagedKernelEngine._admit: take B prompts FIFO, sort by length, split into left-padded forwards
+    of at most prefill_batch_tokens (8192) padded tokens. vLLM packs prompts without padding."""
+    lens = [r["prompt_tokens"] for r in records]
+    out = []
+    for B in batch_sizes:
+        padded = forwards = 0
+        for i in range(0, len(lens), B):
+            group = []
+            for x in sorted(lens[i:i + B]):
+                if group and (len(group) + 1) * x > budget:
+                    padded, forwards, group = padded + len(group) * group[-1], forwards + 1, []
+                group.append(x)
+            padded, forwards = padded + len(group) * group[-1], forwards + 1
+        out.append(f"B={B}: {padded:,} padded tokens in {forwards} forwards, {padded / sum(lens):.2f}× the {sum(lens):,} real ones")
+    return "Kernel engine's prefill-only pass, from its admission rule: " + "; ".join(out) + "."
+
+
 def vllm_section(path, doc):
     """The kernel engine against real vLLM: headline ratios, then where each side's time goes."""
     v = doc["vllm"]
@@ -337,8 +356,8 @@ def vllm_section(path, doc):
                      f"{fmt([r['summary']['throughput_tok_s'] for r in ship])} | {fmt([r['summary']['throughput_tok_s'] for r in match])} | "
                      f"{100 * tp(mine) / tp(ship):.0f}% | {100 * tp(mine) / tp(match):.0f}% | "
                      + " / ".join(f"{t:,.0f}" for t in toks) + (f" (**differ by {100 * off:.1f}%**)" if off > 0.02 else "") + " |")
-    lines += ["", "| B | side | run (s) | engine steps | ms per step | TPOT p50 (ms) | prefill-only pass (s) | prompt tokens served from prefix cache |",
-              "|---|---|---|---|---|---|---|---|"]
+    lines += ["", "| B | side | run (s) | of which admission + prefill (s) | engine steps | ms per step | TPOT p50 (ms) | prefill-only pass (s) | prompt tokens served from prefix cache |",
+              "|---|---|---|---|---|---|---|---|---|"]
     for b in full:
         g, B = group(b["runs"]), b["config"]["max_batch_size"]
         for e in b["config"]["engines"]:
@@ -348,13 +367,16 @@ def vllm_section(path, doc):
             cached = mean(rs, lambda r: r["vllm_stats"]["prompt_tokens_cached"]) if "vllm_stats" in rs[0] else 0
             pf = prefill.get(B, {}).get((None, e))
             pf_s = f"{mean(pf, lambda r: r['summary']['span_s']):.1f}" if pf else "–"
-            lines.append(f"| {B} | {e} | {span:.1f} | {steps:,.0f} | {1000 * span / steps:.1f} | "
+            # vLLM's chunked prefill shares steps with decode, so only the engine's prefill is separable
+            admit = f"{mean(rs, lambda r: r['phases']['admit_s']):.1f}" if "phases" in rs[0] else "mixed into steps"
+            lines.append(f"| {B} | {e} | {span:.1f} | {admit} | {steps:,.0f} | {1000 * span / steps:.1f} | "
                          f"{1000 * mean(rs, lambda r: r['summary']['tpot_s']['p50']):.1f} | {pf_s} | {cached:,.0f} |")
-    lines += ["", "vLLM settings (requested, then as vLLM resolved them):", ""]
+    lines += ["", _padded_prefill(full[0]["runs"][0]["records"], sorted(prefill)), "",
+              "vLLM settings (requested, then as vLLM resolved them):", ""]
     for k, s in v["settings"].items():
         lines.append(f"- `{k}`: `{json.dumps(s['args'])}` → `{json.dumps(s['resolved'])}`")
-    lines += ["", "Every run of both sides, including the prefill-only passes (max_new_tokens=1):", ""]
-    return "\n".join(lines) + bench_table(path, doc)
+    lines += ["", "Every run of both sides, including the prefill-only passes (max_new_tokens=1):", "", bench_table(path, doc)]
+    return "\n".join(lines)
 
 
 def main():
