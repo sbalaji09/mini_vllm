@@ -336,6 +336,29 @@ def _padded_prefill(records, batch_sizes, budget=8192):
     return "Kernel engine's prefill-only pass, from its admission rule: " + "; ".join(out) + "."
 
 
+def _gap_split(full, prefill):
+    """Engine vs vLLM shipped run-time gap, split three ways. vLLM's chunked prefill shares steps
+    with decode, so its in-run prefill cost is unmeasured; this assumes it equals its prefill-only
+    pass (it could be lower, riding on decode steps, or higher, off the full CUDA graph)."""
+    out = []
+    for b in full:
+        B, g = b["config"]["max_batch_size"], group(b["runs"])
+        mine, ship = g[(None, b["config"]["engines"][0])], g[(None, "vllm_shipped")]
+        span = lambda rs: statistics.mean(r["summary"]["span_s"] for r in rs)
+        pf = lambda e: span(prefill[B][(None, e)])
+        admit = statistics.mean(r["phases"]["admit_s"] for r in mine)
+        gap = span(mine) - span(ship)
+        work = pf(b["config"]["engines"][0]) - pf("vllm_shipped")
+        small = admit - pf(b["config"]["engines"][0])
+        decode = gap - work - small
+        steps = statistics.mean(r["vllm_stats"]["engine_steps"] for r in ship)
+        out.append(f"B={B}: gap {gap:.1f} s = prefill work {work:.1f} s ({100 * work / gap:.0f}%) + admission beyond "
+                   f"the prefill-only pass {small:.1f} s ({100 * small / gap:.0f}%) + decode {decode:.1f} s "
+                   f"({100 * decode / gap:.0f}%); vLLM decode ≈ {1000 * (span(ship) - pf('vllm_shipped')) / steps:.1f} ms per step")
+    return ("Gap split, assuming vLLM's in-run prefill costs what its prefill-only pass does (unmeasured; the "
+            "error could go either way): " + "; ".join(out) + ".")
+
+
 def vllm_section(path, doc):
     """The kernel engine against real vLLM: headline ratios, then where each side's time goes."""
     v = doc["vllm"]
@@ -371,7 +394,7 @@ def vllm_section(path, doc):
             admit = f"{mean(rs, lambda r: r['phases']['admit_s']):.1f}" if "phases" in rs[0] else "mixed into steps"
             lines.append(f"| {B} | {e} | {span:.1f} | {admit} | {steps:,.0f} | {1000 * span / steps:.1f} | "
                          f"{1000 * mean(rs, lambda r: r['summary']['tpot_s']['p50']):.1f} | {pf_s} | {cached:,.0f} |")
-    lines += ["", _padded_prefill(full[0]["runs"][0]["records"], sorted(prefill)), "",
+    lines += ["", _gap_split(full, prefill), "", _padded_prefill(full[0]["runs"][0]["records"], sorted(prefill)), "",
               "vLLM settings (requested, then as vLLM resolved them):", ""]
     for k, s in v["settings"].items():
         lines.append(f"- `{k}`: `{json.dumps(s['args'])}` → `{json.dumps(s['resolved'])}`")
