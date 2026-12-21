@@ -317,6 +317,46 @@ def first_token_section(path, doc):
     return "\n".join(lines)
 
 
+def vllm_section(path, doc):
+    """The kernel engine against real vLLM: headline ratios, then where each side's time goes."""
+    v = doc["vllm"]
+    full = [b for b in doc["benches"] if b["config"]["max_new_tokens"] > 1]
+    prefill = {b["config"]["max_batch_size"]: group(b["runs"]) for b in doc["benches"] if b["config"]["max_new_tokens"] == 1}
+    mean = lambda rs, f: statistics.mean(f(r) for r in rs)
+    lines = [f"vLLM {v['version']} on {v['env']['gpu']} (torch {v['env']['torch']}), engine-side torch "
+             f"{doc['env']['torch']}. GPU-minutes for the whole job, both containers: {doc['container_s'] / 60:.1f}.\n",
+             "| B | kernel engine tok/s | vLLM shipped | vLLM matched | engine ÷ shipped | engine ÷ matched | output tokens: engine / shipped / matched |",
+             "|---|---|---|---|---|---|---|"]
+    for b in full:
+        g, B = group(b["runs"]), b["config"]["max_batch_size"]
+        mine, ship, match = (g[(None, e)] for e in b["config"]["engines"])
+        tp = lambda rs: mean(rs, lambda r: r["summary"]["throughput_tok_s"])
+        toks = [mean(rs, lambda r: r["summary"]["output_tokens"]) for rs in (mine, ship, match)]
+        off = max(abs(t / toks[0] - 1) for t in toks[1:])
+        lines.append(f"| {B} | {fmt([r['summary']['throughput_tok_s'] for r in mine])} | "
+                     f"{fmt([r['summary']['throughput_tok_s'] for r in ship])} | {fmt([r['summary']['throughput_tok_s'] for r in match])} | "
+                     f"{100 * tp(mine) / tp(ship):.0f}% | {100 * tp(mine) / tp(match):.0f}% | "
+                     + " / ".join(f"{t:,.0f}" for t in toks) + (f" (**differ by {100 * off:.1f}%**)" if off > 0.02 else "") + " |")
+    lines += ["", "| B | side | run (s) | engine steps | ms per step | TPOT p50 (ms) | prefill-only pass (s) | prompt tokens served from prefix cache |",
+              "|---|---|---|---|---|---|---|---|"]
+    for b in full:
+        g, B = group(b["runs"]), b["config"]["max_batch_size"]
+        for e in b["config"]["engines"]:
+            rs = g[(None, e)]
+            steps = mean(rs, lambda r: r["phases"]["steps"] if "phases" in r else r["vllm_stats"]["engine_steps"])
+            span = mean(rs, lambda r: r["summary"]["span_s"])
+            cached = mean(rs, lambda r: r["vllm_stats"]["prompt_tokens_cached"]) if "vllm_stats" in rs[0] else 0
+            pf = prefill.get(B, {}).get((None, e))
+            pf_s = f"{mean(pf, lambda r: r['summary']['span_s']):.1f}" if pf else "–"
+            lines.append(f"| {B} | {e} | {span:.1f} | {steps:,.0f} | {1000 * span / steps:.1f} | "
+                         f"{1000 * mean(rs, lambda r: r['summary']['tpot_s']['p50']):.1f} | {pf_s} | {cached:,.0f} |")
+    lines += ["", "vLLM settings (requested, then as vLLM resolved them):", ""]
+    for k, s in v["settings"].items():
+        lines.append(f"- `{k}`: `{json.dumps(s['args'])}` → `{json.dumps(s['resolved'])}`")
+    lines += ["", "Every run of both sides, including the prefill-only passes (max_new_tokens=1):", ""]
+    return "\n".join(lines) + bench_table(path, doc)
+
+
 def main():
     for title, prefix, render in [
         ("Legacy configuration", "bench_legacy", bench_table),
@@ -329,6 +369,7 @@ def main():
         ("GRPO-shaped rollout, sampled", "bench_rl_rollout", bench_table),
         ("Engine vs trainer logprob mismatch", "bench_mismatch", mismatch_section),
         ("First-token mismatch: where it comes from", "bench_first_token", first_token_section),
+        ("Kernel engine vs vLLM", "bench_vllm", vllm_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("GPU tests", "bench_tests", tests_section),

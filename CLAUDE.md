@@ -85,6 +85,8 @@ Targeting inference-serving internships. Push me; correct me.
 
 ## Stack, model, hardware — LOCKED, do not substitute
 - Stack: Python, PyTorch, HF transformers, FastAPI + uvicorn, asyncio load script.
+- The lock is on the engine, not on baselines: real vLLM runs as a comparison point only, in
+  bench/vllm_baseline.py with its own pinned Modal image; no engine module imports it.
 - Model: **Qwen2.5-1.5B-Instruct**. Chosen on purpose for being boring: small,
   dense (NOT MoE), GQA, Apache-2.0, no thinking-mode, well-supported in HF. Do
   not suggest a "better"/newer/larger/MoE/reasoning model — model quality is

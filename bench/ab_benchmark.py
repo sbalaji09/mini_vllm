@@ -74,13 +74,18 @@ def load_prompts(workload, n):
     return prompts[:n]
 
 
-def prompt_token_counts(prompts):
+def prompt_ids(prompts):
+    """The token ids the engines prefill (same calls as PagedKernelEngine._prompt_ids)."""
     from engine import tok
-    def n(p):
+    def ids(p):
         text = tok.apply_chat_template([{"role": "user", "content": p}],
                                        add_generation_prompt=True, tokenize=False)
-        return len(tok(text)["input_ids"])
-    return [n(p) for p in prompts]
+        return tok(text)["input_ids"]
+    return [ids(p) for p in prompts]
+
+
+def prompt_token_counts(prompts):
+    return [len(i) for i in prompt_ids(prompts)]
 
 
 def arrivals_for(n, rate, seed):

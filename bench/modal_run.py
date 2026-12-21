@@ -8,6 +8,7 @@ Run the benchmark on a Modal L4 and write bench/results/<job>_<timestamp>.json l
     modal run bench/modal_run.py --job profile   # torch.profiler breakdown of paged_kernel
     modal run bench/modal_run.py --job tests     # pytest -m gpu (kernels, kernel engine)
     modal run bench/modal_run.py --job microbench  # Triton kernel vs gather+attend vs SDPA
+    modal run bench/modal_run.py --job vllm      # kernel engine vs real vLLM, same workload, B=32 and 128
     modal run bench/modal_run.py --job mismatch  # engine vs teacher-forced HF logprobs (GRPO ratio bias)
 
 Non-smoke jobs refuse to run from a dirty tree, so every committed JSON maps to one commit.
@@ -25,6 +26,15 @@ image = (
     .pip_install_from_pyproject(os.path.join(ROOT, "pyproject.toml"), optional_dependencies=["test"])
     .add_local_dir(ROOT, "/root/mini_vllm",
                    ignore=[".venv", ".git", "**/__pycache__", "bench/results", ".pytest_cache"])
+)
+# vLLM is a baseline only: its own image, because it pins its own torch (2.14 for 0.35.0),
+# and nothing from it reaches the engine's image or pyproject.toml.
+vllm_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("vllm==0.35.0")
+    .add_local_dir(os.path.join(ROOT, "bench"), "/root/mini_vllm/bench",
+                   ignore=["**/__pycache__", "results", "prompts"])
+    .add_local_file(os.path.join(ROOT, "kv_cache.py"), "/root/mini_vllm/kv_cache.py")   # BLOCK_SIZE, for the matched pool size
 )
 hf_cache = modal.Volume.from_name("mini-vllm-hf-cache", create_if_missing=True)
 # GRPO checkpoints: a container Modal restarts mid-run resumes from its last step
@@ -89,6 +99,13 @@ JOBS = {
     # GRPO on GSM8K (bench/grpo_run.py). Sized from smoke_grpo's measured step time.
     "grpo": [dict(steps=60, n_prompts=32, group=8, cap=512, eval_every=10)],
     "smoke_grpo": [dict(steps=2, n_prompts=32, group=8, cap=512, eval_every=2, eval_n=64)],
+    # Kernel engine vs vLLM (bench/vllm_baseline.py) on the closed-loop Dolly workload at the
+    # README's two headline batch sizes. The cap=1 specs are prefill-only passes: both sides
+    # prefill all 1000 prompts and emit one token, which times prefill alone.
+    "vllm": [dict(workload="dolly15k", n=1000, B=b, cap=cap, engines=("paged_kernel_graphs_bp_min4",), reps=reps)
+             for b in (32, 128) for cap, reps in ((128, 3), (1, 1))],
+    "smoke_vllm": [dict(workload="dolly15k", n=128, B=b, cap=cap, engines=("paged_kernel_graphs_bp_min4",), reps=1)
+                   for b in (32, 128) for cap in (128, 1)],
     "smoke_prefill": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=PREFILL_VARIANTS, reps=1)],
     "smoke": [
         dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),
@@ -120,6 +137,10 @@ def run_job(job: str, specs: list):
     elif job in ("grpo", "smoke_grpo"):
         import grpo_run
         payload = {"grpo": grpo_run.run(**specs[0], commit=ckpt.commit)}
+    elif job in ("vllm", "smoke_vllm"):
+        import ab_benchmark as ab
+        payload = {"benches": [ab.bench(**spec) for spec in specs],
+                   "prompt_ids": ab.prompt_ids(ab.load_prompts(specs[0]["workload"], specs[0]["n"]))}
     elif job == "microbench":
         import kernel_microbench
         payload = {"microbench": kernel_microbench.run()}
@@ -137,6 +158,25 @@ def run_job(job: str, specs: list):
     return {"job": job, "env": env_info(), "container_s": time.time() - t_start, **payload}
 
 
+@app.function(gpu="L4", image=vllm_image, volumes={"/root/.cache/huggingface": hf_cache}, timeout=2 * 3600)
+def run_vllm(specs: list, ids: list):
+    t_start = time.time()
+    sys.path.insert(0, "/root/mini_vllm/bench")
+    import vllm_baseline
+    from results_io import env_info
+    out = vllm_baseline.run(specs, ids)
+    hf_cache.commit()
+    return {**out, "env": env_info(), "container_s": time.time() - t_start}
+
+
+def merge_vllm(out, v):
+    """Add vLLM's runs to the engine's benches, so one table per spec holds both sides."""
+    out["vllm"] = {k: v[k] for k in ("version", "settings", "env", "container_s")}
+    for b, runs in zip(out["benches"], v["runs"]):
+        b["runs"] += runs
+        b["config"]["engines"] += list(dict.fromkeys(r["engine"] for r in runs))
+
+
 @app.local_entrypoint()
 def main(job: str = "smoke"):
     from results_io import git_info, write_result
@@ -151,6 +191,10 @@ def main(job: str = "smoke"):
         # keyed by commit: a retry of the same code resumes, a new commit starts fresh
         specs = [dict(specs[0], ckpt_dir=f"/ckpt/{job}-{git['sha'][:12]}")]
     out = run_job.remote(job, specs)
+    if job in ("vllm", "smoke_vllm"):
+        # after the engine, not beside it: vLLM needs the token ids the engine's harness built
+        merge_vllm(out, run_vllm.remote(specs, out.pop("prompt_ids")))
+        out["container_s"] += out["vllm"]["container_s"]
     out["local_wall_s"] = time.time() - t
     traces = out.get("profile", {}).pop("traces_gz_b64", {})
     if traces:
