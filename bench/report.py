@@ -270,6 +270,44 @@ def grpo_section(path, doc):
     return "\n".join(lines)
 
 
+def first_token_section(path, doc):
+    f = doc["first_token"]
+    c = f["config"]
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · {c['n_prompts']} GSM8K test prompts with the system prompt, "
+             f"{doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`. Each path's first-token log-softmax against a reference "
+             f"(fp32 alone, or the bf16 trainer): \\|Δ\\| at one token per prompt sampled from the fp32 distribution, "
+             f"\\|Δ\\| at the reference's argmax, and total variation.\n",
+             "| path | vs | mean \\|Δ\\| sampled | p90 | max | mean \\|Δ\\| argmax | mean TV |", "|---|---|---|---|---|---|---|"]
+    for ref, block in (("fp32 alone", f["vs_fp32"]), ("trainer (bf16)", f["vs_trainer"])):
+        for name, s in block.items():
+            lines.append(f"| {name} | {ref} | {s['sampled_mean_abs']:.4f} | {s['sampled_abs_q']['0.9']:.4f} | "
+                         f"{s['sampled_max_abs']:.4f} | {s['argmax_mean_abs']:.4f} | {s['tv_mean']:.4f} |")
+    if "paired_vs_alone_against_fp32" in f:
+        lines += ["", "Distance to fp32, each path minus prefilling alone, paired per prompt: " +
+                  ", ".join(f"{k} {v['diff']:+.4f} ± {v['se']:.4f}" for k, v in f["paired_vs_alone_against_fp32"].items()) + "."]
+    e = f["entropy_curve"]
+    sizes = e.get("prefill_batch_sizes")
+    lines += ["", f"Rollout ({e['sequences']} sequences, {e['tokens']} tokens, T=1"
+              + (f", prefill batches of {sorted(set(sizes), reverse=True)} prompts, {sizes.count(1)} of {len(sizes)} alone" if sizes else "")
+              + f"): engine−trainer mean \\|Δ\\| {e['token0']['mean_abs']:.4f} at token 0 (mean entropy "
+              f"{e['token0']['mean_entropy']:.2f} nats), {e['decode']['mean_abs']:.4f} for decode tokens (mean entropy "
+              f"{e['decode']['mean_entropy']:.2f})."]
+    if e.get("matched"):
+        m = e["matched"]
+        lines += ["", f"Entropy-matched, per prompt ({m['prompts']} prompts; a group's samples share one prefill): token 0 "
+                  f"observed {m['observed']:.4f} vs {m['predicted']:.4f} predicted from decode tokens of the same entropy, "
+                  f"difference {m['diff']:+.4f}" + (f" ± {m['diff_se']:.4f} (standard error)" if m["diff_se"] is not None else "") + ".", "",
+                  "| entropy (nats) | token 0: n | prompts | mean entropy | mean \\|Δ\\| | decode: n | mean entropy | mean \\|Δ\\| |",
+                  "|---|---|---|---|---|---|---|---|"]
+        fmt = lambda v, d=4: f"{v:.{d}f}" if v is not None else "–"
+        for b in e["bins"]:
+            hi = f"{b['entropy_hi']:.2f}" if b["entropy_hi"] is not None else "∞"
+            t, d = b["token0"], b["decode"]
+            lines.append(f"| {b['entropy_lo']:.2f}–{hi} | {t['n']} | {t['prompts']} | {fmt(t['mean_entropy'], 2)} | "
+                         f"{fmt(t['mean_abs'])} | {d['n']} | {fmt(d['mean_entropy'], 2)} | {fmt(d['mean_abs'])} |")
+    return "\n".join(lines)
+
+
 def main():
     for title, prefix, render in [
         ("Legacy configuration", "bench_legacy", bench_table),
@@ -281,6 +319,7 @@ def main():
         ("GRPO on GSM8K", "bench_grpo", grpo_section),
         ("GRPO-shaped rollout, sampled", "bench_rl_rollout", bench_table),
         ("Engine vs trainer logprob mismatch", "bench_mismatch", mismatch_section),
+        ("First-token mismatch: where it comes from", "bench_first_token", first_token_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("GPU tests", "bench_tests", tests_section),
