@@ -300,9 +300,9 @@ the fix is not visible in the first token: same-seed samples changed their first
 B=128 and a small batch in 4 of 16 sequences before it
 ([smoke](bench/results/bench_smoke_mismatch_20261218T234515Z.json)) and in 3 of 16 and 5 of 32
 after ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json),
-[tests](bench/results/bench_tests_20261218T235431Z.json)). The first token is the highest-entropy
-position on average (next paragraph), which may be why its draw flips most often; that wasn't
-measured. Same seeds in the same
+[tests](bench/results/bench_tests_20261218T235431Z.json)). The first token's distribution has far more
+entropy than the average decode token's (next paragraph), which may be why its draw flips most
+often; that wasn't measured. Same seeds in the same
 configuration reproduce tokens and logprobs exactly under CUDA graphs. Across batch shapes the
 samples diverge, so they are reproducible per configuration, not across configurations.
 
@@ -311,7 +311,8 @@ teacher-forced HF forward, and the policy-gradient ratio is exp(trainer − engi
 sampled GSM8K answers (82k tokens) the two differ by a mean |Δ| of 0.0126 nats against the bf16
 trainer and 0.0115 against an fp32 one; 0.25% of tokens have a ratio outside PPO's [0.8, 1.2]
 clip range ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json)). An fp32 trainer barely helps because the error is the engine's: its bf16
-forward runs different kernels (Triton attention, batched GEMMs) than HF's. The first token's
+forwards run different kernels and batch shapes than the trainer's (the first token, which no
+Triton kernel touches, is as far off as decode tokens of its entropy). The first token's
 mismatch is about 3.6× a decode token's (0.046 vs 0.013 mean in [first-token](bench/results/bench_first_token_20261221T031513Z.json)), and it is not
 a prefill or padding problem: the first answer token is uncertain far more often. Its
 distribution averages 2.03 nats of entropy against 0.47 for the average decode token, since an
@@ -320,10 +321,12 @@ gap grows with entropy (0.001 below 0.25 nats, about 0.045 around 2 nats). Match
 (0.25-nat bins, averaged per prompt, since a group's 8 samples share one prefill), the first
 token is where decode tokens of the same entropy are: 0.0458 observed against 0.0440 predicted,
 a difference of +0.0017 ± 0.0024 over 64 prompts. Prefill batching doesn't explain it either:
-real rollouts prefilled 44 of 46 times one prompt alone, and against the trainer, prefilling
-alone, in a large left-padded batch, or batched without padding all sit 0.047 to 0.048. A
-large left-padded batch is measurably closer to fp32 than prefilling alone (paired difference
-0.020 ± 0.005, unexplained); padding alone and batching without padding are within noise.
+against the trainer, prefilling alone, in a large left-padded batch, or batched without padding
+all sit 0.047 to 0.048 (in the measured rollout, 44 of 64 prompts were prefilled alone and 20 in
+batches of 16 and 4). Prefilling alone is the furthest of the five bf16 paths from fp32: a large
+left-padded batch is measurably closer (paired difference 0.020, standard error 0.005,
+unexplained); padding alone and batching without padding are within noise. ± is one standard
+error throughout.
 The GRPO loss uses the engine's logprobs as the behaviour policy, so the
 clipped ratio absorbs this instead of assuming the two agree.
 

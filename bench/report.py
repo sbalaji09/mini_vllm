@@ -296,7 +296,7 @@ def first_token_section(path, doc):
         m = e["matched"]
         lines += ["", f"Entropy-matched, per prompt ({m['prompts']} prompts; a group's samples share one prefill): token 0 "
                   f"observed {m['observed']:.4f} vs {m['predicted']:.4f} predicted from decode tokens of the same entropy, "
-                  f"difference {m['diff']:+.4f} ± {m['diff_se']:.4f}.", "",
+                  f"difference {m['diff']:+.4f}" + (f" ± {m['diff_se']:.4f} (standard error)" if m["diff_se"] is not None else "") + ".", "",
                   "| entropy (nats) | token 0: n | prompts | mean entropy | mean \\|Δ\\| | decode: n | mean entropy | mean \\|Δ\\| |",
                   "|---|---|---|---|---|---|---|---|"]
         fmt = lambda v, d=4: f"{v:.{d}f}" if v is not None else "–"

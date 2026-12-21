@@ -19,6 +19,11 @@ def test_every_prefill_path_agrees_in_fp32():
     e = r["entropy_curve"]
     assert e["token0"]["mean_abs"] < 1e-4 and e["decode"]["mean_abs"] < 1e-4
     assert sum(e["prefill_batch_sizes"]) == 2
+    # the rollout's token-0 entropy is the trainer's first-token distribution's (a shifted mask or a
+    # wrong formula would bin every token by the wrong entropy and pass everything else)
+    from engine import model
+    d = first_token.trainer_first_token(model, first_token._prompt_ids(2), micro_batch=2)
+    assert e["token0"]["mean_entropy"] == pytest.approx(-(d.exp() * d).sum(-1).mean().item(), abs=1e-3)
     json.dumps(r)
 
 
@@ -55,3 +60,26 @@ def test_entropy_matching_on_known_data():
     delta = torch.cat([0.01 * dec_ent, 0.02 * t0_ent])
     twice = entropy_matched(delta, ent, pos, prompt)["matched"]
     assert twice["diff"] == pytest.approx(0.01 * (0.625 + 1.375 + 1.375 + 0.625) / 4)
+
+
+def test_entropy_matching_averages_per_prompt_with_its_standard_error():
+    """Prompts with unequal numbers of tokens 0 and different deltas among siblings: the
+    comparison averages each prompt first, its standard error is over prompts, a token 0 whose
+    bin has no decode token is left out, and entropies above `top` land in the open bin."""
+    from first_token import entropy_matched
+    dec_ent = torch.tensor([0.625, 1.375, 4.5]).repeat(4)          # decode |delta| 0.01 at every entropy
+    t0_ent = torch.tensor([0.625, 1.375, 1.375, 1.375, 1.375, 1.375, 2.125])
+    t0_delta = torch.tensor([0.05, 0.01, 0.02, 0.03, 0.04, 0.05, 0.9])
+    t0_prompt = torch.tensor([0, 1, 1, 1, 1, 1, 2])                 # prompt 2's bin has no decode token
+    ent = torch.cat([dec_ent, t0_ent])
+    delta = torch.cat([torch.full((12,), 0.01), t0_delta])
+    pos = torch.cat([torch.arange(1, 13), torch.zeros(7, dtype=torch.long)])
+    prompt = torch.cat([torch.full((12,), 9), t0_prompt])
+    r = entropy_matched(delta, ent, pos, prompt, width=0.25, top=4.0)
+    per_prompt = torch.tensor([0.05 - 0.01, 0.03 - 0.01])           # prompt 0: one token; prompt 1: mean of five
+    assert r["matched"]["prompts"] == 2
+    assert r["matched"]["diff"] == pytest.approx(per_prompt.mean().item())   # 0.03; token-weighted would be 0.023
+    assert r["matched"]["diff_se"] == pytest.approx((per_prompt.std() / 2 ** 0.5).item())
+    assert r["matched"]["diff_se"] == pytest.approx(0.01)
+    open_bin = [b for b in r["bins"] if b["entropy_hi"] is None]
+    assert len(open_bin) == 1 and open_bin[0]["decode"]["n"] == 4 and open_bin[0]["entropy_lo"] == 4.0
