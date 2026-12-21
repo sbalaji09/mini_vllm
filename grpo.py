@@ -22,9 +22,10 @@ TARGETS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_att
 
 
 class LoRA:
-    def __init__(self, model, rank=32, alpha=32, seed=0, engine=None):
-        """engine: the PagedKernelEngine that samples with these weights. Every in-place weight
-        write refuses while it has requests in flight. None only when no engine shares them."""
+    def __init__(self, model, *, engine, rank=32, alpha=32, seed=0):
+        """engine: the PagedKernelEngine that samples with these weights; every in-place weight
+        write refuses while it has requests in flight. Required, so a caller can't drop it by
+        accident: pass None only when no engine shares the weights."""
         self.scale = alpha / rank
         self.engine = engine
         model.requires_grad_(False)   # only A and B train; base weights change only through sync()

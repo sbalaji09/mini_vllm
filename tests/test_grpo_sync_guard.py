@@ -12,7 +12,7 @@ def test_weight_writes_refuse_while_the_engine_has_requests():
     from engine import model
     from paged_kernel_engine import PagedKernelEngine
     eng = PagedKernelEngine(max_batch_size=2, num_blocks=64)
-    lora = grpo.LoRA(model, rank=2, alpha=2, engine=eng)
+    lora = grpo.LoRA(model, engine=eng, rank=2, alpha=2)
     try:
         eng.submit("Hi.", max_new_tokens=4)
         with pytest.raises(RuntimeError, match="in flight"):

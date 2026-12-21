@@ -20,7 +20,7 @@ def lora():
     """Random LoRA on the shared model, restored to the base weights afterwards."""
     import grpo
     from engine import model
-    lo = grpo.LoRA(model, rank=8, alpha=16, seed=0)
+    lo = grpo.LoRA(model, engine=None, rank=8, alpha=16, seed=0)   # each check builds and drains its own engines
     g = torch.Generator().manual_seed(1)
     with torch.no_grad():
         for b in lo.B:

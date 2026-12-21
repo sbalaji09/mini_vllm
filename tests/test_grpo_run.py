@@ -52,9 +52,10 @@ def test_a_rollout_that_fails_raises_its_own_error_and_restores_the_base_weights
     import grpo
     real_step, real_train, state = pke.PagedKernelEngine._decode_step, grpo.train_step, {"trained": 0, "after": 0}
 
-    def train(*a, **k):                # count training steps: the failure must come after a merge
+    def train(model, lora, *a, **k):   # count training steps: the failure must come after a merge
+        assert isinstance(lora.engine, pke.PagedKernelEngine), "run() must give the LoRA its engine"
         state["trained"] += 1
-        return real_train(*a, **k)
+        return real_train(model, lora, *a, **k)
 
     def failing(self):
         if state["trained"]:

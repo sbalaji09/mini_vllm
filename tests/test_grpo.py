@@ -24,7 +24,7 @@ def _randomize(lora, seed=1, std=0.05):
 
 def test_sync_merges_from_the_base_weights_every_time():
     model = _toy(torch.bfloat16)
-    lora = grpo.LoRA(model, rank=4, alpha=8)
+    lora = grpo.LoRA(model, engine=None, rank=4, alpha=8)
     w0 = [w.clone() for w in lora.W0]
     _randomize(lora, seed=1)
     lora.sync()
@@ -38,7 +38,7 @@ def test_sync_merges_from_the_base_weights_every_time():
 def test_attached_hooks_leave_the_forward_bit_identical():
     """The hook adds d - d.detach(): the trainer must see exactly the engine's weights."""
     model = _toy(torch.bfloat16)
-    lora = grpo.LoRA(model, rank=4)
+    lora = grpo.LoRA(model, engine=None, rank=4)
     _randomize(lora)
     lora.sync()
     ids = torch.randint(0, 97, (2, 20), generator=torch.Generator().manual_seed(0))
@@ -53,7 +53,7 @@ def test_attached_hooks_leave_the_forward_bit_identical():
 def test_lora_gradient_matches_explicit_merged_weights():
     """Gradient through the hook == gradient of the loss with W = W0 + s B A written out."""
     model = _toy()
-    lora = grpo.LoRA(model, rank=4, alpha=8)
+    lora = grpo.LoRA(model, engine=None, rank=4, alpha=8)
     _randomize(lora)
     lora.sync()
     ids = torch.randint(0, 97, (2, 12), generator=torch.Generator().manual_seed(3))
@@ -117,7 +117,7 @@ def test_micro_batches_cover_every_sample_once_within_budget():
 
 def test_train_step_moves_logprobs_toward_the_advantage():
     model = _toy()
-    lora = grpo.LoRA(model, rank=8, alpha=16)
+    lora = grpo.LoRA(model, engine=None, rank=8, alpha=16)
     opt = torch.optim.Adam(lora.params(), lr=1e-2)
     g = torch.Generator().manual_seed(5)
     prompt = torch.randint(0, 97, (6,), generator=g).tolist()
