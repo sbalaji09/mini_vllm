@@ -22,8 +22,11 @@ TARGETS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_att
 
 
 class LoRA:
-    def __init__(self, model, rank=32, alpha=32, seed=0):
+    def __init__(self, model, rank=32, alpha=32, seed=0, engine=None):
+        """engine: the PagedKernelEngine that samples with these weights. Every in-place weight
+        write refuses while it has requests in flight. None only when no engine shares them."""
         self.scale = alpha / rank
+        self.engine = engine
         model.requires_grad_(False)   # only A and B train; base weights change only through sync()
         self.mods =[layer.get_submodule(t) for layer in model.model.layers for t in TARGETS]
         dev = self.mods[0].weight.device
@@ -39,14 +42,23 @@ class LoRA:
     def params(self):
         return self.A + self.B
 
+    def _require_idle_engine(self):
+        # A sequence in flight would continue on K/V computed with the old weights.
+        e = self.engine
+        if e is not None and (e.waiting or e.running):
+            raise RuntimeError(f"weight write with {len(e.waiting)} waiting and {len(e.running)} running "
+                               "requests in flight; finish them (engine.run()) first")
+
     @torch.no_grad()
     def sync(self):
+        self._require_idle_engine()
         for m, w0, a, b in zip(self.mods, self.W0, self.A, self.B):
             m.weight.copy_((w0.float() + self.scale * (b @ a)).to(m.weight.dtype))
 
     @torch.no_grad()
     def restore(self):
         """Put the base weights back (the model is a module global shared with the engine)."""
+        self._require_idle_engine()
         for m, w0 in zip(self.mods, self.W0):
             m.weight.copy_(w0)
 
@@ -72,6 +84,7 @@ class LoRA:
 
     @torch.no_grad()
     def load(self, state):
+        self._require_idle_engine()   # before touching A and B, so a refused load changes nothing
         for p, s in zip(self.A + self.B, state["A"] + state["B"]):
             p.copy_(s)
         self.sync()

@@ -40,7 +40,9 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
     config.update(longest_prompt=longest, num_blocks=num_blocks)
 
     model = E.model
-    lora = grpo.LoRA(model, rank=rank, alpha=alpha, seed=seed)
+    # built before the LoRA: every weight write, including a resume's load(), checks it is idle
+    engine = PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks)
+    lora = grpo.LoRA(model, rank=rank, alpha=alpha, seed=seed, engine=engine)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     opt = torch.optim.AdamW(lora.params(), lr=lr, weight_decay=0.0)
     log, evals, start, loop_s = [], [], 0, 0.0
@@ -50,7 +52,6 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
         lora.load(st["lora"])
         opt.load_state_dict(st["opt"])
         log, evals, start, loop_s = st["log"], st["evals"], st["step"], st["loop_s"]
-    engine = PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks)
     t_start = time.perf_counter() - loop_s   # time this run has spent in the loop, across containers
 
     def evaluate(step):
