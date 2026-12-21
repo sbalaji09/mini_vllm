@@ -229,8 +229,8 @@ def mismatch_section(path, doc):
             f = s["rank_flips"]
             lines.append(f"| {name} | {100 * f['rank_differs']:.2f}% | {100 * f['top1_differs']:.2f}% | "
                          f"{100 * f['sampled_engine_top1_not_trainer_top1']:.2f}% |")
-        lines.append("Rank = how many logits are strictly greater; bf16 logits tie often, so against the fp32 trainer "
-                     "some rank differences are ties resolving.")
+        lines += ["", "Rank = how many logits are strictly greater; bf16 logits tie often, so against the fp32 trainer "
+                  "some rank differences are ties resolving. The rollout time includes reading the engine's ranks."]
     b = m["batch_composition"]
     div = sorted(x for x in b["first_divergence_positions"] if x is not None)
     lines += ["", f"**Batch composition**: the same {b['n_sequences']} seeded sequences at B={b['big_batch']} and "

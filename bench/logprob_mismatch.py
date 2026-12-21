@@ -81,13 +81,13 @@ def _rollout(prompts, group_size, B, cap, temperature, top_p, seed):
         seen.append(([r.id for r in reqs], rank, top))
         return ids, lp
 
-    pke.sample = spy
     eng = PagedKernelEngine(max_batch_size=B, num_blocks=_blocks_needed(_prompt_ids(prompts), cap, B))
     groups = [eng.submit_group(p, group_size, max_new_tokens=cap, temperature=temperature,
                                top_p=top_p, seed=seed + i) for i, p in enumerate(prompts)]
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     t = time.perf_counter()
+    pke.sample = spy            # installed only around run(), so a failure can't leave it patched
     try:
         eng.run()
     finally:

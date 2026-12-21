@@ -347,8 +347,8 @@ engine's samples track the merged weights ([tests](bench/results/bench_tests_202
 The merge refuses to run while the engine has requests in flight, and takes about 0.20 s per
 step against about 33 s of training ([smoke](bench/results/bench_smoke_grpo_20261221T051407Z.json)).
 During training the engine's KV pool stays allocated (6,402 blocks, 2.74 GiB, sized for 128
-sequences of 273 + 512 tokens); with it, a step peaks at 14.2 GiB median, 15.0 GiB max, of the
-L4's 22 GiB.
+sequences of 273 + 512 tokens); with it, a step peaks at 14.2 GiB median, 15.0 GiB max, on the
+24 GB L4.
 Over 60 steps (64 GPU-minutes, about 49 s per step, peak 15 GB) held-out strict accuracy on 500
 fixed test problems went from 0.322 to 0.752 and lenient accuracy (last number in the answer)
 from 0.698 to 0.758 ([grpo](bench/results/bench_grpo_20261219T010259Z.json)). Most of the strict gain is the answer format: 45.6% of answers used
@@ -621,7 +621,8 @@ Source: [`bench/results/bench_mismatch_20261221T051652Z.json`](bench/results/ben
 |---|---|---|---|
 | bf16 | 1.71% | 0.58% | 0.17% |
 | fp32 | 2.02% | 0.79% | 0.24% |
-Rank = how many logits are strictly greater; bf16 logits tie often, so against the fp32 trainer some rank differences are ties resolving.
+
+Rank = how many logits are strictly greater; bf16 logits tie often, so against the fp32 trainer some rank differences are ties resolving. The rollout time includes reading the engine's ranks.
 
 **Batch composition**: the same 16 seeded sequences at B=128 and B=8. 3/16 produce identical tokens; the rest first diverge at positions [0, 1, 2, 4, 13, 16, 18, 32, 41, 42, 48, 77, 96]. Over the 665/1758 tokens before each divergence, engine logprobs differ by mean 1.26e-02, p99 1.22e-01, max 2.40e-01.
 
