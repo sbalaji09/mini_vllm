@@ -47,39 +47,84 @@ def _prompt_ids(prompts):
             for p in prompts]
 
 
+def ranks_from_logits(logits, tokens):
+    """Rank of each row's token among that row's logits (0 = top; tied logits share a rank, so
+    rank = how many logits are strictly greater) and each row's argmax. Temperature doesn't
+    change either."""
+    lg = logits.float()
+    return (lg > lg.gather(1, tokens[:, None])).sum(-1), lg.argmax(-1)
+
+
+def rank_flip_stats(engine_rank, engine_top, trainer_rank, trainer_top, tokens):
+    """Per sampled token: the engine's and the trainer's rank of it and their argmax. Fractions
+    of tokens whose rank differs, whose top-1 differs, and that were the engine's argmax but not
+    the trainer's."""
+    n = tokens.numel()
+    frac = lambda m: m.sum().item() / n
+    return {"n": n, "rank_differs": frac(engine_rank != trainer_rank),
+            "top1_differs": frac(engine_top != trainer_top),
+            "sampled_engine_top1_not_trainer_top1": frac((tokens == engine_top) & (tokens != trainer_top))}
+
+
 def _rollout(prompts, group_size, B, cap, temperature, top_p, seed):
-    """One group per prompt through a fresh engine; returns (reqs in submit order, seconds)."""
-    from paged_kernel_engine import PagedKernelEngine
+    """One group per prompt through a fresh engine; returns (reqs in submit order, seconds,
+    {req id: (engine rank of each sampled token, engine argmax at each step)}). The ranks are read
+    by wrapping the engine's sample() for this measurement only; the wrapper's work is inside the
+    timed rollout."""
+    import paged_kernel_engine as pke
+    PagedKernelEngine = pke.PagedKernelEngine
+    seen, real = [], pke.sample
+
+    def spy(logits, reqs):
+        ids, lp = real(logits, reqs)
+        rank, top = ranks_from_logits(logits, ids)
+        seen.append(([r.id for r in reqs], rank, top))
+        return ids, lp
+
     eng = PagedKernelEngine(max_batch_size=B, num_blocks=_blocks_needed(_prompt_ids(prompts), cap, B))
     groups = [eng.submit_group(p, group_size, max_new_tokens=cap, temperature=temperature,
                                top_p=top_p, seed=seed + i) for i, p in enumerate(prompts)]
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     t = time.perf_counter()
-    eng.run()
+    pke.sample = spy            # installed only around run(), so a failure can't leave it patched
+    try:
+        eng.run()
+    finally:
+        pke.sample = real
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     dt = time.perf_counter() - t
     reqs = [r for g in groups for r in g]
     assert all(len(r.logprobs) == len(r.output_ids) > 0 for r in reqs)
+    per = {r.id: ([], []) for r in reqs}
+    for ids, rank, top in seen:                    # one call per step: rows in the order of ids
+        for rid, rk, tp in zip(ids, rank.tolist(), top.tolist()):
+            per[rid][0].append(rk)
+            per[rid][1].append(tp)
+    assert all(len(per[r.id][0]) == len(r.output_ids) for r in reqs)
     del eng
     _free()
-    return reqs, dt
+    return reqs, dt, per
 
 
 @torch.no_grad()
 def teacher_forced_logprobs(m, seqs, micro_batch):
-    """seqs: [(prompt_ids, output_ids)]. Returns one fp32 CPU tensor per sequence: the trainer's
-    logprob of each output token (grpo.token_logprobs, the function the GRPO loss uses), in
-    length-sorted micro-batches of micro_batch sequences."""
+    """seqs: [(prompt_ids, output_ids)]. Returns per sequence (fp32 CPU logprob, rank, argmax) of
+    each output token under the trainer's logits (grpo.token_logits, which the GRPO loss's
+    token_logprobs is built on), in length-sorted micro-batches of micro_batch sequences."""
     import grpo
     order = sorted(range(len(seqs)), key=lambda i: len(seqs[i][0]) + len(seqs[i][1]))
     out = [None] * len(seqs)
     for s in range(0, len(order), micro_batch):
         idx = order[s:s + micro_batch]
-        lp = grpo.token_logprobs(m, [seqs[i] for i in idx]).cpu()
-        for chunk, i in zip(lp.split([len(seqs[i][1]) for i in idx]), idx):
-            out[i] = chunk
+        logits, targets = grpo.token_logits(m, [seqs[i] for i in idx])
+        lp = -torch.nn.functional.cross_entropy(logits, targets, reduction="none")
+        rank, top = ranks_from_logits(logits, targets)
+        sizes = [len(seqs[i][1]) for i in idx]
+        for i, a, b, c in zip(idx, lp.cpu().split(sizes), rank.cpu().split(sizes), top.cpu().split(sizes)):
+            out[i] = (a, b, c)
+        del logits
     return out
 
 
@@ -154,7 +199,7 @@ def run(n_prompts=64, group_size=8, B=128, cap=256, micro_batch=8, rerun_sequenc
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
-    reqs, timing["rollout_s"] = _rollout(prompts, group_size, B, cap, temperature, top_p, seed)
+    reqs, timing["rollout_s"], engine_ranks = _rollout(prompts, group_size, B, cap, temperature, top_p, seed)
     peak["rollout"] = _peak_mb()
 
     # Same prompts, seeds and group size at a batch just big enough for one group: only the
@@ -162,7 +207,7 @@ def run(n_prompts=64, group_size=8, B=128, cap=256, micro_batch=8, rerun_sequenc
     n_re = -(-rerun_sequences // group_size)
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
-    small, timing["rerun_s"] = _rollout(prompts[:n_re], group_size, group_size, cap, temperature, top_p, seed)
+    small, timing["rerun_s"], _ = _rollout(prompts[:n_re], group_size, group_size, cap, temperature, top_p, seed)
     peak["rerun"] = _peak_mb()
     composition = {"big_batch": B, "small_batch": group_size, **batch_composition(reqs[:len(small)], small)}
 
@@ -177,12 +222,18 @@ def run(n_prompts=64, group_size=8, B=128, cap=256, micro_batch=8, rerun_sequenc
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         t = time.perf_counter()
-        lp = teacher_forced_logprobs(m, seqs, micro_batch)
+        res = teacher_forced_logprobs(m, seqs, micro_batch)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         timing[f"recompute_{name}_s"] = time.perf_counter() - t
         peak[f"recompute_{name}"] = _peak_mb()
-        trainer[name] = {"dtype": str(next(m.parameters()).dtype), **mismatch_stats(engine_lp, lp)}
+        lp = [x[0] for x in res]
+        flips = rank_flip_stats(torch.cat([torch.tensor(engine_ranks[r.id][0]) for r in reqs]),
+                                torch.cat([torch.tensor(engine_ranks[r.id][1]) for r in reqs]),
+                                torch.cat([x[1] for x in res]), torch.cat([x[2] for x in res]),
+                                torch.cat([torch.tensor(r.output_ids) for r in reqs]))
+        trainer[name] = {"dtype": str(next(m.parameters()).dtype), **mismatch_stats(engine_lp, lp),
+                         "rank_flips": flips}
 
     recompute("bf16", E.model)
     if E.DEVICE == "cuda":

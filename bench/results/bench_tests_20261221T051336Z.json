@@ -1,0 +1,1024 @@
+{
+ "name": "bench_tests",
+ "written_utc": "20261221T051336Z",
+ "git": {
+  "sha": "6a8fafa3c4021b28b5b2f5ca126fdfcc234f693a",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "tests",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6"
+ },
+ "container_s": 120.138432264328,
+ "pytest": {
+  "exit_status": 0,
+  "outcomes": {
+   "tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs": {
+    "outcome": "passed",
+    "duration_s": 5.165
+   },
+   "tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync": {
+    "outcome": "passed",
+    "duration_s": 5.507
+   },
+   "tests/test_kernel_engine.py::test_t2a_single_decode_step": {
+    "outcome": "passed",
+    "duration_s": 0.291
+   },
+   "tests/test_kernel_engine.py::test_decode_logits_vs_hf": {
+    "outcome": "passed",
+    "duration_s": 0.002
+   },
+   "tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler": {
+    "outcome": "passed",
+    "duration_s": 17.176
+   },
+   "tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager": {
+    "outcome": "passed",
+    "duration_s": 12.478
+   },
+   "tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]": {
+    "outcome": "passed",
+    "duration_s": 1.743
+   },
+   "tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]": {
+    "outcome": "passed",
+    "duration_s": 1.681
+   },
+   "tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks": {
+    "outcome": "passed",
+    "duration_s": 10.239
+   },
+   "tests/test_kernel_engine.py::test_batched_prefill_matches_serial": {
+    "outcome": "passed",
+    "duration_s": 0.441
+   },
+   "tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial": {
+    "outcome": "passed",
+    "duration_s": 9.197
+   },
+   "tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count": {
+    "outcome": "passed",
+    "duration_s": 0.574
+   },
+   "tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests": {
+    "outcome": "passed",
+    "duration_s": 3.957
+   },
+   "tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs": {
+    "outcome": "passed",
+    "duration_s": 10.769
+   },
+   "tests/test_kernels.py::test_k0_softmax": {
+    "outcome": "passed",
+    "duration_s": 0.14
+   },
+   "tests/test_kernels.py::test_k1_flash_decode": {
+    "outcome": "passed",
+    "duration_s": 0.37
+   },
+   "tests/test_kernels.py::test_k2_paged_decode": {
+    "outcome": "passed",
+    "duration_s": 0.24
+   },
+   "tests/test_kernels.py::test_k3_batched_gqa_fp32": {
+    "outcome": "passed",
+    "duration_s": 0.243
+   },
+   "tests/test_kernels.py::test_k3_bf16_vs_fp32_reference": {
+    "outcome": "passed",
+    "duration_s": 0.018
+   },
+   "tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block": {
+    "outcome": "passed",
+    "duration_s": 0.008
+   }
+  },
+  "measurements": {
+   "test_sync_reaches_cuda_graphs": {
+    "max_abs_change_from_sync": 3.34375,
+    "graphed_vs_eager_max_abs": 0.0
+   },
+   "test_trainer_logprobs_track_the_engine_after_sync": {
+    "base_mean_abs": 0.013199021108448505,
+    "merged_mean_abs": 0.01512986421585083,
+    "stale_mean_abs": 0.16267254948616028
+   },
+   "test_decode_logits_vs_hf": {
+    "n_prompts": 6,
+    "n_steps": 32,
+    "n_comparisons": 192,
+    "max_abs_logit_err": {
+     "kernel_vs_hf16": 0.875,
+     "kernel_vs_fp32": 1.088149070739746,
+     "hf16_vs_fp32": 1.088149070739746
+    },
+    "mean_abs_logit_err": {
+     "kernel_vs_hf16": 0.04639053782254147,
+     "kernel_vs_fp32": 0.0532633883995004,
+     "hf16_vs_fp32": 0.05149102909490466
+    },
+    "top1_agreement": {
+     "top1_kernel_eq_hf16": 1.0,
+     "top1_kernel_eq_fp32": 0.9947916666666666,
+     "top1_hf16_eq_fp32": 0.9947916666666666
+    }
+   },
+   "test_t2b_kernel_engine_vs_scheduler": {
+    "n_prompts": 24,
+    "batch": 8,
+    "cap": 64,
+    "identical": 16,
+    "per_prompt": [
+     {
+      "prompt": 0,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 1,
+      "a_len": 41,
+      "b_len": 41,
+      "first_divergence": null
+     },
+     {
+      "prompt": 2,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 3,
+      "a_len": 26,
+      "b_len": 26,
+      "first_divergence": null
+     },
+     {
+      "prompt": 4,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 5,
+      "a_len": 17,
+      "b_len": 17,
+      "first_divergence": null
+     },
+     {
+      "prompt": 6,
+      "a_len": 64,
+      "b_len": 42,
+      "first_divergence": 6,
+      "a_token": 7691,
+      "b_token": 4157,
+      "a_logit": 24.25,
+      "b_logit": 24.125,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 7691
+     },
+     {
+      "prompt": 7,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 8,
+      "a_len": 20,
+      "b_len": 20,
+      "first_divergence": null
+     },
+     {
+      "prompt": 9,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 10,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 3,
+      "a_token": 17847,
+      "b_token": 7881,
+      "a_logit": 25.125,
+      "b_logit": 25.125,
+      "ref_logit_gap": 0.0,
+      "tie_bound": 0.25,
+      "ref_top1": 7881
+     },
+     {
+      "prompt": 11,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 23,
+      "a_token": 1447,
+      "b_token": 279,
+      "a_logit": 24.25,
+      "b_logit": 24.125,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 1447
+     },
+     {
+      "prompt": 12,
+      "a_len": 60,
+      "b_len": 60,
+      "first_divergence": null
+     },
+     {
+      "prompt": 13,
+      "a_len": 44,
+      "b_len": 44,
+      "first_divergence": null
+     },
+     {
+      "prompt": 14,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 15,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 16,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 44,
+      "a_token": 12021,
+      "b_token": 49485,
+      "a_logit": 24.75,
+      "b_logit": 24.625,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 12021
+     },
+     {
+      "prompt": 17,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 18,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 19,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 49,
+      "a_token": 5990,
+      "b_token": 1265,
+      "a_logit": 28.0,
+      "b_logit": 27.875,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 5990
+     },
+     {
+      "prompt": 20,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 31,
+      "a_token": 646,
+      "b_token": 374,
+      "a_logit": 31.375,
+      "b_logit": 31.375,
+      "ref_logit_gap": 0.0,
+      "tie_bound": 0.25,
+      "ref_top1": 374
+     },
+     {
+      "prompt": 21,
+      "a_len": 19,
+      "b_len": 19,
+      "first_divergence": null
+     },
+     {
+      "prompt": 22,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 58,
+      "a_token": 387,
+      "b_token": 264,
+      "a_logit": 23.5,
+      "b_logit": 23.375,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 27800
+     },
+     {
+      "prompt": 23,
+      "a_len": 62,
+      "b_len": 61,
+      "first_divergence": 14,
+      "a_token": 39412,
+      "b_token": 283,
+      "a_logit": 16.625,
+      "b_logit": 16.5,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 39412
+     }
+    ],
+    "tokens_compared": 1287,
+    "tokens_before_first_divergence": 1028
+   },
+   "test_cuda_graph_engine_vs_eager": {
+    "n_prompts": 24,
+    "batch": 8,
+    "cap": 64,
+    "identical": 23,
+    "per_prompt": [
+     {
+      "prompt": 0,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 1,
+      "a_len": 41,
+      "b_len": 41,
+      "first_divergence": null
+     },
+     {
+      "prompt": 2,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 3,
+      "a_len": 26,
+      "b_len": 26,
+      "first_divergence": null
+     },
+     {
+      "prompt": 4,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 5,
+      "a_len": 17,
+      "b_len": 17,
+      "first_divergence": null
+     },
+     {
+      "prompt": 6,
+      "a_len": 42,
+      "b_len": 42,
+      "first_divergence": null
+     },
+     {
+      "prompt": 7,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 8,
+      "a_len": 20,
+      "b_len": 20,
+      "first_divergence": null
+     },
+     {
+      "prompt": 9,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 10,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 11,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 12,
+      "a_len": 60,
+      "b_len": 60,
+      "first_divergence": null
+     },
+     {
+      "prompt": 13,
+      "a_len": 44,
+      "b_len": 44,
+      "first_divergence": null
+     },
+     {
+      "prompt": 14,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 15,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 16,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 17,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 18,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 19,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 20,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 21,
+      "a_len": 19,
+      "b_len": 19,
+      "first_divergence": null
+     },
+     {
+      "prompt": 22,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 58,
+      "a_token": 264,
+      "b_token": 387,
+      "a_logit": 23.375,
+      "b_logit": 23.5,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 27800
+     },
+     {
+      "prompt": 23,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     }
+    ],
+    "tokens_compared": 1287,
+    "tokens_before_first_divergence": 1281
+   },
+   "test_cuda_graph_logits_vs_eager[8]": {
+    "rows": 8,
+    "bucket": 8,
+    "steps": 16,
+    "max_abs_logit_diff": 0.0,
+    "steps_with_identical_top1": 16,
+    "steps_bit_identical": 16
+   },
+   "test_cuda_graph_logits_vs_eager[6]": {
+    "rows": 6,
+    "bucket": 8,
+    "steps": 16,
+    "max_abs_logit_diff": 0.0,
+    "steps_with_identical_top1": 16,
+    "steps_bit_identical": 16
+   },
+   "test_small_pool_defers_admission_and_never_leaks": {
+    "peak_running": 3,
+    "truncated": [],
+    "tokens": [
+     61,
+     41,
+     64,
+     26,
+     64,
+     17,
+     42,
+     64,
+     20,
+     64,
+     64,
+     64
+    ]
+   },
+   "test_batched_prefill_matches_serial": {
+    "kv_max_abs_diff_layers_0_13_27": 2.0,
+    "kv_max_rel_norm_err": 0.04244653880596161,
+    "first_tokens_identical": 8,
+    "n": 8,
+    "n_prompts": 8,
+    "identical": 8,
+    "per_prompt": [
+     {
+      "prompt": 0,
+      "a_len": 1,
+      "b_len": 1,
+      "first_divergence": null
+     },
+     {
+      "prompt": 1,
+      "a_len": 1,
+      "b_len": 1,
+      "first_divergence": null
+     },
+     {
+      "prompt": 2,
+      "a_len": 1,
+      "b_len": 1,
+      "first_divergence": null
+     },
+     {
+      "prompt": 3,
+      "a_len": 1,
+      "b_len": 1,
+      "first_divergence": null
+     },
+     {
+      "prompt": 4,
+      "a_len": 1,
+      "b_len": 1,
+      "first_divergence": null
+     },
+     {
+      "prompt": 5,
+      "a_len": 1,
+      "b_len": 1,
+      "first_divergence": null
+     },
+     {
+      "prompt": 6,
+      "a_len": 1,
+      "b_len": 1,
+      "first_divergence": null
+     },
+     {
+      "prompt": 7,
+      "a_len": 1,
+      "b_len": 1,
+      "first_divergence": null
+     }
+    ],
+    "tokens_compared": 8,
+    "tokens_before_first_divergence": 8
+   },
+   "test_batched_prefill_engine_vs_serial": {
+    "n_prompts": 24,
+    "batch": 8,
+    "cap": 64,
+    "identical": 18,
+    "per_prompt": [
+     {
+      "prompt": 0,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 1,
+      "a_len": 41,
+      "b_len": 41,
+      "first_divergence": null
+     },
+     {
+      "prompt": 2,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 3,
+      "a_len": 26,
+      "b_len": 26,
+      "first_divergence": null
+     },
+     {
+      "prompt": 4,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 5,
+      "a_len": 17,
+      "b_len": 17,
+      "first_divergence": null
+     },
+     {
+      "prompt": 6,
+      "a_len": 42,
+      "b_len": 64,
+      "first_divergence": 6,
+      "a_token": 4157,
+      "b_token": 7691,
+      "a_logit": 24.125,
+      "b_logit": 24.25,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 7691
+     },
+     {
+      "prompt": 7,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 8,
+      "a_len": 20,
+      "b_len": 20,
+      "first_divergence": null
+     },
+     {
+      "prompt": 9,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 10,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 11,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 23,
+      "a_token": 279,
+      "b_token": 1447,
+      "a_logit": 24.125,
+      "b_logit": 24.25,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 1447
+     },
+     {
+      "prompt": 12,
+      "a_len": 60,
+      "b_len": 60,
+      "first_divergence": null
+     },
+     {
+      "prompt": 13,
+      "a_len": 44,
+      "b_len": 44,
+      "first_divergence": null
+     },
+     {
+      "prompt": 14,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 15,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 16,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 17,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 18,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 47,
+      "a_token": 1741,
+      "b_token": 2670,
+      "a_logit": 32.5,
+      "b_logit": 32.5,
+      "ref_logit_gap": 0.0,
+      "tie_bound": 0.5,
+      "ref_top1": 1741
+     },
+     {
+      "prompt": 19,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 49,
+      "a_token": 1265,
+      "b_token": 5990,
+      "a_logit": 27.875,
+      "b_logit": 28.0,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 5990
+     },
+     {
+      "prompt": 20,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 21,
+      "a_len": 19,
+      "b_len": 19,
+      "first_divergence": null
+     },
+     {
+      "prompt": 22,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": 24,
+      "a_token": 949,
+      "b_token": 4185,
+      "a_logit": 23.25,
+      "b_logit": 23.25,
+      "ref_logit_gap": 0.0,
+      "tie_bound": 0.25,
+      "ref_top1": 949
+     },
+     {
+      "prompt": 23,
+      "a_len": 61,
+      "b_len": 62,
+      "first_divergence": 14,
+      "a_token": 283,
+      "b_token": 39412,
+      "a_logit": 16.5,
+      "b_logit": 16.625,
+      "ref_logit_gap": 0.125,
+      "tie_bound": 0.25,
+      "ref_top1": 39412
+     }
+    ],
+    "tokens_compared": 1287,
+    "tokens_before_first_divergence": 1091
+   },
+   "test_prompt_sharing_layout_and_block_count": {
+    "blocks_shared": 10,
+    "blocks_separate": 28,
+    "prompt_lengths": [
+     64,
+     39
+    ]
+   },
+   "test_prompt_sharing_matches_separate_requests": {
+    "n_prompts": 4,
+    "samples_per_prompt": 4,
+    "cap": 64,
+    "identical": 16,
+    "per_prompt": [
+     {
+      "prompt": 0,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 1,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 2,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 3,
+      "a_len": 64,
+      "b_len": 64,
+      "first_divergence": null
+     },
+     {
+      "prompt": 4,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 5,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 6,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 7,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 8,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 9,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 10,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 11,
+      "a_len": 61,
+      "b_len": 61,
+      "first_divergence": null
+     },
+     {
+      "prompt": 12,
+      "a_len": 41,
+      "b_len": 41,
+      "first_divergence": null
+     },
+     {
+      "prompt": 13,
+      "a_len": 41,
+      "b_len": 41,
+      "first_divergence": null
+     },
+     {
+      "prompt": 14,
+      "a_len": 41,
+      "b_len": 41,
+      "first_divergence": null
+     },
+     {
+      "prompt": 15,
+      "a_len": 41,
+      "b_len": 41,
+      "first_divergence": null
+     }
+    ],
+    "tokens_compared": 908,
+    "tokens_before_first_divergence": 908
+   },
+   "test_seeded_sampling_reproduces_under_cuda_graphs": {
+    "sequences": 32,
+    "identical_at_b4": 13,
+    "first_divergence_at_b4": [
+     9,
+     0,
+     null,
+     7,
+     15,
+     null,
+     null,
+     null,
+     17,
+     0,
+     38,
+     19,
+     5,
+     null,
+     null,
+     null,
+     0,
+     11,
+     null,
+     0,
+     null,
+     null,
+     null,
+     14,
+     null,
+     17,
+     17,
+     null,
+     21,
+     2,
+     31,
+     0
+    ]
+   },
+   "test_k0_softmax": {
+    "max_abs": 7.450580596923828e-09,
+    "mean_abs": 1.4499838829618028e-10,
+    "max_abs_over_max_ref": 9.177225064102916e-08,
+    "dtype": "float32",
+    "atol": 1e-05
+   },
+   "test_k1_flash_decode": {
+    "max_abs": 6.705522537231445e-08,
+    "mean_abs": 1.6894773580133915e-08,
+    "max_abs_over_max_ref": 2.629719382060358e-07,
+    "dtype": "float32",
+    "atol": 0.001
+   },
+   "test_k2_paged_decode": {
+    "max_abs": 7.450580596923828e-08,
+    "mean_abs": 1.648004399612546e-08,
+    "max_abs_over_max_ref": 2.921910424511509e-07,
+    "dtype": "float32",
+    "atol": 0.001
+   },
+   "test_k3_batched_gqa_fp32": {
+    "max_abs": 3.5762786865234375e-07,
+    "mean_abs": 3.176700147378142e-08,
+    "max_abs_over_max_ref": 3.6938929975239835e-07,
+    "dtype": "float32",
+    "atol": 0.001
+   },
+   "test_k3_bf16_vs_fp32_reference": {
+    "kernel": {
+     "max_abs": 0.007367372512817383,
+     "mean_abs": 0.00021603854838758707,
+     "max_abs_over_max_ref": 0.002104963575090681
+    },
+    "sdpa_bf16": {
+     "max_abs": 0.008257627487182617,
+     "mean_abs": 0.0002819052606355399,
+     "max_abs_over_max_ref": 0.0023593221391950336
+    },
+    "kernel_max_elementwise_rel": 0.0038724797777831554,
+    "kernel_max_abs_by_seq_len": {
+     "1": 0.0,
+     "2": 0.007367372512817383,
+     "15": 0.0034418106079101562,
+     "16": 0.0035306215286254883,
+     "17": 0.0037654638290405273,
+     "31": 0.003325819969177246,
+     "64": 0.0017189979553222656,
+     "100": 0.001930832862854004,
+     "255": 0.0008861422538757324,
+     "256": 0.0008852481842041016,
+     "257": 0.0009659528732299805,
+     "511": 0.0007962584495544434,
+     "1000": 0.0009690821170806885,
+     "1024": 0.0004325658082962036,
+     "1500": 0.0004459470510482788,
+     "2048": 0.0002397671341896057
+    },
+    "output_dtype": "torch.bfloat16",
+    "shape": {
+     "R": 16,
+     "n_q_heads": 12,
+     "n_kv_heads": 2,
+     "head_dim": 128
+    }
+   },
+   "test_k3_bf16_tolerance_catches_a_wrong_block": {
+    "max_elementwise_rel_with_wrong_block": 110.8445053100586
+   }
+  }
+ },
+ "pytest_output_tail": "============================= test session starts ==============================\nplatform linux -- Python 3.11.12, pytest-9.2.0, pluggy-1.7.0\nrootdir: /root/mini_vllm\nconfigfile: pyproject.toml\ntestpaths: tests\nplugins: anyio-4.16.0\ncollected 126 items / 106 deselected / 20 selected\n\ntests/test_grpo_gpu.py ..                                                [ 10%]\ntests/test_kernel_engine.py ............                                 [ 70%]\ntests/test_kernels.py ......                                             [100%]\n\n==================================== PASSES ====================================\n________________________ test_sync_reaches_cuda_graphs _________________________\n---------------------------- Captured stderr setup -----------------------------\nWarning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.\n\nLoading weights:   0%|          | 0/338 [00:00<?, ?it/s]\nLoading weights:   7%|\u258b         | 23/338 [00:00<00:01, 198.32it/s]\nLoading weights:  22%|\u2588\u2588\u258f       | 76/338 [00:00<00:00, 380.64it/s]\nLoading weights:  34%|\u2588\u2588\u2588\u258d      | 116/338 [00:00<00:00, 353.70it/s]\nLoading weights:  45%|\u2588\u2588\u2588\u2588\u258c     | 153/338 [00:00<00:00, 292.81it/s]\nLoading weights:  59%|\u2588\u2588\u2588\u2588\u2588\u2589    | 200/338 [00:00<00:00, 345.42it/s]\nLoading weights:  70%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588   | 237/338 [00:00<00:00, 301.22it/s]\nLoading weights:  81%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588  | 274/338 [00:00<00:00, 302.46it/s]\nLoading weights:  94%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d| 318/338 [00:00<00:00, 327.82it/s]\nLoading weights: 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 338/338 [00:00<00:00, 338.62it/s]\n------------------------------ Captured log setup ------------------------------\nWARNING  huggingface_hub.utils._http:_http.py:993 Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.\n_________________________ test_t2a_single_decode_step __________________________\n----------------------------- Captured stdout call -----------------------------\nT2a: next-token match=True | max logit abs err 1.562e-01\nT2a OK \u2014 custom kernel decode step matches the model.\n___________________________ test_decode_logits_vs_hf ___________________________\n---------------------------- Captured stderr setup -----------------------------\n\nLoading weights:   0%|          | 0/338 [00:00<?, ?it/s]\nLoading weights:   0%|          | 1/338 [00:00<01:39,  3.38it/s]\nLoading weights:  54%|\u2588\u2588\u2588\u2588\u2588\u258d    | 183/338 [00:00<00:00, 591.18it/s]\nLoading weights:  85%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258c | 288/338 [00:00<00:00, 595.94it/s]\nLoading weights: 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 338/338 [00:00<00:00, 515.66it/s]\n=========================== short test summary info ============================\nPASSED tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs\nPASSED tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync\nPASSED tests/test_kernel_engine.py::test_t2a_single_decode_step\nPASSED tests/test_kernel_engine.py::test_decode_logits_vs_hf\nPASSED tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler\nPASSED tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager\nPASSED tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]\nPASSED tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]\nPASSED tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks\nPASSED tests/test_kernel_engine.py::test_batched_prefill_matches_serial\nPASSED tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial\nPASSED tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count\nPASSED tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests\nPASSED tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs\nPASSED tests/test_kernels.py::test_k0_softmax\nPASSED tests/test_kernels.py::test_k1_flash_decode\nPASSED tests/test_kernels.py::test_k2_paged_decode\nPASSED tests/test_kernels.py::test_k3_batched_gqa_fp32\nPASSED tests/test_kernels.py::test_k3_bf16_vs_fp32_reference\nPASSED tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block\n================ 20 passed, 106 deselected in 114.20s (0:01:54) ================\n",
+ "local_wall_s": 125.17948079109192
+}

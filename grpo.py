@@ -22,8 +22,12 @@ TARGETS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_att
 
 
 class LoRA:
-    def __init__(self, model, rank=32, alpha=32, seed=0):
+    def __init__(self, model, *, engine, rank=32, alpha=32, seed=0):
+        """engine: the PagedKernelEngine that samples with these weights; every in-place weight
+        write refuses while it has requests in flight. Required, so a caller can't drop it by
+        accident: pass None only when no engine shares the weights."""
         self.scale = alpha / rank
+        self.engine = engine
         model.requires_grad_(False)   # only A and B train; base weights change only through sync()
         self.mods =[layer.get_submodule(t) for layer in model.model.layers for t in TARGETS]
         dev = self.mods[0].weight.device
@@ -39,14 +43,23 @@ class LoRA:
     def params(self):
         return self.A + self.B
 
+    def _require_idle_engine(self):
+        # A sequence in flight would continue on K/V computed with the old weights.
+        e = self.engine
+        if e is not None and (e.waiting or e.running):
+            raise RuntimeError(f"weight write with {len(e.waiting)} waiting and {len(e.running)} running "
+                               "requests in flight; finish them (engine.run()) first")
+
     @torch.no_grad()
     def sync(self):
+        self._require_idle_engine()
         for m, w0, a, b in zip(self.mods, self.W0, self.A, self.B):
             m.weight.copy_((w0.float() + self.scale * (b @ a)).to(m.weight.dtype))
 
     @torch.no_grad()
     def restore(self):
         """Put the base weights back (the model is a module global shared with the engine)."""
+        self._require_idle_engine()
         for m, w0 in zip(self.mods, self.W0):
             m.weight.copy_(w0)
 
@@ -72,6 +85,7 @@ class LoRA:
 
     @torch.no_grad()
     def load(self, state):
+        self._require_idle_engine()   # before touching A and B, so a refused load changes nothing
         for p, s in zip(self.A + self.B, state["A"] + state["B"]):
             p.copy_(s)
         self.sync()
@@ -83,11 +97,11 @@ def group_advantages(rewards):
     return (rewards - rewards.mean(1, keepdim=True)) / (rewards.std(1, keepdim=True, unbiased=False) + 1e-4)
 
 
-def token_logprobs(model, seqs, temperature=1.0):
+def token_logits(model, seqs, temperature=1.0):
     """seqs: list of (prompt_ids, output_ids). One forward over prompt+output, right-padded;
-    returns fp32 log_softmax(logits / T) at each output token, concatenated in seqs order.
-    The vocab projection runs only at output positions, so full-vocab logits exist for this
-    micro-batch's output tokens alone."""
+    returns (fp32 logits / T at each position whose next token is an output token [tokens, vocab],
+    the output tokens [tokens]), concatenated in seqs order. The vocab projection runs only at
+    output positions, so full-vocab logits exist for this micro-batch's output tokens alone."""
     dev = next(model.parameters()).device
     L = max(len(p) + len(o) for p, o in seqs)
     ids = torch.zeros(len(seqs), L, dtype=torch.long)
@@ -100,7 +114,12 @@ def token_logprobs(model, seqs, temperature=1.0):
     ids, mask, pred = ids.to(dev), mask.to(dev), pred.to(dev)
     h = model.model(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
     logits = model.lm_head(h[pred]).float() / temperature
-    targets = torch.cat([torch.tensor(o) for _, o in seqs]).to(dev)
+    return logits, torch.cat([torch.tensor(o) for _, o in seqs]).to(dev)
+
+
+def token_logprobs(model, seqs, temperature=1.0):
+    """fp32 log_softmax(logits / T) at each output token of seqs, concatenated (see token_logits)."""
+    logits, targets = token_logits(model, seqs, temperature)
     # fused: autograd keeps the fp32 logits only, not a second [tokens, vocab] log_softmax
     return -torch.nn.functional.cross_entropy(logits, targets, reduction="none")
 
@@ -154,9 +173,16 @@ def train_step(model, lora, opt, samples, temperature=1.0, clip=0.2, max_tokens=
     grad_norm = torch.nn.utils.clip_grad_norm_(lora.params(), max_grad_norm).item()
     opt.step()
     opt.zero_grad(set_to_none=True)
+    # synchronize around it: sync() only queues GPU work, so without this it times the launches
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    t = time.perf_counter()
     lora.sync()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    sync_s = time.perf_counter() - t
     d = torch.cat(deltas)
-    stats.update(loss=loss_sum, grad_norm=grad_norm, tokens=total, clip_frac=clipped / total,
+    stats.update(sync_s=sync_s, loss=loss_sum, grad_norm=grad_norm, tokens=total, clip_frac=clipped / total,
                  mismatch_mean_abs=d.abs().mean().item(), mismatch_max_abs=d.abs().max().item(),
                  ratio_min=d.exp().min().item(), ratio_max=d.exp().max().item())
     return stats

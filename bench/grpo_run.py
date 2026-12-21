@@ -40,18 +40,13 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
     config.update(longest_prompt=longest, num_blocks=num_blocks)
 
     model = E.model
-    lora = grpo.LoRA(model, rank=rank, alpha=alpha, seed=seed)
+    # built before the LoRA: every weight write, including a resume's load(), checks it is idle
+    engine = PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks)
+    lora = grpo.LoRA(model, rank=rank, alpha=alpha, seed=seed, engine=engine)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     opt = torch.optim.AdamW(lora.params(), lr=lr, weight_decay=0.0)
     log, evals, start, loop_s = [], [], 0, 0.0
     path = _ckpt_path(ckpt_dir)
-    if path and os.path.exists(path):
-        st = torch.load(path, weights_only=False)
-        lora.load(st["lora"])
-        opt.load_state_dict(st["opt"])
-        log, evals, start, loop_s = st["log"], st["evals"], st["step"], st["loop_s"]
-    engine = PagedKernelEngine(max_batch_size=B, num_blocks=num_blocks)
-    t_start = time.perf_counter() - loop_s   # time this run has spent in the loop, across containers
 
     def evaluate(step):
         t = time.perf_counter()
@@ -64,6 +59,13 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
               f"format {ev['format_rate']:.3f}", flush=True)
 
     try:
+        # inside the try: load() merges into the shared model, and the finally puts it back
+        if path and os.path.exists(path):
+            st = torch.load(path, weights_only=False)
+            lora.load(st["lora"])
+            opt.load_state_dict(st["opt"])
+            log, evals, start, loop_s = st["log"], st["evals"], st["step"], st["loop_s"]
+        t_start = time.perf_counter() - loop_s   # time this run has spent in the loop, across containers
         for step in range(start, steps + 1):
             if (step % eval_every == 0 or step == steps) and not any(e["step"] == step for e in evals):
                 evaluate(step)
@@ -101,6 +103,11 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
                 if commit:
                     commit()
     finally:
+        # On an error the engine still holds that rollout's requests. It is abandoned with the
+        # error, so drop them; then put the shared model's base weights back for whatever runs
+        # next in this process. The original exception propagates.
+        engine.waiting.clear()
+        engine.running.clear()
         lora.restore()
     # loop_s spans every container that worked on this run; resumed_from > 0 means this
     # container picked up a checkpoint, so its own container time undercounts the run

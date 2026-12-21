@@ -96,26 +96,12 @@ def generate(prompt: str, max_new_tokens: int = 64):
 
 @torch.no_grad()
 def static_batch_generate(prompts: list[str], max_new_tokens: int = 64):
-    # we are left padding the batch because then the rightmost tokens (the most important tokens)
-    # of each sequence will align
-    tok.padding_side = "left"
-    if tok.pad_token is None:
-        tok.pad_token = tok.eos_token
-
-    # apply chat template as STERINGS
-    texts = [
-        tok.apply_chat_template(
-            [{"role": "user", "content": p}],
-            add_generation_prompt=True,
-            tokenize=False,
-        )
-        for p in prompts
-    ]
-
-    # tokenize all the texts with padding=True (determined left padding)
-    enc = tok(texts, return_tensors="pt", padding=True)
-    input_ids = enc["input_ids"].to(DEVICE) # padded token ids, on device
-    attention_mask = enc["attention_mask"].to(DEVICE) # 1 = real token, 0 = pad
+    # Left-pad by hand (left_padded_batch) so every row's last real token sits in the last
+    # column. Setting tok.padding_side would change the module-global tokenizer the engines,
+    # the trainer and gsm8k.py share.
+    ids = [tok(tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True,
+                                       tokenize=False))["input_ids"] for p in prompts]
+    input_ids, attention_mask, _ = left_padded_batch(ids)
     B = input_ids.shape[0] # this is the batch size
 
     t0 = time.perf_counter()

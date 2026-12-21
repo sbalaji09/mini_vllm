@@ -24,6 +24,9 @@ def test_fp32_trainer_matches_engine(result, measure):
         assert s["n"] == result["tokens"]["output_tokens"] > 0
         assert s["max_abs"] < FP32_MAX_ABS
         assert s["frac_ratio_outside_clip"] == 0
+        # measured 0 of 32 in fp32; misaligned engine ranks would flip almost every token
+        assert s["rank_flips"]["n"] == result["tokens"]["output_tokens"]
+        assert s["rank_flips"]["rank_differs"] < 0.05 and s["rank_flips"]["top1_differs"] < 0.05
 
 
 def test_buckets_cover_every_token(result):
@@ -42,3 +45,28 @@ def test_batch_composition_compares_same_seeds(result):
 def test_result_is_json_serializable(result):
     import json
     json.dumps(result)
+
+
+def test_ranks_from_logits_counts_strictly_greater_and_ties_share_a_rank():
+    from logprob_mismatch import ranks_from_logits
+    logits = torch.tensor([[1.0, 3.0, 3.0, 0.5], [2.0, 1.0, 0.0, -1.0]])
+    rank, top = ranks_from_logits(logits, torch.tensor([2, 3]))
+    assert rank.tolist() == [0, 3]          # tied for the top; last of four
+    assert top.tolist() == [1, 0]           # argmax takes the first of tied maxima
+
+
+def test_rank_flip_stats_on_known_flips():
+    """Ten sampled tokens: ranks differ at 3 of them, the argmax differs at 2, and at 1 of those
+    the sampled token was the engine's argmax but not the trainer's."""
+    from logprob_mismatch import rank_flip_stats
+    tokens = torch.arange(10)
+    engine_top = tokens.clone()
+    engine_top[5:] = 99                     # tokens 0-4 were the engine's argmax
+    trainer_top = engine_top.clone()
+    trainer_top[[0, 7]] = 42                # top-1 differs at 2 tokens; token 0 was the engine's top only
+    engine_rank = torch.zeros(10, dtype=torch.long)
+    engine_rank[5:] = 3
+    trainer_rank = engine_rank.clone()
+    trainer_rank[[0, 6, 7]] += 1            # rank differs at 3 tokens
+    s = rank_flip_stats(engine_rank, engine_top, trainer_rank, trainer_top, tokens)
+    assert s == {"n": 10, "rank_differs": 0.3, "top1_differs": 0.2, "sampled_engine_top1_not_trainer_top1": 0.1}
