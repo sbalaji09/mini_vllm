@@ -403,7 +403,7 @@ Two vLLM configurations. **Shipped** uses its defaults except max_num_seqs. On t
 resolves to chunked prefill with 8,192 tokens per step, prefix caching with 64-token blocks,
 torch.compile with full and piecewise CUDA graphs, and a 9,824-block pool at B=32 (628,736
 tokens; 9,696 blocks at B=128). Its memory fraction shows as `null` in the settings below,
-which means vLLM chose its own. What it actually took is that pool, and 22.4 to 22.8 GB in
+which means vLLM chose its own. What it actually took is that pool, and 22.4 to 23.1 GB in
 use on the device after each pass.
 **Matched** turns prefix caching off, uses 16-token blocks, caps the pool to my engine's block
 count with `num_gpu_blocks_override` (2,248 blocks at B=32, 8,968 at B=128; the prefill-only
@@ -440,19 +440,19 @@ per-token prefill costs are computed in the full results below.
 - **Prefill, about 46% of the gap at B=32 and 65% at B=128.** Inside the run my engine
   spends 22.8 s (B=32) and 21.0 s (B=128) admitting and prefilling. vLLM's prefill-only pass
   takes 7.2 s and 7.0 s. Almost all of the difference is padding. Per token actually run
-  through the model, my prefill costs a steady 76 to 80 µs in every pass, against vLLM's 63
+  through the model, my prefill costs a steady 76 to 80 µs in every pass, against vLLM shipped's 63
   to 66 µs per real token. But my batched prefill left-pads each forward to its longest
   prompt, so inside the run it processes 2.56× the real tokens at B=32 and 2.44× at B=128
   (replaying its admission rule over the requests each step admitted). The prefill-only pass
   at B=128 pads less (1.63×) because it sorts 128 prompts at once into even-length forwards.
-  Mid-run, slots free up a few at a time, and about 6 mixed-length prompts share each
+  Mid-run, slots free up a few at a time, and about 5 mixed-length prompts share each
   forward. vLLM concatenates prompts without padding and hands FlashAttention the sequence
   boundaries. The fixed cost per forward is small: at B=32 the run issues 152 more forwards
-  than the prefill-only pass on the same padded tokens and spends 1.1 s more, about 7 ms
-  each. My prefill also stalls decode. While it admits, the running rows wait, which is why
+  than the prefill-only pass on the same padded tokens and spends 1.2 s more (mean of 3 reps),
+  about 8 ms each. My prefill also stalls decode. While it admits, the running rows wait, which is why
   my TPOT (28.0 ms at B=32) sits above my decode step (21.4 ms). vLLM's chunked prefill puts
   prompt chunks into the same step as the decode tokens, so nothing waits.
-- **Decode, about 54% at B=32 and 35% at B=128.** My decode step costs about 1.4× vLLM's.
+- **Decode, about 54% at B=32 and 35% at B=128.** My decode step costs about 1.4× vLLM's at B=32 and 1.5× at B=128.
   It already replays from a CUDA graph. The Dec 18 profile below (B=32) measured 19.6 ms of
   GPU kernels in the eager step, and the graphed step took 21.7 ms. So most of what is left
   is GPU work, not Python. vLLM does the same math in fewer, larger kernels: torch.compile
@@ -488,7 +488,8 @@ with torch.compile comes next.
   answers stop well short of the cap. vLLM instead admits optimistically and preempts.
   `paged_engine.py` still has the old behavior: it leaks the partial blocks or silently drops
   K/V. Benchmarks size the pool so exhaustion cannot happen and assert that no block leaks.
-- Only `<|im_end|>` stops generation (the model also emits `<|endoftext|>`), and
+- In `engine.py`, `scheduler.py` and `paged_engine.py`, only `<|im_end|>` stops generation
+  (the model also emits `<|endoftext|>`; the kernel engine stops on both), and
   `max_new_tokens=1` yields 2 tokens in `scheduler.py` and `paged_engine.py`.
 - In bf16 the kernel engine and `scheduler.py` produce different greedy text for some prompts.
   On 24 prompts, 16 were identical and every divergence happened at a bf16 tie: the two tokens'
