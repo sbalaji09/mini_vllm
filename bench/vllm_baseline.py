@@ -55,8 +55,9 @@ def _stats_delta(before, after):
 
 
 def _device_mem_mb():
-    # The model runs in vLLM's engine-core process, so the driver's view of the device is the
-    # only memory number this process can read. vLLM preallocates its KV pool, so it is flat.
+    # The model runs in vLLM's engine-core process, so the driver's view of the whole device,
+    # read after a pass, is the only memory number this process can read. Not comparable to the
+    # engine's torch.cuda.max_memory_allocated().
     import pynvml
     pynvml.nvmlInit()
     return pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByIndex(0)).used / 1e6
@@ -107,7 +108,7 @@ async def _run_config(name, B, specs, ids):
                 "enable_prefix_caching": cc.cache_config.enable_prefix_caching,
                 "block_size": cc.cache_config.block_size,
                 "num_gpu_blocks": cc.cache_config.num_gpu_blocks,
-                "gpu_memory_utilization": cc.cache_config.gpu_memory_utilization,
+                "gpu_memory_utilization": cc.cache_config.resolved_gpu_memory_utilization,
                 "cudagraph_mode": str(cc.compilation_config.cudagraph_mode),
                 "compilation_mode": str(cc.compilation_config.mode),
                 "max_model_len": cc.model_config.max_model_len}
