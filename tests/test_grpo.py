@@ -128,6 +128,7 @@ def test_train_step_moves_logprobs_toward_the_advantage():
     samples = [{"prompt_ids": prompt, "output_ids": o, "logprobs": lp, "adv": a}
                for o, lp, a in zip(outs, old, (1.0, -1.0))]
     stats = grpo.train_step(model, lora, opt, samples)
+    assert stats["sync_s"] > 0
     with torch.no_grad():
         after = [grpo.token_logprobs(model, [(prompt, o)]).sum().item() for o in outs]
     assert after[0] > before[0] and after[1] < before[1]

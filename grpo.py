@@ -172,9 +172,16 @@ def train_step(model, lora, opt, samples, temperature=1.0, clip=0.2, max_tokens=
     grad_norm = torch.nn.utils.clip_grad_norm_(lora.params(), max_grad_norm).item()
     opt.step()
     opt.zero_grad(set_to_none=True)
+    # synchronize around it: sync() only queues GPU work, so without this it times the launches
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    t = time.perf_counter()
     lora.sync()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    sync_s = time.perf_counter() - t
     d = torch.cat(deltas)
-    stats.update(loss=loss_sum, grad_norm=grad_norm, tokens=total, clip_frac=clipped / total,
+    stats.update(sync_s=sync_s, loss=loss_sum, grad_norm=grad_norm, tokens=total, clip_frac=clipped / total,
                  mismatch_mean_abs=d.abs().mean().item(), mismatch_max_abs=d.abs().max().item(),
                  ratio_min=d.exp().min().item(), ratio_max=d.exp().max().item())
     return stats

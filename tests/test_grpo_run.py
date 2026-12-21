@@ -6,7 +6,7 @@ import torch
 
 pytestmark = pytest.mark.skipif(torch.cuda.is_available(), reason="CPU test; the GPU run is `--job grpo`")
 
-TIMING = {"rollout_s", "train_s", "peak_gpu_mb", "eval_s"}
+TIMING = {"rollout_s", "train_s", "sync_s", "peak_gpu_mb", "eval_s"}
 SIZES = dict(n_prompts=2, group=4, cap=8, eval_every=1, eval_n=2, B=8, max_tokens=1024, lr=1e-4)
 
 
@@ -30,6 +30,7 @@ def test_resume_matches_an_uninterrupted_run(tmp_path, monkeypatch):
     again = grpo_run.run(steps=3, ckpt_dir=str(tmp_path), **SIZES)
 
     assert all(s.get("trained_samples") for s in whole["log"]), "a step trained nothing; the test exercised less"
+    assert all(s["sync_s"] > 0 for s in whole["log"])
     assert whole["resumed_from"] == 0 and resumed["resumed_from"] == 1 and again["resumed_from"] == 3
     assert _strip(resumed["log"]) == _strip(whole["log"])
     assert _strip(resumed["evals"]) == _strip(whole["evals"])
