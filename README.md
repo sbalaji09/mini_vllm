@@ -25,7 +25,7 @@ triton 3.7.0, transformers 5.10.2.
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× static**, P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
-| Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1) | Mean \|Δ\| 0.0126 nats vs a bf16 trainer, 0.0115 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.25% of tokens | [mismatch](bench/results/bench_mismatch_20261218T235435Z.json) |
+| Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1) | Mean \|Δ\| 0.0128 nats vs a bf16 trainer, 0.0117 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.29% of tokens. The sampled token's rank differs for 1.71% of tokens and the top-1 token for 0.58% (vs the bf16 trainer) | [mismatch](bench/results/bench_mismatch_20261221T051652Z.json) |
 | GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1); not yet shown to plateau after 60 steps. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
 | The engine as the GRPO loop runs it: 64 GSM8K prompts × 8 samples sampled at T=1, B=128 | **2,900.3 ± 3.5 tok/s**, vs 3,472.9 ± 37.1 for greedy groups in the same file. A sampled decode step costs 36.1 ms vs 31.6 ms (mean of 3 reps); sampled answers are also 4.8% shorter | [rollout](bench/results/bench_rl_rollout_20261220T210309Z.json) |
 | Kernel numerics | fp32 max error ≤ 3.6e-7. bf16 within one bf16 ulp of fp32 math. Over 192 decode steps, the kernel engine's logit error vs fp32 equals HF bf16's own (max 1.09, top-1 99.48% for both) | [tests](bench/results/bench_tests_20261218T054417Z.json) |
@@ -308,9 +308,12 @@ samples diverge, so they are reproducible per configuration, not across configur
 
 **Engine vs trainer logprobs.** The trainer recomputes every sampled token's logprob with a
 teacher-forced HF forward, and the policy-gradient ratio is exp(trainer − engine). On 512
-sampled GSM8K answers (82k tokens) the two differ by a mean |Δ| of 0.0126 nats against the bf16
-trainer and 0.0115 against an fp32 one; 0.25% of tokens have a ratio outside PPO's [0.8, 1.2]
-clip range ([mismatch](bench/results/bench_mismatch_20261218T235435Z.json)). An fp32 trainer barely helps because the error is the engine's: its bf16
+sampled GSM8K answers (80k tokens) the two differ by a mean |Δ| of 0.0128 nats against the bf16
+trainer and 0.0117 against an fp32 one; 0.29% of tokens have a ratio outside PPO's [0.8, 1.2]
+clip range ([mismatch](bench/results/bench_mismatch_20261221T051652Z.json)). They rarely order tokens differently: the sampled token's rank (how many
+logits are strictly greater) differs for 1.71% of tokens, the top-1 token for 0.58%, and 0.17%
+of sampled tokens were the engine's top-1 but not the trainer's (2.02%, 0.79% and 0.24% against
+fp32, where some of the difference is bf16 ties resolving). An fp32 trainer barely helps because the error is the engine's: its bf16
 forwards run different kernels and batch shapes than the trainer's (the first token, which no
 Triton kernel touches, is as far off as decode tokens of its entropy). The first token's
 mismatch is about 3.6× a decode token's (0.046 vs 0.013 mean in [first-token](bench/results/bench_first_token_20261221T031513Z.json)), and it is not
@@ -341,6 +344,11 @@ small updates don't round away in bf16). The trainer's forward adds a term that 
 in value and carries the LoRA gradient, so it computes logprobs with the very weights the engine
 sampled with. A GPU test checks that graphed logits after a merge equal eager ones and that the
 engine's samples track the merged weights ([tests](bench/results/bench_tests_20261218T235431Z.json)).
+The merge refuses to run while the engine has requests in flight, and takes about 0.20 s per
+step against about 33 s of training ([smoke](bench/results/bench_smoke_grpo_20261221T051407Z.json)).
+During training the engine's KV pool stays allocated (6,402 blocks, 2.74 GiB, sized for 128
+sequences of 273 + 512 tokens); with it, a step peaks at 14.2 GiB median, 15.0 GiB max, of the
+L4's 22 GiB.
 Over 60 steps (64 GPU-minutes, about 49 s per step, peak 15 GB) held-out strict accuracy on 500
 fixed test problems went from 0.322 to 0.752 and lenient accuracy (last number in the answer)
 from 0.698 to 0.758 ([grpo](bench/results/bench_grpo_20261219T010259Z.json)). Most of the strict gain is the answer format: 45.6% of answers used
@@ -584,32 +592,38 @@ Source: [`bench/results/bench_rl_rollout_20261220T210309Z.json`](bench/results/b
 
 ### Engine vs trainer logprob mismatch
 
-Source: [`bench/results/bench_mismatch_20261218T235435Z.json`](bench/results/bench_mismatch_20261218T235435Z.json) · `gsm8k test + system prompt`, 64 prompts × 8 samples, B=128, max_new_tokens=256, T=1.0, top_p=1.0, 81987 output tokens, NVIDIA L4, git `0fe1784`. delta = engine logprob − teacher-forced HF logprob; ratio = exp(delta); rollout 29 s, recompute 70 s
+Source: [`bench/results/bench_mismatch_20261221T051652Z.json`](bench/results/bench_mismatch_20261221T051652Z.json) · `gsm8k test + system prompt`, 64 prompts × 8 samples, B=128, max_new_tokens=256, T=1.0, top_p=1.0, 79697 output tokens, NVIDIA L4, git `b2c1528`. delta = engine logprob − teacher-forced HF logprob; ratio = exp(delta); rollout 32 s, recompute 71 s
 
 | trainer | mean delta | mean \|delta\| | p50 | p90 | p99 | p99.9 | max | ratio p0.1% | p1% | p50% | p99% | p99.9% | ratio outside [0.8, 1.2] |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| bf16 (bfloat16) | 6.25e-04 | 1.26e-02 | 3.1e-04 | 4.5e-02 | 1.2e-01 | 2.3e-01 | 6.04e-01 | 0.8235 | 0.8972 | 1.0000 | 1.1215 | 1.2391 | 0.254% |
-| fp32 (float32) | 3.89e-04 | 1.15e-02 | 6.2e-04 | 3.8e-02 | 1.2e-01 | 2.2e-01 | 6.43e-01 | 0.8378 | 0.9129 | 1.0000 | 1.1000 | 1.2122 | 0.163% |
+| bf16 (bfloat16) | 6.15e-04 | 1.28e-02 | 3.3e-04 | 4.6e-02 | 1.2e-01 | 2.4e-01 | 7.86e-01 | 0.8199 | 0.8969 | 1.0000 | 1.1226 | 1.2466 | 0.287% |
+| fp32 (float32) | 4.42e-04 | 1.17e-02 | 6.4e-04 | 3.8e-02 | 1.2e-01 | 2.3e-01 | 7.44e-01 | 0.8305 | 0.9116 | 1.0000 | 1.1027 | 1.2249 | 0.186% |
 
 | trainer | slice | tokens | mean \|delta\| | p99 \|delta\| |
 |---|---|---|---|---|
-| bf16 | 0-31 | 16262 | 1.77e-02 | 1.47e-01 |
-| bf16 | 32-127 | 40698 | 1.17e-02 | 1.23e-01 |
-| bf16 | 128+ | 25027 | 1.06e-02 | 1.21e-01 |
-| bf16 | prefill (position 0) | 512 | 4.78e-02 | 1.99e-01 |
-| bf16 | decode | 81475 | 1.23e-02 | 1.23e-01 |
-| fp32 | 0-31 | 16262 | 1.78e-02 | 1.54e-01 |
-| fp32 | 32-127 | 40698 | 1.03e-02 | 1.11e-01 |
-| fp32 | 128+ | 25027 | 9.24e-03 | 1.03e-01 |
-| fp32 | prefill (position 0) | 512 | 6.60e-02 | 2.74e-01 |
-| fp32 | decode | 81475 | 1.11e-02 | 1.15e-01 |
+| bf16 | 0-31 | 16188 | 1.75e-02 | 1.41e-01 |
+| bf16 | 32-127 | 39571 | 1.23e-02 | 1.24e-01 |
+| bf16 | 128+ | 23938 | 1.05e-02 | 1.21e-01 |
+| bf16 | prefill (position 0) | 512 | 4.58e-02 | 1.67e-01 |
+| bf16 | decode | 79185 | 1.26e-02 | 1.24e-01 |
+| fp32 | 0-31 | 16188 | 1.78e-02 | 1.56e-01 |
+| fp32 | 32-127 | 39571 | 1.07e-02 | 1.13e-01 |
+| fp32 | 128+ | 23938 | 9.22e-03 | 1.05e-01 |
+| fp32 | prefill (position 0) | 512 | 6.96e-02 | 2.43e-01 |
+| fp32 | decode | 79185 | 1.13e-02 | 1.18e-01 |
 
 | trainer | per-sequence summed delta: mean | mean \|sum\| | p50 \|sum\| | p90 | p99 | max \|sum\| |
 |---|---|---|---|---|---|---|
-| bf16 | 1.00e-01 | 3.22e-01 | 2.7e-01 | 7.0e-01 | 1.1e+00 | 1.61e+00 |
-| fp32 | 6.24e-02 | 2.73e-01 | 2.2e-01 | 5.8e-01 | 1.0e+00 | 1.66e+00 |
+| bf16 | 9.57e-02 | 3.13e-01 | 2.4e-01 | 6.8e-01 | 1.2e+00 | 1.74e+00 |
+| fp32 | 6.88e-02 | 2.79e-01 | 2.3e-01 | 6.0e-01 | 9.5e-01 | 1.25e+00 |
 
-**Batch composition**: the same 16 seeded sequences at B=128 and B=8. 3/16 produce identical tokens; the rest first diverge at positions [0, 0, 0, 9, 14, 26, 29, 35, 36, 40, 43, 48, 125]. Over the 636/2026 tokens before each divergence, engine logprobs differ by mean 1.24e-02, p99 1.24e-01, max 2.39e-01.
+| trainer | sampled token's rank differs | top-1 differs | sampled token was the engine's top-1, not the trainer's |
+|---|---|---|---|
+| bf16 | 1.71% | 0.58% | 0.17% |
+| fp32 | 2.02% | 0.79% | 0.24% |
+Rank = how many logits are strictly greater; bf16 logits tie often, so against the fp32 trainer some rank differences are ties resolving.
+
+**Batch composition**: the same 16 seeded sequences at B=128 and B=8. 3/16 produce identical tokens; the rest first diverge at positions [0, 1, 2, 4, 13, 16, 18, 32, 41, 42, 48, 77, 96]. Over the 665/1758 tokens before each divergence, engine logprobs differ by mean 1.26e-02, p99 1.22e-01, max 2.40e-01.
 
 ### First-token mismatch: where it comes from
 
@@ -698,34 +712,34 @@ Source: [`bench/results/bench_microbench_20261218T010752Z.json`](bench/results/b
 
 ### GPU tests
 
-Source: [`bench/results/bench_tests_20261220T211539Z.json`](bench/results/bench_tests_20261220T211539Z.json)
+Source: [`bench/results/bench_tests_20261221T051336Z.json`](bench/results/bench_tests_20261221T051336Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | passed | 5.176 |
-| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.496 |
-| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.287 |
+| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | passed | 5.165 |
+| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.507 |
+| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.291 |
 | `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.002 |
-| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.708 |
-| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 13.046 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.808 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.705 |
-| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.447 |
-| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.454 |
-| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.236 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.564 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.979 |
-| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | passed | 10.905 |
-| `tests/test_kernels.py::test_k0_softmax` | passed | 0.131 |
-| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.348 |
-| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.256 |
-| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.258 |
-| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.02 |
-| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.009 |
+| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.176 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.478 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.743 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.681 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.239 |
+| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.441 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.197 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.574 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.957 |
+| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | passed | 10.769 |
+| `tests/test_kernels.py::test_k0_softmax` | passed | 0.14 |
+| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.37 |
+| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.24 |
+| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.243 |
+| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.018 |
+| `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.008 |
 
 ### Numerical checks (GPU)
 
-Source: [`bench/results/bench_tests_20261220T211539Z.json`](bench/results/bench_tests_20261220T211539Z.json)
+Source: [`bench/results/bench_tests_20261221T051336Z.json`](bench/results/bench_tests_20261221T051336Z.json)
 
 | check | measured | tolerance |
 |---|---|---|
