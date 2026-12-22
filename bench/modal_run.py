@@ -8,6 +8,7 @@ Run the benchmark on a Modal L4 and write bench/results/<job>_<timestamp>.json l
     modal run bench/modal_run.py --job profile   # torch.profiler breakdown of paged_kernel
     modal run bench/modal_run.py --job tests     # pytest -m gpu (kernels, kernel engine)
     modal run bench/modal_run.py --job microbench  # Triton kernel vs gather+attend vs SDPA
+    modal run bench/modal_run.py --job sampler_microbench  # greedy sampler: K4 kernel vs the torch path
     modal run bench/modal_run.py --job vllm      # kernel engine vs real vLLM, same workload, B=32 and 128
     modal run bench/modal_run.py --job mismatch  # engine vs teacher-forced HF logprobs (GRPO ratio bias)
 
@@ -144,6 +145,9 @@ def run_job(job: str, specs: list):
     elif job == "microbench":
         import kernel_microbench
         payload = {"microbench": kernel_microbench.run()}
+    elif job in ("sampler_microbench", "smoke_sampler_microbench"):
+        import sampler_microbench
+        payload = {"sampler_microbench": sampler_microbench.run()}
     elif job == "tests":
         import json, subprocess
         proc = subprocess.run(["python", "-m", "pytest", "-m", "gpu", "-rA", "-p", "no:cacheprovider"],
@@ -181,7 +185,8 @@ def merge_vllm(out, v):
 def main(job: str = "smoke"):
     from results_io import git_info, write_result
     git = git_info()
-    if job not in JOBS and job not in ("profile", "microbench", "tests"):
+    if job not in JOBS and job not in ("profile", "microbench", "tests", "sampler_microbench",
+                                       "smoke_sampler_microbench"):
         raise SystemExit(f"unknown job {job!r}")
     if not job.startswith("smoke") and git["dirty"]:
         raise SystemExit(f"refusing a non-smoke run from a dirty tree: {git['dirty_files']}")

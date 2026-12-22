@@ -115,7 +115,9 @@ Flat modules at the repo root (no package, no HTTP API yet):
 - Phases 0, 1, 2 and the Triton kernel work (decode attention through a paged pool,
   wired into paged_kernel_engine.py) are built. Engines are driven from Python (submit()/run()); there is no HTTP/OpenAI API.
   paged_kernel_engine.py samples (temperature, top-p, per-request seed) and returns per-token
-  fp32 logprobs; the other engines are greedy-only.
+  fp32 logprobs; the other engines are greedy-only. Greedy rows' argmax and logprob come from
+  one Triton pass (K4, paged_attention.argmax_logprob); sampled rows still build their full
+  tempered distribution for the CDF.
 - Phase 0 of the RL plan (reproducibility) is done: every README number is regenerated
   by `python bench/report.py` from a committed JSON in bench/results/ (git SHA, GPU,
   versions, config, raw per-request records). Re-run a benchmark with

@@ -1,0 +1,102 @@
+{
+ "name": "bench_sampler_microbench",
+ "written_utc": "20261222T203632Z",
+ "git": {
+  "sha": "9af55769ef9043a9bc8640f18e9f82f15892825b",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "sampler_microbench",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6",
+  "vllm": null
+ },
+ "container_s": 8.878691911697388,
+ "sampler_microbench": {
+  "config": {
+   "vocab": 151936,
+   "dtype": "bfloat16",
+   "logit_std": 4.0,
+   "seed": 0
+  },
+  "results": {
+   "1": {
+    "old_ms": {
+     "median_ms": 0.13425046000001828,
+     "min_ms": 0.13244402000001543,
+     "max_ms": 0.13440993999999762,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "kernel_ms": {
+     "median_ms": 0.04988363999999024,
+     "min_ms": 0.049828140000016674,
+     "max_ms": 0.04998229999998216,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "ids_equal": true,
+    "lp_max_abs_err": 2.384185791015625e-07,
+    "lp_mean_abs_err": 2.384185791015625e-07,
+    "lp_max_rel_err": 9.476043771883269e-08,
+    "rows_with_tied_max": 0,
+    "speedup": 2.691272328964858
+   },
+   "32": {
+    "old_ms": {
+     "median_ms": 0.17719185999997222,
+     "min_ms": 0.1757053800000108,
+     "max_ms": 0.252844560000014,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "kernel_ms": {
+     "median_ms": 0.060850720000011904,
+     "min_ms": 0.06030424000002199,
+     "max_ms": 0.06121392000000724,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "ids_equal": true,
+    "lp_max_abs_err": 4.76837158203125e-07,
+    "lp_mean_abs_err": 1.0244548320770264e-07,
+    "lp_max_rel_err": 5.178355308999016e-07,
+    "rows_with_tied_max": 1,
+    "speedup": 2.9119106561095345
+   },
+   "128": {
+    "old_ms": {
+     "median_ms": 2.2793990199999925,
+     "min_ms": 2.274070100000003,
+     "max_ms": 2.283428999999977,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "kernel_ms": {
+     "median_ms": 0.06607968000000852,
+     "min_ms": 0.06520326000000409,
+     "max_ms": 0.06706552000000698,
+     "reps": 5,
+     "iters_per_rep": 50
+    },
+    "ids_equal": true,
+    "lp_max_abs_err": 4.76837158203125e-07,
+    "lp_mean_abs_err": 1.3224780559539795e-07,
+    "lp_max_rel_err": 8.142373530972691e-07,
+    "rows_with_tied_max": 5,
+    "speedup": 34.49470427217109
+   }
+  }
+ },
+ "local_wall_s": 18.71356987953186
+}
