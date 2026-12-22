@@ -107,6 +107,17 @@ JOBS = {
              for b in (32, 128) for cap, reps in ((128, 3), (1, 1))],
     "smoke_vllm": [dict(workload="dolly15k", n=128, B=b, cap=cap, engines=("paged_kernel_graphs_bp_min4",), reps=1)
                    for b in (32, 128) for cap in (128, 1)],
+    # Continuous vs static batching on the same engine (paged_kernel_static: admit only into an
+    # empty engine), for the fixed-P99 headline.
+    # Rates straddle both capacities (smoke_p99, closed loop: static about 8.8 req/s, continuous
+    # about 11); N=300 per rate x 3 reps keeps the sweep near 53 GPU-min.
+    "p99": [dict(workload="dolly15k", n=300, B=32, cap=128,
+                 engines=("paged_kernel_static", "paged_kernel_graphs_bp_min4"), reps=3,
+                 rates=(3.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0))],
+    "smoke_p99": [dict(workload="dolly15k", n=200, B=32, cap=128,
+                       engines=("paged_kernel_static", "paged_kernel_graphs_bp_min4"), reps=1),
+                  dict(workload="dolly15k", n=100, B=32, cap=128,
+                       engines=("paged_kernel_static", "paged_kernel_graphs_bp_min4"), reps=1, rates=(6.0,))],
     "smoke_prefill": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=PREFILL_VARIANTS, reps=1)],
     "smoke": [
         dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),

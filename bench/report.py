@@ -144,6 +144,59 @@ def microbench_section(path, doc):
     return "\n".join(lines)
 
 
+# Fixed-P99 headline. Rule, set before the run: a latency budget is a multiple of the continuous
+# engine's P99 end-to-end latency at the lowest offered rate (its near-unloaded latency). The
+# headline is 3x; 2x and 5x are shown. At 2x static is near its floor at any load (waiting out one
+# batch roughly doubles latency); at 5x both policies run near capacity. TTFT budgets are fixed
+# seconds, since static's TTFT includes the wait for the running batch at any load.
+P99_LATENCY_MULTIPLES, P99_HEADLINE_MULTIPLE = (2, 3, 5), 3
+P99_TTFT_BUDGETS_S = (0.5, 1.0, 2.0)
+
+
+def _throughput_at(points, budget):
+    """points: [(rate, p99, tok/s)] by rising rate. Linear interpolation at the first crossing of
+    the budget: (tok/s, how) where how is "at", "below the lowest rate" or "above the highest"."""
+    if points[0][1] > budget:
+        return None, "never meets it"
+    for (r0, l0, t0), (r1, l1, t1) in zip(points, points[1:]):
+        if l0 <= budget < l1:
+            f = (budget - l0) / (l1 - l0)
+            return t0 + f * (t1 - t0), "at"
+    return points[-1][2], "at least"
+
+
+def p99_section(path, doc):
+    b = doc["benches"][0]
+    c, g = b["config"], group(b["runs"])
+    static, cont = "paged_kernel_static", "paged_kernel_graphs_bp_min4"
+    rates = sorted(c["rates_req_s"])
+    mean = lambda rs, f: statistics.mean(f(r["summary"]) for r in rs)
+    pts = {e: [(r, mean(g[(r, e)], lambda s: s["latency_s"]["p99"]), mean(g[(r, e)], lambda s: s["ttft_s"]["p99"]),
+                mean(g[(r, e)], lambda s: s["throughput_tok_s"])) for r in rates] for e in (static, cont)}
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · workload `{c['workload']}`, N={c['n']} per rate, Poisson, "
+             f"B={c['max_batch_size']}, max_new_tokens={c['max_new_tokens']}, {c['reps']} reps, {doc['env']['gpu']}, "
+             f"git `{doc['git']['sha'][:7]}`. Both policies run the same engine (kernel engine, CUDA graphs, batched "
+             "prefill); `paged_kernel_static` admits only into an empty engine.\n",
+             "| offered req/s | static tok/s | continuous tok/s | static P99 latency (s) | continuous P99 latency (s) | static P99 TTFT (s) | continuous P99 TTFT (s) |",
+             "|---|---|---|---|---|---|---|"]
+    for i, r in enumerate(rates):
+        S, C = g[(r, static)], g[(r, cont)]
+        f = lambda rs, k: fmt([x["summary"][k]["p99"] for x in rs], 2)
+        lines.append(f"| {r:g} | {fmt([x['summary']['throughput_tok_s'] for x in S])} | {fmt([x['summary']['throughput_tok_s'] for x in C])} | "
+                     f"{f(S, 'latency_s')} | {f(C, 'latency_s')} | {f(S, 'ttft_s')} | {f(C, 'ttft_s')} |")
+    unloaded = pts[cont][0][1]
+    lines += ["", f"Continuous P99 latency at {rates[0]:g} req/s (the budget unit): {unloaded:.2f} s.", "",
+              "| budget | static tok/s at budget | continuous tok/s at budget | continuous ÷ static |", "|---|---|---|---|"]
+    budgets = [(f"P99 latency ≤ {k}× = {k * unloaded:.2f} s" + (" (headline)" if k == P99_HEADLINE_MULTIPLE else ""), 1, k * unloaded)
+               for k in P99_LATENCY_MULTIPLES] + [(f"P99 TTFT ≤ {t:g} s", 2, t) for t in P99_TTFT_BUDGETS_S]
+    for label, col, budget in budgets:
+        (ts, hs), (tc, hc) = (_throughput_at([(p[0], p[col], p[3]) for p in pts[e]], budget) for e in (static, cont))
+        show = lambda t, h: "never meets it" if t is None else (f"≥ {t:.0f}" if h == "at least" else f"{t:.0f}")
+        ratio = "–" if ts is None or tc is None else (f"{'≥ ' if hc == 'at least' else ''}{tc / ts:.2f}×")
+        lines.append(f"| {label} | {show(ts, hs)} | {show(tc, hc)} | {ratio} |")
+    return "\n".join(lines)
+
+
 def sampler_section(path, doc):
     m = doc["sampler_microbench"]
     c = m["config"]
@@ -450,6 +503,7 @@ def main():
         ("GRPO-shaped rollout, sampled", "bench_rl_rollout", bench_table),
         ("Engine vs trainer logprob mismatch", "bench_mismatch", mismatch_section),
         ("First-token mismatch: where it comes from", "bench_first_token", first_token_section),
+        ("Continuous vs static at a fixed P99 latency (same engine)", "bench_p99", p99_section),
         ("Kernel engine vs vLLM", "bench_vllm", vllm_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
