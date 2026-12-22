@@ -416,7 +416,8 @@ def vllm_section(path, doc):
               "admission rule over the requests each step admitted):", "", *_prefill_lines(doc), "",
               "vLLM settings (requested, then as vLLM resolved them):", ""]
     for k, s in v["settings"].items():
-        lines.append(f"- `{k}`: `{json.dumps(s['args'])}` → `{json.dumps(s['resolved'])}`")
+        sampling = f", sampling `{json.dumps(s['sampling'])}`" if "sampling" in s else ", sampling: greedy, no logprobs"
+        lines.append(f"- `{k}`: `{json.dumps(s['args'])}` → `{json.dumps(s['resolved'])}`{sampling}")
     lines += ["", "Every run of both sides, including the prefill-only passes (max_new_tokens=1). Peak MB is not "
               "comparable across sides: the engine's is torch.cuda.max_memory_allocated(), vLLM's is the driver's "
               "device-wide usage after the pass (its model runs in another process).", "", bench_table(path, doc)]

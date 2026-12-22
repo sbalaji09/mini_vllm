@@ -15,6 +15,9 @@ from ab_benchmark import num_blocks_for, summarize
 
 VLLM_VERSION = "0.35.0"   # must match modal_run.py's vllm_image pin; checked at run time
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
+# The same per-token work as the kernel engine, which returns the sampled token's fp32 logprob
+# every step and never detokenizes. logprobs=0 is that: the sampled token's logprob, no top-k.
+SAMPLING = dict(temperature=0.0, logprobs=0, detokenize=False)
 
 
 def engine_args(name, B, num_blocks):
@@ -67,9 +70,9 @@ async def _pass(llm, ids, cap, tag):
     """All requests at t=0; returns harness-shaped records."""
     from vllm import SamplingParams, TokensPrompt
     from vllm.sampling_params import RequestOutputKind
-    sp = SamplingParams(temperature=0.0, max_tokens=cap, output_kind=RequestOutputKind.DELTA)
-    recs = [{"arrival": 0.0, "first": None, "finish": None, "tokens": 0, "prompt_tokens": len(p),
-             "finish_reason": None} for p in ids]
+    sp = SamplingParams(**SAMPLING, max_tokens=cap, output_kind=RequestOutputKind.DELTA)
+    recs = [{"arrival": 0.0, "first": None, "finish": None, "tokens": 0, "logprobs": 0,
+             "prompt_tokens": len(p), "finish_reason": None} for p in ids]
     t0 = time.perf_counter()
 
     async def one(i):
@@ -82,10 +85,13 @@ async def _pass(llm, ids, cap, tag):
             if n and rec["first"] is None:
                 rec["first"] = t
             rec["tokens"] += n
+            rec["logprobs"] += len(out.outputs[0].logprobs or [])
             if out.finished:
                 rec["finish"], rec["finish_reason"] = t, out.outputs[0].finish_reason
 
     await asyncio.gather(*(one(i) for i in range(len(ids))))
+    short = [i for i, r in enumerate(recs) if r["logprobs"] != r["tokens"]]
+    assert not short, f"{len(short)} requests got fewer logprobs than tokens, e.g. {recs[short[0]]}"
     return recs
 
 
@@ -131,7 +137,7 @@ async def _run_config(name, B, specs, ids):
                                 "engine_setup_s": setup_s, "vllm_stats": stats}))
     finally:
         llm.shutdown()
-    return {"args": args, "resolved": resolved}, out
+    return {"args": args, "sampling": SAMPLING, "resolved": resolved}, out
 
 
 def run(specs, ids, configs=("vllm_shipped", "vllm_matched")):
