@@ -16,14 +16,14 @@ triton 3.7.0, transformers 5.10.2.
 
 | What | Result | Source |
 |---|---|---|
-| **Continuous vs static batching on the same engine** (kernel engine, CUDA graphs, batched prefill for both; only the admission policy differs), Poisson arrivals, Dolly, B=32 | **At every offered load from 3 to 13 req/s, static's P99 latency is 1.5× to 1.9× continuous's**, and its P99 time to first token is 3.0 s or more against 0.10 to 2.8 s. **At the pre-registered P99 budget of 8.5 s (3× the unloaded P99), continuous sustains at least 1.29× static's throughput**; that budget is past static's capacity, so this is close to the capacity ratio (about 1.25×). Near static's latency floor the ratio is steep and budget-sensitive: 3.0× at 5.1 s, 1.8× at 5.7 s, 1.6× at 6.2 s. See [the section](#continuous-vs-static-at-a-fixed-p99-latency) | [p99](bench/results/bench_p99_20261222T223329Z.json) |
+| **Continuous vs static batching on the same engine** (kernel engine, CUDA graphs, batched prefill for both; only the admission policy differs), Poisson arrivals, Dolly, B=32 | **About 1.3× the throughput at the pre-registered P99 latency budget** (1.29× at 8.5 s, 3× the unloaded P99). That budget sits past both policies' steady state, so this is the capacity ratio: static keeps up to about 9 req/s and continuous to about 11 (662 vs 844 tok/s, 1.27×). **At every load both sustain (3 to 9 req/s), static's P99 latency is 1.5× to 1.8× continuous's** and its P99 time to first token is 3.0 s or more against 0.10 to 0.49 s. Near static's latency floor the ratio is steep and budget-sensitive (3.0× at 5.1 s, 1.8× at 5.7 s, 1.6× at 6.2 s). See [the section](#continuous-vs-static-at-a-fixed-p99-latency) | [p99](bench/results/bench_p99_20261222T223329Z.json) |
 | Continuous vs static batching (`scheduler.py` vs `engine.static_batch_generate`, which differ in more than policy; see the row above for the same-engine comparison), 1000 Dolly prompts, all arriving at once, B=32 | 387.6 ± 1.7 vs 298.1 ± 1.3 output tok/s, **1.30×**. P99 latency 216 s vs 277 s, 1.28× lower | [closed](bench/results/bench_closed_20261218T075054Z.json) |
 | Same comparison on the original 16-prompt workload, N=100, B=16 | 255.6 vs 158.6 tok/s, **1.61 ± 0.02×**. P99 latency 1.58× lower | [legacy](bench/results/bench_legacy_20261218T072021Z.json) |
 | Continuous vs static under Poisson arrivals, 4 rates | P99 latency 1.8× to 2.0× lower at every rate. Throughput 1.25× and 1.29× once load exceeds static's capacity | [open](bench/results/bench_open_20261218T013632Z.json) |
 | Paged vs pad-to-max KV allocation (accounting simulation, no model) | 2.0×, 3.0× and 5.4× more concurrent sequences for 50%, 30% and 10% long sequences. Utilization 46.3%, 39.3%, 16.5% becomes 96.8%, 95.5%, 92.1% | [paging](bench/results/paging_experiment_20261218T010032Z.json) |
 | Triton paged decode kernel vs the per-sequence gather it replaces (microbenchmark) | 0.159 vs 15.9 ms, **100×** (fp32). Against SDPA on an already-contiguous cache in bf16, 3.6× | [microbench](bench/results/bench_microbench_20261218T010752Z.json) |
 | Full generation through the kernel (`paged_kernel_engine.py`), same 1000 prompts | 570.1 ± 2.6 tok/s eager. 866.9 ± 4.8 tok/s with the decode step replayed from CUDA graphs. The engine started at 212.7 tok/s before its K/V writes were vectorized | [closed](bench/results/bench_closed_20261218T065144Z.json), [profile](bench/results/bench_profile_20261218T054219Z.json) |
-| Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× the old static baseline** (most of that is implementation, not scheduling: on the same engine the capacity gap is about 1.25×, at least 1.24× in the Poisson sweep, where continuous was still rising at the top rate), P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
+| Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× the old static baseline** (most of that is implementation, not scheduling: on the same engine the capacity gap is about 1.25 to 1.3×), P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | Greedy sampler in one Triton pass (K4: argmax and its logprob per row, no [rows, vocab] fp32 copy) | 2.279 → 0.066 ms at 128 rows, 0.177 → 0.061 ms at 32; argmax identical, logprob within 4.8e-7. In the vLLM comparison the B=128 decode step drops 1.8 to 2.2 ms (33.3 and 33.7 ms in the two old-sampler rounds, 31.4 ms with K4), against the 2.2 ms the microbenchmark predicts; at B=32 the gain is inside host drift | [sampler](bench/results/bench_sampler_microbench_20261222T203632Z.json), [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
 | vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **59% of vLLM's throughput at B=32, 53% at B=128.** 1,036.3 ± 1.6 vs 1,744.9 ± 21.7 tok/s (vLLM as shipped) and 1,744.4 ± 13.3 (vLLM with my KV budget, no prefix caching) at B=32. 1,930.3 ± 2.2 vs 3,670.4 ± 41.9 and 3,631.7 ± 59.3 at B=128. Both sides take the same number of steps; prefill and per-step cost make the gap: see [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
@@ -380,9 +380,9 @@ exactly the 118,128 tokens of the earlier sharing run.
 ## Continuous vs static at a fixed P99 latency
 
 The resume claim this project is built around is "N× the throughput of static batching at a fixed
-P99 latency budget". Measured on equal machinery, N is **at least 1.29× at the pre-registered
-budget**, close to the capacity ratio of about 1.25×. The larger and steadier difference is
-latency: **at every offered load I tested, static's P99 latency is 1.5× to 1.9× continuous's**
+P99 latency budget". Measured on equal machinery, N is **about 1.3× at the pre-registered
+budget**, which here is the capacity ratio. The larger and steadier difference is latency:
+**at every load both policies sustain, static's P99 latency is 1.5× to 1.8× continuous's**
 ([file](bench/results/bench_p99_20261222T223329Z.json), 49.4 GPU-minutes).
 
 **The baseline had to be fixed first.** `engine.static_batch_generate`, the static baseline
@@ -406,15 +406,22 @@ interpolated linearly.
 
 **What came out.**
 
-- **Pre-registered headline, 3× (8.5 s): at least 1.29×.** Static reaches 8.5 s only at 10 to
-  11 req/s, where it is already falling behind: over the middle of the run it completes 0.93×
-  and 0.84× of the offered rate. Continuous stays under 8.5 s at every tested rate, so its side
-  is a lower bound. At 5× both sides run out of tested rates, and the 1.24× there is just the
-  ratio at 13 req/s.
-- **At equal load the gap is steady.** Static's P99 latency is 1.52× to 1.89× continuous's at
-  every rate from 3 to 13 req/s. Its P99 time to first token is 2.99 s or more at every tested
-  rate, against 0.10 to 0.49 s for continuous up to 9 req/s. That is the cost of a request
-  arriving mid-batch and waiting for the whole batch.
+- **Where each policy stops keeping up.** The table's latency drift (mean latency of the last
+  third of arrivals over the first third) sits near 1.05 while a policy keeps up and climbs
+  once its queue grows. Static's climbs from 9 to 10 req/s (1.20, then 1.65); continuous's stays
+  flat through 11 req/s (1.10) and climbs at 12 and 13 (1.35, 1.64). So static sustains about
+  9 req/s (662 tok/s) and continuous about 11 (844 tok/s), a 1.27× capacity ratio.
+- **Pre-registered headline, 3× (8.5 s): 1.29×.** Static reaches 8.5 s between 10 and 11 req/s,
+  already past its capacity. Continuous stays under 8.5 s at every tested rate, but at 12 and
+  13 req/s it is past its own capacity too, and its P99 stays under the budget only because a
+  300-request run ends. So 1.29× is not a lower bound; with the 1.27× above and the 1.25×
+  closed-loop smoke, it says the capacity ratio is about 1.25 to 1.3×. At 5× both sides run out
+  of tested rates, and the 1.24× there is just the ratio at 13 req/s.
+- **At equal load the gap is steady.** At every rate both policies sustain (3 to 9 req/s),
+  static's P99 latency is 1.52× to 1.77× continuous's. Above that static's queue grows over the
+  run and the ratio, up to 1.89× at 13 req/s, depends on run length. Static's P99 time to first
+  token is 2.99 s or more at every tested rate, against 0.10 to 0.49 s for continuous up to
+  9 req/s. That is the cost of a request arriving mid-batch and waiting for the whole batch.
 - **Near static's floor the ratio depends almost entirely on the budget.** Static's P99 is
   already 5.0 to 5.5 s at 3 to 6 req/s, so a budget just above that admits almost no static
   load. The ratio is 3.0× at 5.1 s, 2.3× at 5.4 s, 1.8× at 5.7 s (the pre-registered 2×) and
@@ -861,18 +868,18 @@ Entropy-matched, per prompt (64 prompts; a group's samples share one prefill): t
 
 Source: [`bench/results/bench_p99_20261222T223329Z.json`](bench/results/bench_p99_20261222T223329Z.json) · workload `dolly15k`, N=300 per rate, Poisson, B=32, max_new_tokens=128, 3 reps, NVIDIA L4, git `79e7353`. Both policies run the same engine (kernel engine, CUDA graphs, batched prefill); `paged_kernel_static` admits only into an empty engine.
 
-| offered req/s | static tok/s | continuous tok/s | static P99 latency (s) | continuous P99 latency (s) | static ÷ continuous P99 latency | static P99 TTFT (s) | continuous P99 TTFT (s) | steady completions ÷ offered: static / continuous |
+| offered req/s | static tok/s | continuous tok/s | static P99 latency (s) | continuous P99 latency (s) | static ÷ continuous P99 latency | static P99 TTFT (s) | continuous P99 TTFT (s) | latency drift, last third ÷ first third: static / continuous |
 |---|---|---|---|---|---|---|---|---|
-| 3 | 242.5 ± 3.2 | 246.8 ± 3.6 | 5.02 ± 0.14 | 2.84 ± 0.09 | 1.77× | 2.99 ± 0.09 | 0.10 ± 0.00 | 1.01 / 1.01 |
-| 5 | 398.7 ± 7.2 | 404.3 ± 6.5 | 5.44 ± 0.22 | 3.34 ± 0.19 | 1.63× | 3.29 ± 0.18 | 0.12 ± 0.01 | 0.99 / 1.00 |
-| 6 | 470.0 ± 4.9 | 482.7 ± 8.6 | 5.54 ± 0.09 | 3.63 ± 0.15 | 1.52× | 3.40 ± 0.19 | 0.12 ± 0.00 | 1.00 / 0.99 |
-| 7 | 534.0 ± 16.1 | 558.7 ± 9.2 | 6.09 ± 0.09 | 3.98 ± 0.11 | 1.53× | 3.81 ± 0.08 | 0.16 ± 0.07 | 1.00 / 0.99 |
-| 8 | 605.4 ± 3.4 | 632.7 ± 7.4 | 6.42 ± 0.34 | 4.16 ± 0.11 | 1.54× | 3.99 ± 0.35 | 0.23 ± 0.18 | 0.99 / 0.97 |
-| 9 | 662.2 ± 17.1 | 707.5 ± 11.9 | 6.79 ± 0.40 | 4.38 ± 0.08 | 1.55× | 4.36 ± 0.34 | 0.49 ± 0.28 | 0.96 / 0.96 |
-| 10 | 694.5 ± 22.5 | 777.6 ± 12.7 | 7.84 ± 0.45 | 4.68 ± 0.24 | 1.67× | 5.52 ± 0.54 | 0.87 ± 0.25 | 0.93 / 0.96 |
-| 11 | 713.3 ± 5.7 | 844.1 ± 15.5 | 9.36 ± 0.54 | 5.20 ± 0.06 | 1.80× | 7.22 ± 0.47 | 1.26 ± 0.19 | 0.84 / 0.95 |
-| 12 | 727.4 ± 25.6 | 887.1 ± 21.7 | 10.68 ± 0.64 | 5.74 ± 0.40 | 1.86× | 8.78 ± 0.40 | 1.88 ± 0.49 | 0.79 / 0.94 |
-| 13 | 732.5 ± 18.3 | 908.4 ± 20.2 | 12.12 ± 0.50 | 6.43 ± 0.49 | 1.89× | 9.94 ± 0.36 | 2.79 ± 0.45 | 0.72 / 0.89 |
+| 3 | 242.5 ± 3.2 | 246.8 ± 3.6 | 5.02 ± 0.14 | 2.84 ± 0.09 | 1.77× | 2.99 ± 0.09 | 0.10 ± 0.00 | 1.05 / 1.05 |
+| 5 | 398.7 ± 7.2 | 404.3 ± 6.5 | 5.44 ± 0.22 | 3.34 ± 0.19 | 1.63× | 3.29 ± 0.18 | 0.12 ± 0.01 | 1.04 / 1.06 |
+| 6 | 470.0 ± 4.9 | 482.7 ± 8.6 | 5.54 ± 0.09 | 3.63 ± 0.15 | 1.52× | 3.40 ± 0.19 | 0.12 ± 0.00 | 1.09 / 1.05 |
+| 7 | 534.0 ± 16.1 | 558.7 ± 9.2 | 6.09 ± 0.09 | 3.98 ± 0.11 | 1.53× | 3.81 ± 0.08 | 0.16 ± 0.07 | 1.08 / 1.06 |
+| 8 | 605.4 ± 3.4 | 632.7 ± 7.4 | 6.42 ± 0.34 | 4.16 ± 0.11 | 1.54× | 3.99 ± 0.35 | 0.23 ± 0.18 | 1.12 / 1.03 |
+| 9 | 662.2 ± 17.1 | 707.5 ± 11.9 | 6.79 ± 0.40 | 4.38 ± 0.08 | 1.55× | 4.36 ± 0.34 | 0.49 ± 0.28 | 1.20 / 1.01 |
+| 10 | 694.5 ± 22.5 | 777.6 ± 12.7 | 7.84 ± 0.45 | 4.68 ± 0.24 | 1.67× | 5.52 ± 0.54 | 0.87 ± 0.25 | 1.65 / 1.04 |
+| 11 | 713.3 ± 5.7 | 844.1 ± 15.5 | 9.36 ± 0.54 | 5.20 ± 0.06 | 1.80× | 7.22 ± 0.47 | 1.26 ± 0.19 | 1.92 / 1.10 |
+| 12 | 727.4 ± 25.6 | 887.1 ± 21.7 | 10.68 ± 0.64 | 5.74 ± 0.40 | 1.86× | 8.78 ± 0.40 | 1.88 ± 0.49 | 2.23 / 1.35 |
+| 13 | 732.5 ± 18.3 | 908.4 ± 20.2 | 12.12 ± 0.50 | 6.43 ± 0.49 | 1.89× | 9.94 ± 0.36 | 2.79 ± 0.45 | 2.55 / 1.64 |
 
 Where the time goes at 13 req/s (both saturated, B=32 slots): static decodes 17.7 rows per step at 19.4 ms, continuous 26.6 rows at 20.8 ms, so decode alone runs 1.40× faster for continuous (915 vs 1281 tokens per decode-second). Admission and prefill take 7.2 s per run for static (12 admissions) and 8.3 s for continuous (114).
 
@@ -883,13 +890,15 @@ Continuous P99 latency at 3 req/s (the budget unit): 2.84 s.
 | P99 latency ≤ 1.8× = 5.11 s (added after the run) | 274 | 832 | 3.03× | 2.62, –, 3.40 |
 | P99 latency ≤ 1.9× = 5.39 s (added after the run) | 380 | 859 | 2.26× | 2.17, 2.73, 1.87 |
 | P99 latency ≤ 2× = 5.67 s (pre-registered) | 486 | 882 | 1.82× | 1.87, 2.29, 1.74 |
-| P99 latency ≤ 2.2× = 6.24 s (added after the run) | 566 | 903 | 1.59× | ≥ 1.43, 1.64, 1.53 |
-| P99 latency ≤ 2.5× = 7.09 s (added after the run) | 671 | ≥ 908 | ≥ 1.35× | ≥ 1.34, ≥ 1.36, ≥ 1.35 |
-| P99 latency ≤ 3× = 8.51 s (pre-registered headline) | 703 | ≥ 908 | ≥ 1.29× | ≥ 1.28, ≥ 1.30, ≥ 1.31 |
-| P99 latency ≤ 5× = 14.18 s (pre-registered) | ≥ 733 | ≥ 908 | 1.24× at the top rate | 1.25 (top rate), 1.24 (top rate), 1.24 (top rate) |
+| P99 latency ≤ 2.2× = 6.24 s (added after the run) | 566 | 903 | 1.59× | 1.43 †, 1.64, 1.53 |
+| P99 latency ≤ 2.5× = 7.09 s (added after the run) | 671 | 908 (top rate) | 1.35× (continuous under budget at every rate) | 1.34 †, 1.36 †, 1.35 † |
+| P99 latency ≤ 3× = 8.51 s (pre-registered headline) | 703 | 908 (top rate) | 1.29× (continuous under budget at every rate) | 1.28 †, 1.30 †, 1.31 † |
+| P99 latency ≤ 5× = 14.18 s (pre-registered) | 733 (top rate) | 908 (top rate) | 1.24× at the top rate | 1.25 (top rate), 1.24 (top rate), 1.24 (top rate) |
 | P99 TTFT ≤ 0.5 s (pre-registered) | never meets it | 709 | – | –, –, – |
 | P99 TTFT ≤ 1 s (pre-registered) | never meets it | 799 | – | –, –, – |
 | P99 TTFT ≤ 2 s (pre-registered) | never meets it | 890 | – | –, –, – |
+
+† continuous under budget at every rate. Not a lower bound: at its top rates continuous is past its own capacity (latency drift above 1.3), where a finite run's P99 stays under the budget only because the run ends.
 
 ### Kernel engine vs vLLM
 

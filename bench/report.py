@@ -174,21 +174,24 @@ def _ratio(ts, hs, tc, hc):
     two censored sides give the ratio at the top rate tested, which bounds nothing."""
     if ts is None or tc is None:
         return "–"
-    if hs == "at least":
-        return f"{tc / ts:.2f}× at the top rate"
-    return f"{'≥ ' if hc == 'at least' else ''}{tc / ts:.2f}×"
+    if hs == "at least":   # static's side is a floor
+        return f"{tc / ts:.2f}× at the top rate" if hc == "at least" else f"≤ {tc / ts:.2f}×"
+    if hc == "at least":
+        # Not a lower bound: continuous's top rates can be past its own capacity, where its P99 in a
+        # finite run is still under the budget only because the run ended.
+        return f"{tc / ts:.2f}× (continuous under budget at every rate)"
+    return f"{tc / ts:.2f}×"
 
 
-def _steady_completion(rs, r):
-    """Completions per second over the middle two thirds of the arrival window, ÷ the offered rate:
-    about 1 while the system keeps up, below 1 once its queue grows. Unlike requests ÷ span, it does
-    not count the drain after the last arrival."""
+def _latency_drift(rs):
+    """Mean latency of the last third of arrivals ÷ the first third, mean over reps: about 1 (1.05
+    at light load here) while the system keeps up, rising while its queue grows over the run."""
     out = []
     for x in rs:
-        arr = sorted(q["arrival"] for q in x["records"])
-        lo, hi = arr[len(arr) // 6], arr[5 * len(arr) // 6]
-        done = sum(1 for q in x["records"] if lo <= q["finish"] < hi)
-        out.append(done / (hi - lo) / r)
+        rec = sorted(x["records"], key=lambda q: q["arrival"])
+        third = len(rec) // 3
+        lat = lambda qs: statistics.mean(q["finish"] - q["arrival"] for q in qs)
+        out.append(lat(rec[-third:]) / lat(rec[:third]))
     return statistics.mean(out)
 
 
@@ -209,7 +212,7 @@ def p99_section(path, doc):
              f"git `{doc['git']['sha'][:7]}`. Both policies run the same engine (kernel engine, CUDA graphs, batched "
              "prefill); `paged_kernel_static` admits only into an empty engine.\n",
              "| offered req/s | static tok/s | continuous tok/s | static P99 latency (s) | continuous P99 latency (s) | "
-             "static ÷ continuous P99 latency | static P99 TTFT (s) | continuous P99 TTFT (s) | steady completions ÷ offered: static / continuous |",
+             "static ÷ continuous P99 latency | static P99 TTFT (s) | continuous P99 TTFT (s) | latency drift, last third ÷ first third: static / continuous |",
              "|---|---|---|---|---|---|---|---|---|"]
     for r in rates:
         S, C = g[(r, static)], g[(r, cont)]
@@ -217,7 +220,7 @@ def p99_section(path, doc):
         lat = lambda rs: mean(rs, lambda s: s["latency_s"]["p99"])
         lines.append(f"| {r:g} | {fmt([x['summary']['throughput_tok_s'] for x in S])} | {fmt([x['summary']['throughput_tok_s'] for x in C])} | "
                      f"{f(S, 'latency_s')} | {f(C, 'latency_s')} | {lat(S) / lat(C):.2f}× | {f(S, 'ttft_s')} | {f(C, 'ttft_s')} | "
-                     f"{_steady_completion(S, r):.2f} / {_steady_completion(C, r):.2f} |")
+                     f"{_latency_drift(S):.2f} / {_latency_drift(C):.2f} |")
     top = rates[-1]
     S, C = g[(top, static)], g[(top, cont)]
     ph = lambda rs, k: statistics.mean(x["phases"][k] for x in rs)
@@ -240,12 +243,15 @@ def p99_section(path, doc):
               [(f"P99 TTFT ≤ {t:g} s (pre-registered)", 2, t) for t in P99_TTFT_BUDGETS_S]
     for label, col, budget in budgets:
         (ts, hs), (tc, hc) = (_throughput_at([(p[0], p[col], p[3]) for p in pts[e]], budget) for e in (static, cont))
-        show = lambda t, h: "never meets it" if t is None else (f"≥ {t:.0f}" if h == "at least" else f"{t:.0f}")
+        show = lambda t, h: "never meets it" if t is None else (f"{t:.0f} (top rate)" if h == "at least" else f"{t:.0f}")
         per = []
         for rp in rep_pts:
             (a, ha), (z, hz) = (_throughput_at([(p[0], p[col], p[3]) for p in rp[e]], budget) for e in (static, cont))
-            per.append(_ratio(a, ha, z, hz).replace("× at the top rate", " (top rate)").replace("×", ""))
+            per.append(_ratio(a, ha, z, hz).replace("× at the top rate", " (top rate)")
+                       .replace("× (continuous under budget at every rate)", " †").replace("×", ""))
         lines.append(f"| {label} | {show(ts, hs)} | {show(tc, hc)} | {_ratio(ts, hs, tc, hc)} | {', '.join(per)} |")
+    lines += ["", "† continuous under budget at every rate. Not a lower bound: at its top rates continuous is past its own "
+              "capacity (latency drift above 1.3), where a finite run's P99 stays under the budget only because the run ends."]
     return "\n".join(lines)
 
 
