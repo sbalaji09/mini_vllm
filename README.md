@@ -24,6 +24,7 @@ triton 3.7.0, transformers 5.10.2.
 | Full generation through the kernel (`paged_kernel_engine.py`), same 1000 prompts | 570.1 ± 2.6 tok/s eager. 866.9 ± 4.8 tok/s with the decode step replayed from CUDA graphs. The engine started at 212.7 tok/s before its K/V writes were vectorized | [closed](bench/results/bench_closed_20261218T065144Z.json), [profile](bench/results/bench_profile_20261218T054219Z.json) |
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× static**, P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
+| vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **58% of vLLM's throughput at B=32, 51% at B=128.** 1,014.9 ± 5.4 vs 1,739.1 ± 16.7 tok/s (vLLM as shipped) and 1,739.8 ± 15.6 (vLLM with my KV budget, no prefix caching) at B=32. 1,840.9 ± 5.9 vs 3,631.2 ± 50.5 and 3,589.4 ± 51.4 at B=128. Both sides take the same number of steps; prefill and per-step cost make the gap: see [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261222T071220Z.json) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1) | Mean \|Δ\| 0.0128 nats vs a bf16 trainer, 0.0117 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.29% of tokens. The sampled token's rank differs for 1.71% of tokens and the top-1 token for 0.58% (vs the bf16 trainer) | [mismatch](bench/results/bench_mismatch_20261221T051652Z.json) |
 | GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1); not yet shown to plateau after 60 steps. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
@@ -369,6 +370,124 @@ probabilities, a per-row draw from each request's CPU generator and its copy to 
 three reps share seeds, so their spread is timing noise, not sampling variance. Every engine now also computes the fp32 log-softmax for the logprobs;
 the greedy groups here still produce exactly the 118,128 tokens of the earlier sharing run.
 
+## Against real vLLM
+
+My engine reaches **58% of vLLM's throughput at B=32 and 51% at B=128**, measured in one
+round on Modal L4s with both sides doing the same per-token work (21.9 GPU-minutes,
+[file](bench/results/bench_vllm_20261222T071220Z.json)). In this round my engine measured
+1,015 and 1,841 tok/s. The Dec 18 numbers in the rows above are 1,034 and 2,018, which is why
+both sides ran in the same round. Back to back is as close as it gets: the two sides run in
+separate containers (different images), possibly on different hosts, and the host CPU is not
+reported. Between Dec 18 and this round my engine moved 9% at B=128, which is the size of
+error that leaves in the ratio.
+
+An earlier round ([file](bench/results/bench_vllm_20261221T204930Z.json)) measured 59% and
+52% with vLLM returning no logprobs and detokenizing, while my engine computed logprobs and
+never detokenizes. The two changes together, adding the logprob and dropping
+detokenization, moved vLLM shipped by −0.6% at B=32 and +1.3% at B=128 (matched: −1.1% and
+0.0%). My engine, unchanged, moved −1.1% and −1.6% between the rounds, so the net change is
+within cross-round noise. Neither change was measured on its own, so this does not show what
+the logprob alone costs vLLM.
+
+**Method.** vLLM is a baseline only. It lives in
+[`bench/vllm_baseline.py`](bench/vllm_baseline.py), in its own Modal image with vLLM pinned
+to 0.35.0 (which pins torch 2.14; the engine stays on 2.12), and no engine module imports it.
+The `vllm` job runs my engine (`paged_kernel_graphs_bp_min4`, 3 reps per B) and then vLLM on
+the same workload:
+
+- the 1000 Dolly prompts as the exact token ids the harness builds (vLLM's own prompt-token
+  counter reads 110,213 on every run, as the harness does), bf16, greedy, max_new_tokens=128,
+  max_num_seqs = B, all requests submitted at t=0.
+- the harness's clock: submission to the last finish, after the same warm-up pass. Model
+  load, torch.compile and CUDA-graph capture are not timed. vLLM runs through `AsyncLLM` with
+  every request streamed, so its first-token and finish times are stamped on arrival, as the
+  harness stamps mine. The prefix cache is reset before each rep.
+- output tokens agree to within 1% (B=32: 83,800 mine vs 83,810 shipped and 83,869 matched;
+  B=128: 84,263 vs 83,628 and 83,456), under the 2% at which I'd force both to 128 tokens.
+- the same per-token work. My engine returns the sampled token's fp32 logprob every step
+  (the GRPO loop needs it) and never detokenizes. vLLM is asked for `logprobs=0` (the sampled
+  token's logprob, no top-k) and `detokenize=False`, and the baseline asserts every token came
+  back with a logprob. Both sides stop on either of Qwen's end tokens.
+
+Two vLLM configurations. **Shipped** uses its defaults except max_num_seqs. On the L4 that
+resolves to chunked prefill with 8,192 tokens per step, prefix caching with 64-token blocks,
+torch.compile with full and piecewise CUDA graphs, and a 9,824-block pool at B=32 (628,736
+tokens; 9,696 blocks at B=128). Its memory fraction shows as `null` in the settings below,
+which means vLLM chose its own. What it actually took is that pool, and 22.4 to 23.1 GB in
+use on the device after each pass.
+**Matched** turns prefix caching off, uses 16-token blocks, caps the pool to my engine's block
+count with `num_gpu_blocks_override` (2,248 blocks at B=32, 8,968 at B=128; the prefill-only
+passes reuse that pool) and sets max_model_len to my engine's 2,048. vLLM refuses to start a
+pool that small with its default 32,768. The two come out within 1.2% of each other. Qwen's
+chat-template prefix is shorter than one 64-token block, so the prefix cache served 0
+tokens, and at these batch sizes neither pool fills. The gap is engine efficiency, not
+memory. The tables' memory column is not comparable across sides: mine is PyTorch's peak
+allocation, vLLM's is the driver's device-wide usage read after each pass (its engine runs in
+another process). vLLM 0.35 also ran Qwen2 through its Transformers modeling backend (its
+startup log says "Using Transformers modeling backend"; the log is not in the JSON): the same
+HF module code my engine calls, with attention swapped for FlashAttention over its paged
+cache and q/k/v fused into one projection, all compiled.
+
+**Where the time goes.** Measured on both sides: the run, the step count, and a
+prefill-only pass (every prompt, one output token). Measured on mine only: the time inside
+the run spent admitting and prefilling. vLLM's chunked prefill shares steps with decode, so
+its in-run prefill cost is unknown. I assume it equals its prefill-only pass. It could be
+lower (prompt chunks ride on decode steps that read the weights anyway) or higher (mixed
+steps leave the full CUDA graph), so vLLM's decode figure and the split below are estimates.
+
+| | B=32, mine | B=32, vLLM shipped | B=128, mine | B=128, vLLM shipped |
+|---|---|---|---|---|
+| run | 82.6 s | 48.2 s | 45.8 s | 23.0 s |
+| prefill-only pass | 22.3 s | 7.0 s | 14.6 s | 6.8 s |
+| admission + prefill inside the run | 23.2 s | not separable | 21.4 s | not separable |
+| decode per step | 21.5 ms | ≈ 15.2 ms | 33.7 ms | ≈ 22.1 ms |
+| engine steps | 2,755 | 2,715 | 723 | 734 |
+| TPOT p50 | 28.3 ms | 17.4 ms | 64.6 ms | 31.8 ms |
+
+Splitting the gap (34.4 s at B=32, 22.7 s at B=128) under that assumption; the split and the
+per-token prefill costs are computed in the full results below.
+
+- **Prefill, about 47% of the gap at B=32 and 64% at B=128.** Inside the run my engine
+  spends 23.2 s (B=32) and 21.4 s (B=128) admitting and prefilling. vLLM's prefill-only pass
+  takes 7.0 s and 6.8 s. Almost all of the difference is padding. Per token actually run
+  through the model, my prefill costs a steady 79 to 82 µs in every pass, against vLLM
+  shipped's 62 to 64 µs per real token. But my batched prefill left-pads each forward to its
+  longest prompt, so inside the run it processes 2.56× the real tokens at B=32 and 2.44× at
+  B=128 (replaying its admission rule over the requests each step admitted). The
+  prefill-only pass at B=128 pads less (1.63×) because it sorts 128 prompts at once into
+  even-length forwards. Mid-run, slots free up a few at a time, and about 5 mixed-length
+  prompts share each forward. vLLM concatenates prompts without padding and hands
+  FlashAttention the sequence boundaries. The fixed cost per forward is small: at B=32 the run
+  issues 152 more forwards than the prefill-only pass on the same padded tokens and spends
+  0.9 s more (mean of 3 reps), about 6 ms each. My prefill also stalls decode. While it admits,
+  the running rows wait, which is why my TPOT (28.3 ms at B=32) sits above my decode step
+  (21.5 ms). vLLM's chunked prefill puts prompt chunks into the same step as the decode
+  tokens, so nothing waits.
+- **Decode, about 53% at B=32 and 36% at B=128.** My decode step costs about 1.4× vLLM's at
+  B=32 and 1.5× at B=128. It already replays from a CUDA graph. The Dec 18 profile below
+  (B=32) measured 19.6 ms of GPU kernels in the eager step, and the graphed step took
+  21.7 ms. So most of what is left is GPU work, not Python. vLLM does the same math in fewer,
+  larger kernels: torch.compile fuses the residual adds, RMSNorm, SiLU × mul and RoPE that run
+  as separate kernels in my graph, and one full CUDA graph covers its whole step. Both sides
+  return the sampled token's logprob, but differently. vLLM runs one Triton kernel that
+  computes each row's max and log-sum-exp and writes only the sampled token's fp32 logprob,
+  plus a second kernel for that token's rank; neither writes a vocabulary-sized tensor. My
+  engine runs an eager fp32 log_softmax over all 151,936 vocabulary entries after the graph,
+  which writes one. How the decode gap splits among these is not measured.
+
+It is not the scheduler. Both sides take about the same number of steps (2,755 vs 2,715 at
+B=32, 723 vs 734 at B=128), so batching decisions match.
+
+What I'd go after first is prefill without padding, folded into the decode step the way
+vLLM's chunked prefill does it: admitted prompts packed unpadded (varlen attention writing
+K/V straight into the pool's slots) into the same forward as the running rows. At my measured
+per-token cost, the 110,213 real prompt tokens would take about 8.8 s instead of 21 to 23 s.
+That estimate would recover roughly 42% of the gap at B=32 and 55% at B=128, and it would
+also end the decode stall. Decode is the larger share at B=32. There the cheap first move is
+the logprob, computing only the sampled token's log-sum-exp inside the graph as vLLM does
+(its cost on my side is not measured here), then compiling the decode step with
+torch.compile.
+
 ## Honest limitations
 
 - Sampled trajectories are reproducible for a fixed configuration only; a different batch
@@ -384,7 +503,8 @@ the greedy groups here still produce exactly the 118,128 tokens of the earlier s
   answers stop well short of the cap. vLLM instead admits optimistically and preempts.
   `paged_engine.py` still has the old behavior: it leaks the partial blocks or silently drops
   K/V. Benchmarks size the pool so exhaustion cannot happen and assert that no block leaks.
-- Only `<|im_end|>` stops generation (the model also emits `<|endoftext|>`), and
+- In `engine.py`, `scheduler.py` and `paged_engine.py`, only `<|im_end|>` stops generation
+  (the model also emits `<|endoftext|>`; the kernel engine stops on both), and
   `max_new_tokens=1` yields 2 tokens in `scheduler.py` and `paged_engine.py`.
 - In bf16 the kernel engine and `scheduler.py` produce different greedy text for some prompts.
   On 24 prompts, 16 were identical and every divergence happened at a bf16 tie: the two tokens'
@@ -667,6 +787,79 @@ Entropy-matched, per prompt (64 prompts; a group's samples share one prefill): t
 | 3.75–4.00 | 0 | 0 | – | – | 28 | 3.85 | 0.0515 |
 | 4.00–∞ | 0 | 0 | – | – | 41 | 4.71 | 0.0529 |
 
+### Kernel engine vs vLLM
+
+vLLM 0.35.0 on NVIDIA L4 (torch 2.14.0+cu130), engine-side torch 2.12.0+cu130. GPU-minutes for the whole job, both containers: 21.9.
+
+| B | kernel engine tok/s | vLLM shipped | vLLM matched | engine ÷ shipped | engine ÷ matched | output tokens: engine / shipped / matched |
+|---|---|---|---|---|---|---|
+| 32 | 1014.9 ± 5.4 | 1739.1 ± 16.7 | 1739.8 ± 15.6 | 58% | 58% | 83,800 / 83,810 / 83,869 |
+| 128 | 1840.9 ± 5.9 | 3631.2 ± 50.5 | 3589.4 ± 51.4 | 51% | 51% | 84,263 / 83,628 / 83,456 |
+
+| B | side | run (s) | of which admission + prefill (s) | engine steps | ms per step | TPOT p50 (ms) | prefill-only pass (s) | prompt tokens served from prefix cache |
+|---|---|---|---|---|---|---|---|---|
+| 32 | paged_kernel_graphs_bp_min4 | 82.6 | 23.2 | 2,755 | 30.0 | 28.3 | 22.3 | 0 |
+| 32 | vllm_shipped | 48.2 | mixed into steps | 2,715 | 17.8 | 17.4 | 7.0 | 0 |
+| 32 | vllm_matched | 48.2 | mixed into steps | 2,718 | 17.7 | 17.4 | 7.1 | 0 |
+| 128 | paged_kernel_graphs_bp_min4 | 45.8 | 21.4 | 723 | 63.3 | 64.6 | 14.6 | 0 |
+| 128 | vllm_shipped | 23.0 | mixed into steps | 734 | 31.4 | 31.8 | 6.8 | 0 |
+| 128 | vllm_matched | 23.3 | mixed into steps | 733 | 31.7 | 31.9 | 6.9 | 0 |
+
+Gap split, assuming vLLM's in-run prefill costs what its prefill-only pass does (unmeasured; the error could go either way): B=32: gap 34.4 s = prefill 16.2 s (47%) + decode 18.2 s (53%); vLLM decode ≈ 15.2 ms per step; B=128: gap 22.7 s = prefill 14.6 s (64%) + decode 8.1 s (36%); vLLM decode ≈ 22.1 ms per step.
+
+Prefill cost per token (rep 0; the engine's padding replayed from its admission rule over the requests each step admitted):
+
+| B | pass | side | admissions | forwards | prefill tokens | × real | prefill s | µs per prefill token |
+|---|---|---|---|---|---|---|---|---|
+| 32 | run | paged_kernel_graphs_bp_min4 (padded) | 212 | 213 | 282,366 | 2.56 | 23.0 | 82 |
+| 32 | prefill-only | paged_kernel_graphs_bp_min4 (padded) | 32 | 61 | 282,350 | 2.56 | 22.3 | 79 |
+| 32 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 7.0 | 64 |
+| 128 | run | paged_kernel_graphs_bp_min4 (padded) | 170 | 175 | 269,150 | 2.44 | 21.5 | 80 |
+| 128 | prefill-only | paged_kernel_graphs_bp_min4 (padded) | 8 | 28 | 179,230 | 1.63 | 14.6 | 81 |
+| 128 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 6.8 | 62 |
+
+vLLM settings (requested, then as vLLM resolved them):
+
+- `vllm_shipped_B32`: `{"model": "Qwen/Qwen2.5-1.5B-Instruct", "dtype": "bfloat16", "max_num_seqs": 32, "seed": 0}` → `{"max_num_batched_tokens": 8192, "enable_chunked_prefill": true, "enable_prefix_caching": true, "block_size": 64, "num_gpu_blocks": 9824, "gpu_memory_utilization": null, "cudagraph_mode": "FULL_AND_PIECEWISE", "compilation_mode": "3", "max_model_len": 32768}`, sampling `{"temperature": 0.0, "logprobs": 0, "detokenize": false}`
+- `vllm_matched_B32`: `{"model": "Qwen/Qwen2.5-1.5B-Instruct", "dtype": "bfloat16", "max_num_seqs": 32, "seed": 0, "enable_prefix_caching": false, "block_size": 16, "num_gpu_blocks_override": 2248, "max_model_len": 2048}` → `{"max_num_batched_tokens": 8192, "enable_chunked_prefill": true, "enable_prefix_caching": false, "block_size": 16, "num_gpu_blocks": 2248, "gpu_memory_utilization": null, "cudagraph_mode": "FULL_AND_PIECEWISE", "compilation_mode": "3", "max_model_len": 2048}`, sampling `{"temperature": 0.0, "logprobs": 0, "detokenize": false}`
+- `vllm_shipped_B128`: `{"model": "Qwen/Qwen2.5-1.5B-Instruct", "dtype": "bfloat16", "max_num_seqs": 128, "seed": 0}` → `{"max_num_batched_tokens": 8192, "enable_chunked_prefill": true, "enable_prefix_caching": true, "block_size": 64, "num_gpu_blocks": 9696, "gpu_memory_utilization": null, "cudagraph_mode": "FULL_AND_PIECEWISE", "compilation_mode": "3", "max_model_len": 32768}`, sampling `{"temperature": 0.0, "logprobs": 0, "detokenize": false}`
+- `vllm_matched_B128`: `{"model": "Qwen/Qwen2.5-1.5B-Instruct", "dtype": "bfloat16", "max_num_seqs": 128, "seed": 0, "enable_prefix_caching": false, "block_size": 16, "num_gpu_blocks_override": 8968, "max_model_len": 2048}` → `{"max_num_batched_tokens": 8192, "enable_chunked_prefill": true, "enable_prefix_caching": false, "block_size": 16, "num_gpu_blocks": 8968, "gpu_memory_utilization": null, "cudagraph_mode": "FULL_AND_PIECEWISE", "compilation_mode": "3", "max_model_len": 2048}`, sampling `{"temperature": 0.0, "logprobs": 0, "detokenize": false}`
+
+Every run of both sides, including the prefill-only passes (max_new_tokens=1). Peak MB is not comparable across sides: the engine's is torch.cuda.max_memory_allocated(), vLLM's is the driver's device-wide usage after the pass (its model runs in another process).
+
+Source: [`bench/results/bench_vllm_20261222T071220Z.json`](bench/results/bench_vllm_20261222T071220Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `9a69cad`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs_bp_min4 | 1014.9 ± 5.4 | 12.11 ± 0.06 | 40.79 ± 0.49 | 74.49 ± 0.50 | 82.02 ± 0.44 | 82.57 ± 0.44 | 38.61 ± 0.48 | 79.68 ± 0.46 | 5130 ± 60 |
+| vllm_shipped | 1739.1 ± 16.7 | 20.75 ± 0.20 | 23.99 ± 0.36 | 43.15 ± 0.45 | 47.68 ± 0.46 | 48.19 ± 0.46 | 22.66 ± 0.35 | 46.01 ± 0.46 | 22444 ± 0 |
+| vllm_matched | 1739.8 ± 15.6 | 20.74 ± 0.22 | 23.97 ± 0.45 | 43.15 ± 0.50 | 47.64 ± 0.51 | 48.21 ± 0.51 | 22.63 ± 0.43 | 45.96 ± 0.57 | 5449 ± 0 |
+
+Source: [`bench/results/bench_vllm_20261222T071220Z.json`](bench/results/bench_vllm_20261222T071220Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=1, 1 reps, bfloat16, greedy, NVIDIA L4, git `9a69cad`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs_bp_min4 | 44.8 | 44.77 | 11.35 | 20.42 | 22.00 | 22.34 | 11.35 | 22.00 | 5118 |
+| vllm_shipped | 141.9 | 141.88 | 3.59 | 6.42 | 6.94 | 7.05 | 3.59 | 6.94 | 23121 |
+| vllm_matched | 140.3 | 140.29 | 3.67 | 6.50 | 7.02 | 7.13 | 3.67 | 7.02 | 6126 |
+
+Source: [`bench/results/bench_vllm_20261222T071220Z.json`](bench/results/bench_vllm_20261222T071220Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `9a69cad`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs_bp_min4 | 1840.9 ± 5.9 | 21.85 ± 0.07 | 23.65 ± 0.09 | 42.99 ± 0.14 | 45.53 ± 0.14 | 45.77 ± 0.15 | 18.50 ± 0.08 | 41.66 ± 0.13 | 8541 ± 0 |
+| vllm_shipped | 3631.2 ± 50.5 | 43.42 ± 0.77 | 12.14 ± 0.34 | 21.25 ± 0.44 | 22.82 ± 0.44 | 23.03 ± 0.41 | 9.56 ± 0.31 | 20.55 ± 0.39 | 22748 ± 0 |
+| vllm_matched | 3589.4 ± 51.4 | 43.01 ± 0.62 | 12.36 ± 0.37 | 21.46 ± 0.34 | 23.03 ± 0.33 | 23.25 ± 0.33 | 9.86 ± 0.41 | 20.77 ± 0.34 | 9106 ± 0 |
+
+Source: [`bench/results/bench_vllm_20261222T071220Z.json`](bench/results/bench_vllm_20261222T071220Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=1, 1 reps, bfloat16, greedy, NVIDIA L4, git `9a69cad`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs_bp_min4 | 68.6 | 68.63 | 6.92 | 14.57 | 14.57 | 14.57 | 6.92 | 14.57 | 8134 |
+| vllm_shipped | 146.6 | 146.60 | 3.54 | 6.42 | 6.82 | 6.82 | 3.54 | 6.82 | 22748 |
+| vllm_matched | 145.4 | 145.40 | 3.55 | 6.46 | 6.88 | 6.88 | 3.55 | 6.88 | 9106 |
+
+
 ### Kernel engine profile
 
 Source: [`bench/results/bench_profile_20261218T233531Z.json`](bench/results/bench_profile_20261218T233531Z.json); traces `bench/results/bench_profile_20261218T233531Z.<decode_step|prefill_*>.trace.json.gz`. host ms = exclusive Python-frame time per category from the profiler call tree; scaled column = each category's share applied to the unprofiled median.
@@ -756,47 +949,47 @@ Source: [`bench/results/bench_tests_20261221T053446Z.json`](bench/results/bench_
 
 ### CPU tests
 
-Source: [`bench/results/tests_cpu_20261221T055234Z.json`](bench/results/tests_cpu_20261221T055234Z.json)
+Source: [`bench/results/tests_cpu_20261221T211801Z.json`](bench/results/tests_cpu_20261221T211801Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.487 |
-| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 5.218 |
-| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 2.429 |
-| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 5.049 |
-| `tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill` | passed | 2.449 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-serial]` | passed | 2.493 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-default]` | passed | 2.482 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-serial]` | passed | 5.135 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-default]` | passed | 4.755 |
-| `tests/test_cpu_equivalence.py::test_paged_decode_torch_matches_dense_attention` | passed | 0.004 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-serial]` | passed | 9.563 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-batched_min4]` | passed | 9.521 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-serial]` | passed | 9.512 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-batched_min4]` | passed | 9.551 |
-| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[46]` | passed | 6.511 |
-| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[47]` | passed | 6.474 |
-| `tests/test_cpu_equivalence.py::test_request_that_can_never_fit_raises_and_is_dropped` | passed | 0.277 |
-| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[32]` | passed | 0.176 |
-| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[31]` | passed | 0.177 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.418 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 5.031 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 2.348 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 4.892 |
+| `tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill` | passed | 2.416 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-serial]` | passed | 2.422 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-default]` | passed | 2.414 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-serial]` | passed | 5.019 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-default]` | passed | 4.633 |
+| `tests/test_cpu_equivalence.py::test_paged_decode_torch_matches_dense_attention` | passed | 0.001 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-serial]` | passed | 9.328 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-batched_min4]` | passed | 9.353 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-serial]` | passed | 9.338 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-batched_min4]` | passed | 9.322 |
+| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[46]` | passed | 6.316 |
+| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[47]` | passed | 6.3 |
+| `tests/test_cpu_equivalence.py::test_request_that_can_never_fit_raises_and_is_dropped` | passed | 0.267 |
+| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[32]` | passed | 0.17 |
+| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[31]` | passed | 0.171 |
 | `tests/test_cpu_equivalence.py::test_zero_new_tokens_is_rejected` | passed | 0.0 |
-| `tests/test_first_token.py::test_every_prefill_path_agrees_in_fp32` | passed | 15.628 |
-| `tests/test_first_token.py::test_trainer_path_is_the_trainers_logprob` | passed | 1.723 |
+| `tests/test_first_token.py::test_every_prefill_path_agrees_in_fp32` | passed | 14.655 |
+| `tests/test_first_token.py::test_trainer_path_is_the_trainers_logprob` | passed | 1.65 |
 | `tests/test_first_token.py::test_entropy_matching_on_known_data` | passed | 0.001 |
 | `tests/test_first_token.py::test_entropy_matching_averages_per_prompt_with_its_standard_error` | passed | 0.0 |
-| `tests/test_grpo.py::test_sync_merges_from_the_base_weights_every_time` | passed | 0.006 |
+| `tests/test_grpo.py::test_sync_merges_from_the_base_weights_every_time` | passed | 0.008 |
 | `tests/test_grpo.py::test_attached_hooks_leave_the_forward_bit_identical` | passed | 0.005 |
-| `tests/test_grpo.py::test_lora_gradient_matches_explicit_merged_weights` | passed | 0.015 |
+| `tests/test_grpo.py::test_lora_gradient_matches_explicit_merged_weights` | passed | 0.016 |
 | `tests/test_grpo.py::test_token_logprobs_match_a_full_forward_per_sequence` | passed | 0.004 |
 | `tests/test_grpo.py::test_group_advantages` | passed | 0.0 |
 | `tests/test_grpo.py::test_clipped_loss_values` | passed | 0.0 |
 | `tests/test_grpo.py::test_micro_batches_cover_every_sample_once_within_budget` | passed | 0.0 |
-| `tests/test_grpo.py::test_train_step_moves_logprobs_toward_the_advantage` | passed | 0.008 |
+| `tests/test_grpo.py::test_train_step_moves_logprobs_toward_the_advantage` | passed | 0.007 |
 | `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | skipped | 0.0 |
 | `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | skipped | 0.0 |
-| `tests/test_grpo_run.py::test_resume_matches_an_uninterrupted_run` | passed | 90.888 |
-| `tests/test_grpo_run.py::test_a_rollout_that_fails_raises_its_own_error_and_restores_the_base_weights` | passed | 14.859 |
-| `tests/test_grpo_sync_guard.py::test_weight_writes_refuse_while_the_engine_has_requests` | passed | 1.36 |
+| `tests/test_grpo_run.py::test_resume_matches_an_uninterrupted_run` | passed | 88.586 |
+| `tests/test_grpo_run.py::test_a_rollout_that_fails_raises_its_own_error_and_restores_the_base_weights` | passed | 13.967 |
+| `tests/test_grpo_sync_guard.py::test_weight_writes_refuse_while_the_engine_has_requests` | passed | 1.3 |
 | `tests/test_gsm8k.py::test_strict_accepts[step\n#### 18-18]` | passed | 0.0 |
 | `tests/test_gsm8k.py::test_strict_accepts[step\n#### 18\n\n  \n-18]` | passed | 0.0 |
 | `tests/test_gsm8k.py::test_strict_accepts[####18-18]` | passed | 0.0 |
@@ -826,7 +1019,7 @@ Source: [`bench/results/tests_cpu_20261221T055234Z.json`](bench/results/tests_cp
 | `tests/test_gsm8k.py::test_gold_parses_back` | passed | 0.014 |
 | `tests/test_gsm8k.py::test_eval_ids` | passed | 0.002 |
 | `tests/test_gsm8k.py::test_messages` | passed | 0.0 |
-| `tests/test_gsm8k.py::test_evaluate_smoke` | passed | 1.963 |
+| `tests/test_gsm8k.py::test_evaluate_smoke` | passed | 1.907 |
 | `tests/test_gsm8k.py::test_evaluate_scores_outputs` | passed | 0.0 |
 | `tests/test_kernel_engine.py::test_t2a_single_decode_step` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | skipped | 0.0 |
@@ -841,29 +1034,29 @@ Source: [`bench/results/tests_cpu_20261221T055234Z.json`](bench/results/tests_cp
 | `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | skipped | 0.0 |
 | `tests/test_kernel_engine_rl.py::test_eos_ids_are_both_qwen_end_tokens` | passed | 0.0 |
-| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[0]` | passed | 1.152 |
-| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[3]` | passed | 1.435 |
-| `tests/test_kernel_engine_rl.py::test_max_new_tokens_one_yields_one_token` | passed | 0.296 |
-| `tests/test_kernel_engine_rl.py::test_run_returns_only_this_calls_completions` | passed | 0.597 |
-| `tests/test_kernel_engine_rl.py::test_prompt_forms_agree` | passed | 2.428 |
-| `tests/test_kernel_engine_rl.py::test_system_message_changes_the_prompt` | passed | 0.29 |
-| `tests/test_kernel_engine_rl.py::test_sampler_draws_the_truncated_tempered_distribution` | passed | 0.084 |
-| `tests/test_kernel_engine_rl.py::test_full_distribution_rows_ignore_other_rows_top_p` | passed | 0.275 |
-| `tests/test_kernel_engine_rl.py::test_draw_at_the_top_of_the_cdf_stays_in_the_nucleus` | passed | 0.001 |
+| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[0]` | passed | 1.115 |
+| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[3]` | passed | 1.379 |
+| `tests/test_kernel_engine_rl.py::test_max_new_tokens_one_yields_one_token` | passed | 0.286 |
+| `tests/test_kernel_engine_rl.py::test_run_returns_only_this_calls_completions` | passed | 0.574 |
+| `tests/test_kernel_engine_rl.py::test_prompt_forms_agree` | passed | 2.341 |
+| `tests/test_kernel_engine_rl.py::test_system_message_changes_the_prompt` | passed | 0.285 |
+| `tests/test_kernel_engine_rl.py::test_sampler_draws_the_truncated_tempered_distribution` | passed | 0.08 |
+| `tests/test_kernel_engine_rl.py::test_full_distribution_rows_ignore_other_rows_top_p` | passed | 0.266 |
+| `tests/test_kernel_engine_rl.py::test_draw_at_the_top_of_the_cdf_stays_in_the_nucleus` | passed | 0.0 |
 | `tests/test_kernel_engine_rl.py::test_sampler_resolves_a_token_far_below_fp32_resolution` | passed | 0.0 |
 | `tests/test_kernel_engine_rl.py::test_sampler_greedy_rows_take_argmax_in_a_mixed_batch` | passed | 0.0 |
-| `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[1.0]` | passed | 0.031 |
-| `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[0.95]` | passed | 0.031 |
-| `tests/test_kernel_engine_rl.py::test_fixed_seed_reproduces_samples_and_is_batch_independent` | passed | 9.562 |
-| `tests/test_kernel_engine_rl.py::test_group_samples_differ_and_draw_their_own_first_token` | passed | 2.463 |
-| `tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute` | passed | 2.675 |
+| `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[1.0]` | passed | 0.027 |
+| `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[0.95]` | passed | 0.027 |
+| `tests/test_kernel_engine_rl.py::test_fixed_seed_reproduces_samples_and_is_batch_independent` | passed | 9.275 |
+| `tests/test_kernel_engine_rl.py::test_group_samples_differ_and_draw_their_own_first_token` | passed | 2.41 |
+| `tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute` | passed | 2.654 |
 | `tests/test_kernels.py::test_k0_softmax` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k1_flash_decode` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k2_paged_decode` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k3_batched_gqa_fp32` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | skipped | 0.0 |
-| `tests/test_kv_cache.py::test_kv_cache_a1_b1` | passed | 0.005 |
+| `tests/test_kv_cache.py::test_kv_cache_a1_b1` | passed | 0.006 |
 | `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[1]` | passed | 0.0 |
 | `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[15]` | passed | 0.001 |
 | `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[16]` | passed | 0.001 |
@@ -886,7 +1079,9 @@ Source: [`bench/results/tests_cpu_20261221T055234Z.json`](bench/results/tests_cp
 | `tests/test_logprob_mismatch.py::test_result_is_json_serializable` | passed | 0.0 |
 | `tests/test_logprob_mismatch.py::test_ranks_from_logits_counts_strictly_greater_and_ties_share_a_rank` | passed | 0.0 |
 | `tests/test_logprob_mismatch.py::test_rank_flip_stats_on_known_flips` | passed | 0.0 |
-| `tests/test_static_batch.py::test_static_batch_leaves_the_tokenizer_alone_and_matches_generate` | passed | 8.815 |
+| `tests/test_static_batch.py::test_static_batch_leaves_the_tokenizer_alone_and_matches_generate` | passed | 8.597 |
+| `tests/test_vllm_harness.py::test_prompt_ids_are_what_the_engine_prefills` | passed | 0.015 |
+| `tests/test_vllm_harness.py::test_padded_prefill_replay_matches_the_engine` | passed | 0.174 |
 
 ### Paging accounting
 
@@ -913,6 +1108,7 @@ bench/
   modal_run.py         # runs every GPU job on a Modal L4 and writes bench/results/*.json
   profile_kernel_engine.py  # torch.profiler breakdown of the kernel engine
   kernel_microbench.py # kernel vs gather+attend vs SDPA
+  vllm_baseline.py     # real vLLM as a baseline only, in its own Modal image
   paging_experiment.py # paged vs pad-to-max concurrency (accounting, no model)
   make_prompts.py      # rebuilds bench/prompts/*.jsonl from pinned sources
   report.py            # renders this README's tables from bench/results/
@@ -939,6 +1135,7 @@ modal run bench/modal_run.py --job open        # ~33 GPU-min
 modal run bench/modal_run.py --job profile     # ~9 GPU-min
 modal run bench/modal_run.py --job microbench  # <1 GPU-min
 modal run bench/modal_run.py --job tests       # ~1 GPU-min, pytest -m gpu
+modal run bench/modal_run.py --job vllm        # ~22 GPU-min, engine vs vLLM 0.35.0 (own image)
 
 python bench/report.py                # regenerate the tables below
 ```

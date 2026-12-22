@@ -35,7 +35,7 @@ def env_info():
         "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
         "cpu": _cpu_model(), "cpu_count": os.cpu_count(),
     }
-    for pkg in ("triton", "transformers", "tokenizers", "numpy"):
+    for pkg in ("triton", "transformers", "tokenizers", "numpy", "vllm"):
         try:
             info[pkg] = md.version(pkg)
         except md.PackageNotFoundError:

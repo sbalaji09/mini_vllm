@@ -1,0 +1,2536 @@
+{
+ "name": "bench_smoke_vllm",
+ "written_utc": "20261222T064952Z",
+ "git": {
+  "sha": "f0a67a1f7310237ad3b29217af218736a9b1ebbd",
+  "dirty": true,
+  "dirty_files": [
+   "M bench/modal_run.py",
+   " M bench/report.py",
+   " M bench/vllm_baseline.py"
+  ]
+ },
+ "job": "smoke_vllm",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6",
+  "vllm": null
+ },
+ "container_s": 242.17410492897034,
+ "benches": [
+  {
+   "config": {
+    "workload": "dolly15k",
+    "n": 128,
+    "max_batch_size": 32,
+    "max_new_tokens": 128,
+    "engines": [
+     "vllm_shipped",
+     "vllm_matched"
+    ],
+    "reps": 1,
+    "rates_req_s": [
+     null
+    ],
+    "seed": 0,
+    "num_blocks": 1864,
+    "kv_block_size": 16,
+    "warmup": true,
+    "group_size": 1,
+    "sequences": 128,
+    "dtype": "bfloat16",
+    "temperature": {}
+   },
+   "runs": [
+    {
+     "engine": "vllm_shipped",
+     "mode": "closed",
+     "rate_req_s": null,
+     "rep": 0,
+     "arrival_seed": null,
+     "records": [
+      {
+       "arrival": 0.0,
+       "first": 0.10867973400002029,
+       "finish": 1.226474928000016,
+       "tokens": 61,
+       "logprobs": 61,
+       "prompt_tokens": 39,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2638780710000219,
+       "finish": 0.89463789200002,
+       "tokens": 41,
+       "logprobs": 41,
+       "prompt_tokens": 65,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2638856599999997,
+       "finish": 2.393851624000007,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 42,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26389209100000244,
+       "finish": 0.661086704000013,
+       "tokens": 26,
+       "logprobs": 26,
+       "prompt_tokens": 60,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26389837700000385,
+       "finish": 2.3938768280000033,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 44,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2639047770000218,
+       "finish": 0.5198476600000106,
+       "tokens": 17,
+       "logprobs": 17,
+       "prompt_tokens": 44,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2639107760000172,
+       "finish": 0.91884051400001,
+       "tokens": 42,
+       "logprobs": 42,
+       "prompt_tokens": 47,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2639165680000133,
+       "finish": 2.3938889640000127,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 63,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2639221510000027,
+       "finish": 0.5729504140000188,
+       "tokens": 20,
+       "logprobs": 20,
+       "prompt_tokens": 46,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2639271630000053,
+       "finish": 2.3938994089999994,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 273,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.263932853,
+       "finish": 0.9738055260000067,
+       "tokens": 45,
+       "logprobs": 45,
+       "prompt_tokens": 38,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2639385110000205,
+       "finish": 2.393909599000011,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 35,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2639440060000027,
+       "finish": 1.2265485839999997,
+       "tokens": 60,
+       "logprobs": 60,
+       "prompt_tokens": 116,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2639494600000205,
+       "finish": 0.9473723490000054,
+       "tokens": 44,
+       "logprobs": 44,
+       "prompt_tokens": 42,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26395499700001324,
+       "finish": 2.3939199929999972,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 42,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26396037700001784,
+       "finish": 2.3939291330000003,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 583,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26396706799999947,
+       "finish": 2.3939385480000226,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 47,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26397262800000476,
+       "finish": 1.7228846510000153,
+       "tokens": 86,
+       "logprobs": 86,
+       "prompt_tokens": 391,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26397846900002264,
+       "finish": 1.5847755120000215,
+       "tokens": 78,
+       "logprobs": 78,
+       "prompt_tokens": 34,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26398343300002125,
+       "finish": 2.3939476179999986,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 35,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2639887010000166,
+       "finish": 1.722915807000021,
+       "tokens": 86,
+       "logprobs": 86,
+       "prompt_tokens": 35,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26399376100002314,
+       "finish": 0.5480573819999961,
+       "tokens": 19,
+       "logprobs": 19,
+       "prompt_tokens": 136,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2639987600000211,
+       "finish": 1.022455621000006,
+       "tokens": 48,
+       "logprobs": 48,
+       "prompt_tokens": 37,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26400372200001243,
+       "finish": 1.2975412130000166,
+       "tokens": 62,
+       "logprobs": 62,
+       "prompt_tokens": 36,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26400879700000246,
+       "finish": 0.49387317700001176,
+       "tokens": 16,
+       "logprobs": 16,
+       "prompt_tokens": 43,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.264014206000013,
+       "finish": 2.393956505999995,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 57,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26401999099999784,
+       "finish": 0.7550760980000177,
+       "tokens": 32,
+       "logprobs": 32,
+       "prompt_tokens": 409,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2640407469999957,
+       "finish": 2.3939654810000093,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 67,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2640464110000096,
+       "finish": 2.3939733130000036,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 49,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2640515530000016,
+       "finish": 1.3508246310000231,
+       "tokens": 63,
+       "logprobs": 63,
+       "prompt_tokens": 265,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.26405747900000165,
+       "finish": 2.3939818320000086,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 41,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2640635460000169,
+       "finish": 1.2574528850000206,
+       "tokens": 61,
+       "logprobs": 61,
+       "prompt_tokens": 40,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.54344762300002,
+       "finish": 2.718110967000001,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 38,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.548131355999999,
+       "finish": 2.7452392910000185,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 38,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.5961513370000091,
+       "finish": 0.9475103500000159,
+       "tokens": 24,
+       "logprobs": 24,
+       "prompt_tokens": 40,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.600287934000022,
+       "finish": 1.7716786070000126,
+       "tokens": 68,
+       "logprobs": 68,
+       "prompt_tokens": 35,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.69309443100002,
+       "finish": 2.9077662290000035,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 38,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.7863354160000142,
+       "finish": 1.67320160700001,
+       "tokens": 50,
+       "logprobs": 50,
+       "prompt_tokens": 41,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.9426842390000161,
+       "finish": 1.7717054770000118,
+       "tokens": 47,
+       "logprobs": 47,
+       "prompt_tokens": 38,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.9475447599999995,
+       "finish": 3.1944481069999995,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 40,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.9997462340000141,
+       "finish": 1.1135750480000013,
+       "tokens": 8,
+       "logprobs": 8,
+       "prompt_tokens": 197,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.9997530600000175,
+       "finish": 1.2267013310000152,
+       "tokens": 15,
+       "logprobs": 15,
+       "prompt_tokens": 40,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.0061419700000158,
+       "finish": 2.9562459889999957,
+       "tokens": 111,
+       "logprobs": 111,
+       "prompt_tokens": 149,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.0652642980000167,
+       "finish": 1.1619181949999984,
+       "tokens": 7,
+       "logprobs": 7,
+       "prompt_tokens": 285,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.147283382000012,
+       "finish": 3.372877435000021,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 35,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.1944082460000232,
+       "finish": 2.7959667199999956,
+       "tokens": 91,
+       "logprobs": 91,
+       "prompt_tokens": 37,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.2976649950000194,
+       "finish": 1.521150891000019,
+       "tokens": 13,
+       "logprobs": 13,
+       "prompt_tokens": 38,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.2976706860000036,
+       "finish": 3.517713581999999,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 792,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.2976772510000103,
+       "finish": 3.51779554700002,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 38,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.3509398140000144,
+       "finish": 3.0084242190000055,
+       "tokens": 98,
+       "logprobs": 98,
+       "prompt_tokens": 35,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.3778360040000166,
+       "finish": 2.394063996,
+       "tokens": 65,
+       "logprobs": 65,
+       "prompt_tokens": 106,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.383176843000001,
+       "finish": 3.568437787000022,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 259,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.5529823740000097,
+       "finish": 3.7641415810000183,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 40,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.6245075479999969,
+       "finish": 2.040080524000018,
+       "tokens": 27,
+       "logprobs": 27,
+       "prompt_tokens": 290,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.7063264049999987,
+       "finish": 3.918000078999995,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 64,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.7561599,
+       "finish": 3.976879423000014,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 39,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.7561666520000188,
+       "finish": 2.9857997040000157,
+       "tokens": 72,
+       "logprobs": 72,
+       "prompt_tokens": 37,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.8061384160000102,
+       "finish": 4.019685984000006,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 46,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.806145067000017,
+       "finish": 4.019715347000016,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 40,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.074688524999999,
+       "finish": 2.3136968390000163,
+       "tokens": 16,
+       "logprobs": 16,
+       "prompt_tokens": 128,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.3445773189999954,
+       "finish": 2.7717067660000225,
+       "tokens": 23,
+       "logprobs": 23,
+       "prompt_tokens": 38,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.482790331000018,
+       "finish": 4.142188818000022,
+       "tokens": 95,
+       "logprobs": 95,
+       "prompt_tokens": 38,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4827973120000024,
+       "finish": 2.6380916610000043,
+       "tokens": 11,
+       "logprobs": 11,
+       "prompt_tokens": 46,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4828033050000045,
+       "finish": 3.087367180000001,
+       "tokens": 36,
+       "logprobs": 36,
+       "prompt_tokens": 62,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4828096399999993,
+       "finish": 3.6709545209999987,
+       "tokens": 69,
+       "logprobs": 69,
+       "prompt_tokens": 180,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.482815060000007,
+       "finish": 3.5948491900000192,
+       "tokens": 64,
+       "logprobs": 64,
+       "prompt_tokens": 35,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.482820798000006,
+       "finish": 3.6966452470000206,
+       "tokens": 70,
+       "logprobs": 70,
+       "prompt_tokens": 41,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.482826215000017,
+       "finish": 4.7472269280000035,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 47,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.482831859000015,
+       "finish": 3.159795613,
+       "tokens": 40,
+       "logprobs": 40,
+       "prompt_tokens": 46,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.482836677000023,
+       "finish": 4.747254239,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 38,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.482842333999997,
+       "finish": 4.659014314000018,
+       "tokens": 123,
+       "logprobs": 123,
+       "prompt_tokens": 154,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.482848439999998,
+       "finish": 3.0085532239999964,
+       "tokens": 31,
+       "logprobs": 31,
+       "prompt_tokens": 53,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4828539439999986,
+       "finish": 2.8266291280000075,
+       "tokens": 21,
+       "logprobs": 21,
+       "prompt_tokens": 442,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4828597420000165,
+       "finish": 4.747268075000022,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 82,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4828656910000007,
+       "finish": 4.615178524000015,
+       "tokens": 120,
+       "logprobs": 120,
+       "prompt_tokens": 36,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.669676728000013,
+       "finish": 2.932250541000002,
+       "tokens": 15,
+       "logprobs": 15,
+       "prompt_tokens": 47,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.7718490729999985,
+       "finish": 4.4845636550000165,
+       "tokens": 95,
+       "logprobs": 95,
+       "prompt_tokens": 196,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.796218323000005,
+       "finish": 5.077603603,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 68,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.821815334000007,
+       "finish": 5.102047240000019,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 45,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.826690529000018,
+       "finish": 5.12497670800002,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 67,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.860282753000007,
+       "finish": 3.739935485000018,
+       "tokens": 51,
+       "logprobs": 51,
+       "prompt_tokens": 177,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.9565013030000102,
+       "finish": 3.9521154370000033,
+       "tokens": 58,
+       "logprobs": 58,
+       "prompt_tokens": 37,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.980786125999998,
+       "finish": 4.592536299000017,
+       "tokens": 91,
+       "logprobs": 91,
+       "prompt_tokens": 41,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.985999606000007,
+       "finish": 5.267354908000016,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 37,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.0342197650000173,
+       "finish": 5.297656320000016,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 35,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.039257503000016,
+       "finish": 5.313577033000001,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 203,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.039264574000015,
+       "finish": 3.2189094210000064,
+       "tokens": 11,
+       "logprobs": 11,
+       "prompt_tokens": 36,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.127651957000012,
+       "finish": 3.3994603659999996,
+       "tokens": 17,
+       "logprobs": 17,
+       "prompt_tokens": 260,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.1947363740000014,
+       "finish": 5.282475989000005,
+       "tokens": 117,
+       "logprobs": 117,
+       "prompt_tokens": 50,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.2417726430000187,
+       "finish": 5.4858824949999985,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 51,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.246316766999996,
+       "finish": 5.201534271000014,
+       "tokens": 109,
+       "logprobs": 109,
+       "prompt_tokens": 135,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.4259139549999986,
+       "finish": 5.655125229000021,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 34,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.4531928140000048,
+       "finish": 5.670160441999997,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 755,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.5530858190000174,
+       "finish": 4.331656597000006,
+       "tokens": 44,
+       "logprobs": 44,
+       "prompt_tokens": 58,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.553094044000005,
+       "finish": 3.858105318000014,
+       "tokens": 19,
+       "logprobs": 19,
+       "prompt_tokens": 41,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.619264570000013,
+       "finish": 4.249390653000006,
+       "tokens": 36,
+       "logprobs": 36,
+       "prompt_tokens": 83,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.623318052000002,
+       "finish": 4.07561199700001,
+       "tokens": 26,
+       "logprobs": 26,
+       "prompt_tokens": 61,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.720254355999998,
+       "finish": 4.747362164999998,
+       "tokens": 58,
+       "logprobs": 58,
+       "prompt_tokens": 105,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.725640104000007,
+       "finish": 5.9153601010000045,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 41,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.789278579000012,
+       "finish": 5.960594526000023,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 109,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.7946713329999966,
+       "finish": 5.9761250779999955,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 166,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.9016287740000166,
+       "finish": 4.405486312000022,
+       "tokens": 27,
+       "logprobs": 27,
+       "prompt_tokens": 404,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.9522358940000117,
+       "finish": 6.112065712000003,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 43,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.999413707000002,
+       "finish": 6.036743615999995,
+       "tokens": 121,
+       "logprobs": 121,
+       "prompt_tokens": 40,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.004341366999995,
+       "finish": 4.142372491000003,
+       "tokens": 8,
+       "logprobs": 8,
+       "prompt_tokens": 37,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.075724309999998,
+       "finish": 6.197296148000021,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 311,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.075737634999996,
+       "finish": 6.197318990000014,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 218,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.110198843000006,
+       "finish": 6.225361030000016,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 40,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.200707606000009,
+       "finish": 4.460677806999996,
+       "tokens": 15,
+       "logprobs": 15,
+       "prompt_tokens": 36,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.200720015000002,
+       "finish": 6.281818060999996,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 566,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.283256141999999,
+       "finish": 6.351503183999995,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 39,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.388840845000004,
+       "finish": 6.421629765000006,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 596,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.444428596000023,
+       "finish": 5.501804501999999,
+       "tokens": 63,
+       "logprobs": 63,
+       "prompt_tokens": 164,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.506984477000003,
+       "finish": 6.504813268000021,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 41,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.513679511000021,
+       "finish": 6.082713283000004,
+       "tokens": 97,
+       "logprobs": 97,
+       "prompt_tokens": 43,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.637464934000008,
+       "finish": 6.614858701000003,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 43,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.642758708000002,
+       "finish": 6.6282804260000034,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 37,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.6977978510000185,
+       "finish": 4.952585063000015,
+       "tokens": 15,
+       "logprobs": 15,
+       "prompt_tokens": 239,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.810544928000013,
+       "finish": 6.738337049000023,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 191,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.810552281000014,
+       "finish": 5.0285862050000105,
+       "tokens": 14,
+       "logprobs": 14,
+       "prompt_tokens": 39,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.810558466000003,
+       "finish": 6.738369188999997,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 41,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.810565385000018,
+       "finish": 6.0679728510000075,
+       "tokens": 80,
+       "logprobs": 80,
+       "prompt_tokens": 578,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.99534841900001,
+       "finish": 6.887097264000005,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 377,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.061455811000002,
+       "finish": 5.408159992999998,
+       "tokens": 22,
+       "logprobs": 22,
+       "prompt_tokens": 36,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.125210844999998,
+       "finish": 6.981980084000014,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 43,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.149996138999995,
+       "finish": 6.995438601000018,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 39,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.154624662000003,
+       "finish": 5.438741520000008,
+       "tokens": 19,
+       "logprobs": 19,
+       "prompt_tokens": 111,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.234846676000018,
+       "finish": 7.075592078,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 37,
+       "finish_reason": "length"
+      }
+     ],
+     "summary": {
+      "requests": 128,
+      "errors": 0,
+      "output_tokens": 10846,
+      "span_s": 7.075592078,
+      "throughput_tok_s": 1532.8752534679404,
+      "throughput_req_s": 18.090358882896584,
+      "ttft_s": {
+       "p50": 2.482806472500002,
+       "p90": 4.550815137900017,
+       "p99": 5.153374960790001,
+       "max": 5.234846676000018
+      },
+      "latency_s": {
+       "p50": 3.5816434885000206,
+       "p90": 6.205731602000014,
+       "p99": 6.991804801410017,
+       "max": 7.075592078
+      },
+      "tpot_s": {
+       "p50": 0.017158439604736495,
+       "p90": 0.01809325293007897,
+       "p99": 0.01940529839122473,
+       "max": 0.019718732000001182
+      },
+      "output_tokens_per_request": {
+       "p50": 97.5,
+       "p90": 128.0,
+       "p99": 128.0,
+       "max": 128.0
+      },
+      "peak_mem_mb": 22441.754624
+     },
+     "engine_setup_s": 108.136511622,
+     "vllm_stats": {
+      "engine_steps": 412,
+      "step_tokens": 25815.0,
+      "prompt_tokens": 14969,
+      "prompt_tokens_cached": 0,
+      "generation_tokens": 10846,
+      "preemptions": 0
+     }
+    },
+    {
+     "engine": "vllm_matched",
+     "mode": "closed",
+     "rate_req_s": null,
+     "rep": 0,
+     "arrival_seed": null,
+     "records": [
+      {
+       "arrival": 0.0,
+       "first": 0.09514120400001502,
+       "finish": 1.227286012999997,
+       "tokens": 61,
+       "logprobs": 61,
+       "prompt_tokens": 39,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2521846960000005,
+       "finish": 0.8872782360000144,
+       "tokens": 41,
+       "logprobs": 41,
+       "prompt_tokens": 65,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2521925860000067,
+       "finish": 2.3898745490000124,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 42,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25219950900000754,
+       "finish": 0.6531809479999993,
+       "tokens": 26,
+       "logprobs": 26,
+       "prompt_tokens": 60,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25220725799999855,
+       "finish": 2.389905958000014,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 44,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.252213716,
+       "finish": 0.5085913630000221,
+       "tokens": 17,
+       "logprobs": 17,
+       "prompt_tokens": 44,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25222007400000734,
+       "finish": 0.9163846640000202,
+       "tokens": 42,
+       "logprobs": 42,
+       "prompt_tokens": 47,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2522264370000187,
+       "finish": 2.3899212400000067,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 63,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25223190799999884,
+       "finish": 0.5633036160000131,
+       "tokens": 20,
+       "logprobs": 20,
+       "prompt_tokens": 46,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25223805699999957,
+       "finish": 2.38993382000001,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 273,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25224463600000036,
+       "finish": 0.9762388729999998,
+       "tokens": 45,
+       "logprobs": 45,
+       "prompt_tokens": 38,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25225036400001954,
+       "finish": 2.3899467610000045,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 35,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.252256712000019,
+       "finish": 1.2273639280000168,
+       "tokens": 60,
+       "logprobs": 60,
+       "prompt_tokens": 116,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2522794590000217,
+       "finish": 0.9488737290000131,
+       "tokens": 44,
+       "logprobs": 44,
+       "prompt_tokens": 42,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2522864190000007,
+       "finish": 2.3899582980000105,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 42,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25229236900000274,
+       "finish": 2.3899706520000166,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 583,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25229842500002064,
+       "finish": 2.3899822630000074,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 47,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2523047770000062,
+       "finish": 1.7169860460000166,
+       "tokens": 86,
+       "logprobs": 86,
+       "prompt_tokens": 391,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25231065500000227,
+       "finish": 1.580000049000006,
+       "tokens": 78,
+       "logprobs": 78,
+       "prompt_tokens": 34,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.252316742000005,
+       "finish": 2.389993838999999,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 35,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25232298400001696,
+       "finish": 1.7170142570000166,
+       "tokens": 86,
+       "logprobs": 86,
+       "prompt_tokens": 35,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25232891500002097,
+       "finish": 0.5385316459999956,
+       "tokens": 19,
+       "logprobs": 19,
+       "prompt_tokens": 136,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25233472600001505,
+       "finish": 1.0232189360000064,
+       "tokens": 48,
+       "logprobs": 48,
+       "prompt_tokens": 37,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25234100299999795,
+       "finish": 1.298691151000014,
+       "tokens": 62,
+       "logprobs": 62,
+       "prompt_tokens": 36,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25234691200000725,
+       "finish": 0.4832099639999967,
+       "tokens": 16,
+       "logprobs": 16,
+       "prompt_tokens": 43,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25235331999999744,
+       "finish": 2.3900053860000128,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 57,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25235948600001734,
+       "finish": 0.7468962640000143,
+       "tokens": 32,
+       "logprobs": 32,
+       "prompt_tokens": 409,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2523661870000069,
+       "finish": 2.390016413000012,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 67,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2523719890000109,
+       "finish": 2.3900273630000015,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 49,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25237806900000237,
+       "finish": 1.3459543150000002,
+       "tokens": 63,
+       "logprobs": 63,
+       "prompt_tokens": 265,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.25238398700000175,
+       "finish": 2.3900391859999957,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 41,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.2523897110000064,
+       "finish": 1.256697158999998,
+       "tokens": 61,
+       "logprobs": 61,
+       "prompt_tokens": 40,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.5330434500000081,
+       "finish": 2.7172230209999952,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 38,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.5386256600000081,
+       "finish": 2.744546353000004,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 38,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.5881018020000113,
+       "finish": 0.9490485299999989,
+       "tokens": 24,
+       "logprobs": 24,
+       "prompt_tokens": 40,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.5930058000000145,
+       "finish": 1.7672217669999952,
+       "tokens": 68,
+       "logprobs": 68,
+       "prompt_tokens": 35,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.6848244450000038,
+       "finish": 2.913646096000008,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 38,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.7787160620000009,
+       "finish": 1.6677090170000213,
+       "tokens": 50,
+       "logprobs": 50,
+       "prompt_tokens": 41,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.9423454790000108,
+       "finish": 1.7672496550000005,
+       "tokens": 47,
+       "logprobs": 47,
+       "prompt_tokens": 38,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 0.9490925489999995,
+       "finish": 3.2004210240000077,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 40,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.0024219550000169,
+       "finish": 1.1145973940000147,
+       "tokens": 8,
+       "logprobs": 8,
+       "prompt_tokens": 197,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.0024282349999964,
+       "finish": 1.227530440999999,
+       "tokens": 15,
+       "logprobs": 15,
+       "prompt_tokens": 40,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.0071352120000086,
+       "finish": 2.9631317120000062,
+       "tokens": 111,
+       "logprobs": 111,
+       "prompt_tokens": 149,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.0656284310000217,
+       "finish": 1.1627009960000123,
+       "tokens": 7,
+       "logprobs": 7,
+       "prompt_tokens": 285,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.148111044000018,
+       "finish": 3.379638880000016,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 35,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.195090988000004,
+       "finish": 2.8016741960000218,
+       "tokens": 91,
+       "logprobs": 91,
+       "prompt_tokens": 37,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.29882339400001,
+       "finish": 1.5168264140000076,
+       "tokens": 13,
+       "logprobs": 13,
+       "prompt_tokens": 38,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.2988293930000054,
+       "finish": 3.5259453980000046,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 792,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.2988349800000094,
+       "finish": 3.525972318000015,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 38,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.346068998000021,
+       "finish": 3.0159464740000033,
+       "tokens": 98,
+       "logprobs": 98,
+       "prompt_tokens": 35,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.3696505009999953,
+       "finish": 2.3901265260000173,
+       "tokens": 65,
+       "logprobs": 65,
+       "prompt_tokens": 106,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.3751324530000204,
+       "finish": 3.5766797130000043,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 259,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.5486492729999952,
+       "finish": 3.768847724000011,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 40,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.618568773000021,
+       "finish": 2.0351144390000115,
+       "tokens": 27,
+       "logprobs": 27,
+       "prompt_tokens": 290,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.700671964999998,
+       "finish": 3.924698262000021,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 64,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.750793726000012,
+       "finish": 3.982233373000014,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 39,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.7507990170000198,
+       "finish": 2.991830488000005,
+       "tokens": 72,
+       "logprobs": 72,
+       "prompt_tokens": 37,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.801319451000012,
+       "finish": 4.025663664999996,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 46,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 1.8013252400000113,
+       "finish": 4.0256900740000106,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 40,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.069884013999996,
+       "finish": 2.3068020560000093,
+       "tokens": 16,
+       "logprobs": 16,
+       "prompt_tokens": 128,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.340219224000009,
+       "finish": 2.7729623050000214,
+       "tokens": 23,
+       "logprobs": 23,
+       "prompt_tokens": 38,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4813639730000148,
+       "finish": 4.149715220000019,
+       "tokens": 95,
+       "logprobs": 95,
+       "prompt_tokens": 38,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.481370057000021,
+       "finish": 2.638521383000011,
+       "tokens": 11,
+       "logprobs": 11,
+       "prompt_tokens": 46,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.48137580300002,
+       "finish": 3.093834963000006,
+       "tokens": 36,
+       "logprobs": 36,
+       "prompt_tokens": 62,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.481381187000011,
+       "finish": 3.6765838130000077,
+       "tokens": 69,
+       "logprobs": 69,
+       "prompt_tokens": 180,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4813866519999976,
+       "finish": 3.601303733000009,
+       "tokens": 64,
+       "logprobs": 64,
+       "prompt_tokens": 35,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.481392633000013,
+       "finish": 3.700670303999999,
+       "tokens": 70,
+       "logprobs": 70,
+       "prompt_tokens": 41,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.481397957000013,
+       "finish": 4.7591045810000026,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 47,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4814034160000062,
+       "finish": 3.1670609370000022,
+       "tokens": 40,
+       "logprobs": 40,
+       "prompt_tokens": 46,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4814087200000188,
+       "finish": 4.759130943000002,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 38,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4814144290000115,
+       "finish": 4.669499798000004,
+       "tokens": 123,
+       "logprobs": 123,
+       "prompt_tokens": 154,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.481420369999995,
+       "finish": 3.0160906960000204,
+       "tokens": 31,
+       "logprobs": 31,
+       "prompt_tokens": 53,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4814261939999938,
+       "finish": 2.832333594000005,
+       "tokens": 21,
+       "logprobs": 21,
+       "prompt_tokens": 442,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.481432251000001,
+       "finish": 4.759145501000006,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 82,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.4814381980000064,
+       "finish": 4.626094582999997,
+       "tokens": 120,
+       "logprobs": 120,
+       "prompt_tokens": 36,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.6700965910000036,
+       "finish": 2.938921985999997,
+       "tokens": 15,
+       "logprobs": 15,
+       "prompt_tokens": 47,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.7730773279999994,
+       "finish": 4.4961538320000045,
+       "tokens": 95,
+       "logprobs": 95,
+       "prompt_tokens": 196,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.8018693049999968,
+       "finish": 5.092574733000021,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 68,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.8269573510000043,
+       "finish": 5.116008751999999,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 45,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.832396764000009,
+       "finish": 5.1391062600000055,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 67,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.8662257710000176,
+       "finish": 3.7442581220000193,
+       "tokens": 51,
+       "logprobs": 51,
+       "prompt_tokens": 177,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.9633734090000132,
+       "finish": 3.958456801000011,
+       "tokens": 58,
+       "logprobs": 58,
+       "prompt_tokens": 37,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.986912203000003,
+       "finish": 4.602633865000001,
+       "tokens": 91,
+       "logprobs": 91,
+       "prompt_tokens": 41,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 2.9919955630000175,
+       "finish": 5.279910276999999,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 37,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.0406591180000078,
+       "finish": 5.311154821000002,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 35,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.0460375160000126,
+       "finish": 5.326622027000013,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 203,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.0460435280000127,
+       "finish": 3.2244735590000175,
+       "tokens": 11,
+       "logprobs": 11,
+       "prompt_tokens": 36,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.1345560910000074,
+       "finish": 3.404584903,
+       "tokens": 17,
+       "logprobs": 17,
+       "prompt_tokens": 260,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.2006457150000074,
+       "finish": 5.295838466000021,
+       "tokens": 117,
+       "logprobs": 117,
+       "prompt_tokens": 50,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.2486808130000213,
+       "finish": 5.498615638000018,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 51,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.253546236999995,
+       "finish": 5.2153151900000125,
+       "tokens": 109,
+       "logprobs": 109,
+       "prompt_tokens": 135,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.4294128720000003,
+       "finish": 5.668635424000001,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 34,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.4611612049999962,
+       "finish": 5.684100251000018,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 755,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.56077624400001,
+       "finish": 4.341173794000014,
+       "tokens": 44,
+       "logprobs": 44,
+       "prompt_tokens": 58,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.5607822569999996,
+       "finish": 3.8650813280000023,
+       "tokens": 19,
+       "logprobs": 19,
+       "prompt_tokens": 41,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.6244941150000045,
+       "finish": 4.259132641999997,
+       "tokens": 36,
+       "logprobs": 36,
+       "prompt_tokens": 83,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.6287590290000082,
+       "finish": 4.082447064000007,
+       "tokens": 26,
+       "logprobs": 26,
+       "prompt_tokens": 61,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.7231536080000183,
+       "finish": 4.759235025999999,
+       "tokens": 58,
+       "logprobs": 58,
+       "prompt_tokens": 105,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.728686124999996,
+       "finish": 5.930409306000001,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 41,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.793206958000013,
+       "finish": 5.976921986999997,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 109,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.8006807040000012,
+       "finish": 5.992494800000003,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 166,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.908776863000014,
+       "finish": 4.416259023000009,
+       "tokens": 27,
+       "logprobs": 27,
+       "prompt_tokens": 404,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 3.9585762629999977,
+       "finish": 6.129319546999994,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 43,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.005172517000005,
+       "finish": 6.053352765,
+       "tokens": 121,
+       "logprobs": 121,
+       "prompt_tokens": 40,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.009541129000013,
+       "finish": 4.149927141000006,
+       "tokens": 8,
+       "logprobs": 8,
+       "prompt_tokens": 37,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.082522877000002,
+       "finish": 6.215990308000016,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 311,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.082529194000017,
+       "finish": 6.216015565000021,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 218,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.1172793660000195,
+       "finish": 6.243808114000018,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 40,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.209159230000012,
+       "finish": 4.471451513999995,
+       "tokens": 15,
+       "logprobs": 15,
+       "prompt_tokens": 36,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.209165589000008,
+       "finish": 6.300344580000001,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 566,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.292431350000015,
+       "finish": 6.3706092129999945,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 39,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.399758208000009,
+       "finish": 6.4404832289999945,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 596,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.454597333999999,
+       "finish": 5.514238523000017,
+       "tokens": 63,
+       "logprobs": 63,
+       "prompt_tokens": 164,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.518772420999994,
+       "finish": 6.524257419999998,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 41,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.523184506999996,
+       "finish": 6.099128440000015,
+       "tokens": 97,
+       "logprobs": 97,
+       "prompt_tokens": 43,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.649245941000004,
+       "finish": 6.634600597000002,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 43,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.653593058000013,
+       "finish": 6.648115633000003,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 37,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.7099258979999945,
+       "finish": 4.966358538999998,
+       "tokens": 15,
+       "logprobs": 15,
+       "prompt_tokens": 239,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.822673293999998,
+       "finish": 6.757899306000013,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 191,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.822679619000013,
+       "finish": 5.042050831000012,
+       "tokens": 14,
+       "logprobs": 14,
+       "prompt_tokens": 39,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.822685360000008,
+       "finish": 6.757924470000006,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 41,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 4.822691229000014,
+       "finish": 6.143763572000012,
+       "tokens": 84,
+       "logprobs": 84,
+       "prompt_tokens": 578,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.009198417000022,
+       "finish": 6.907682243000011,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 377,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.07619406500001,
+       "finish": 5.420940518999998,
+       "tokens": 22,
+       "logprobs": 22,
+       "prompt_tokens": 36,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.139347602000015,
+       "finish": 7.002727947000011,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 43,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.163780912000021,
+       "finish": 7.015919407000013,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 39,
+       "finish_reason": "length"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.168448906000009,
+       "finish": 5.45168595200002,
+       "tokens": 19,
+       "logprobs": 19,
+       "prompt_tokens": 111,
+       "finish_reason": "stop"
+      },
+      {
+       "arrival": 0.0,
+       "first": 5.248123692999997,
+       "finish": 7.095699380000013,
+       "tokens": 128,
+       "logprobs": 128,
+       "prompt_tokens": 37,
+       "finish_reason": "length"
+      }
+     ],
+     "summary": {
+      "requests": 128,
+      "errors": 0,
+      "output_tokens": 10850,
+      "span_s": 7.095699380000013,
+      "throughput_tok_s": 1529.0952193637013,
+      "throughput_req_s": 18.039095675442745,
+      "ttft_s": {
+       "p50": 2.4813784950000155,
+       "p90": 4.561002937199998,
+       "p99": 5.167188547620012,
+       "max": 5.248123692999997
+      },
+      "latency_s": {
+       "p50": 3.5889917230000066,
+       "p90": 6.22435332970002,
+       "p99": 7.0123577128000125,
+       "max": 7.095699380000013
+      },
+      "tpot_s": {
+       "p50": 0.017231603188235353,
+       "p90": 0.01814789904976744,
+       "p99": 0.019629209279336025,
+       "max": 0.02005514457142762
+      },
+      "output_tokens_per_request": {
+       "p50": 97.5,
+       "p90": 128.0,
+       "p99": 128.0,
+       "max": 128.0
+      },
+      "peak_mem_mb": 5270.274048
+     },
+     "engine_setup_s": 82.85059216599998,
+     "vllm_stats": {
+      "engine_steps": 412,
+      "step_tokens": 25819.0,
+      "prompt_tokens": 14969,
+      "prompt_tokens_cached": 0,
+      "generation_tokens": 10850,
+      "preemptions": 0
+     }
+    }
+   ]
+  }
+ ],
+ "vllm": {
+  "version": "0.35.0",
+  "settings": {
+   "vllm_shipped_B32": {
+    "args": {
+     "model": "Qwen/Qwen2.5-1.5B-Instruct",
+     "dtype": "bfloat16",
+     "max_num_seqs": 32,
+     "seed": 0
+    },
+    "sampling": {
+     "temperature": 0.0,
+     "logprobs": 0,
+     "detokenize": false
+    },
+    "resolved": {
+     "max_num_batched_tokens": 8192,
+     "enable_chunked_prefill": true,
+     "enable_prefix_caching": true,
+     "block_size": 64,
+     "num_gpu_blocks": 9824,
+     "gpu_memory_utilization": null,
+     "cudagraph_mode": "FULL_AND_PIECEWISE",
+     "compilation_mode": "3",
+     "max_model_len": 32768
+    }
+   },
+   "vllm_matched_B32": {
+    "args": {
+     "model": "Qwen/Qwen2.5-1.5B-Instruct",
+     "dtype": "bfloat16",
+     "max_num_seqs": 32,
+     "seed": 0,
+     "enable_prefix_caching": false,
+     "block_size": 16,
+     "num_gpu_blocks_override": 1864,
+     "max_model_len": 2048
+    },
+    "sampling": {
+     "temperature": 0.0,
+     "logprobs": 0,
+     "detokenize": false
+    },
+    "resolved": {
+     "max_num_batched_tokens": 8192,
+     "enable_chunked_prefill": true,
+     "enable_prefix_caching": false,
+     "block_size": 16,
+     "num_gpu_blocks": 1864,
+     "gpu_memory_utilization": null,
+     "cudagraph_mode": "FULL_AND_PIECEWISE",
+     "compilation_mode": "3",
+     "max_model_len": 2048
+    }
+   }
+  },
+  "env": {
+   "python": "3.12.10",
+   "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+   "torch": "2.14.0+cu130",
+   "cuda": "13.0",
+   "gpu": "NVIDIA L4",
+   "cpu": "unknown",
+   "cpu_count": 17,
+   "triton": "3.8.0",
+   "transformers": "5.25.1",
+   "tokenizers": "0.23.3",
+   "numpy": "2.3.5",
+   "vllm": "0.35.0"
+  },
+  "container_s": 229.16460752487183
+ },
+ "local_wall_s": 255.39075422286987
+}
