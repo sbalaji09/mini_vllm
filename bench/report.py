@@ -144,6 +144,20 @@ def microbench_section(path, doc):
     return "\n".join(lines)
 
 
+def sampler_section(path, doc):
+    m = doc["sampler_microbench"]
+    c = m["config"]
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · bf16 logits over {c['vocab']:,} columns (std {c['logit_std']:g}), "
+             f"{doc['env']['gpu']}, git `{doc['git']['sha'][:7]}`; median of 5 × 50 calls. Old path: fp32 copy, divide by "
+             "a temperature tensor, log_softmax, argmax, gather. K4: one pass per row.\n",
+             "| rows | old path (ms) | K4 kernel (ms) | speedup | argmax identical | max \\|logprob error\\| | rows with a tied max |",
+             "|---|---|---|---|---|---|---|"]
+    for R, r in m["results"].items():
+        lines.append(f"| {R} | {r['old_ms']['median_ms']:.3f} | {r['kernel_ms']['median_ms']:.3f} | {r['speedup']:.1f}× | "
+                     f"{'yes' if r['ids_equal'] else '**no**'} | {r['lp_max_abs_err']:.1e} | {r['rows_with_tied_max']} |")
+    return "\n".join(lines)
+
+
 def measurements_section(path, doc):
     m = doc["pytest"]["measurements"]
     lines = [f"Source: [`{rel(path)}`]({rel(path)})\n",
@@ -439,6 +453,7 @@ def main():
         ("Kernel engine vs vLLM", "bench_vllm", vllm_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
+        ("Greedy sampler: K4 kernel vs the torch path", "bench_sampler_microbench", sampler_section),
         ("GPU tests", "bench_tests", tests_section),
         ("Numerical checks (GPU)", "bench_tests", measurements_section),
         ("CPU tests", "tests_cpu", tests_section),
