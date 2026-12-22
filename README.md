@@ -386,8 +386,8 @@ the per-token logprobs the GRPO work added (a full fp32 log-softmax every step u
 they are not the same engine. Both sides ran in the same round for that reason. Back to back is as close as it gets: the two sides run in
 separate containers (different images), possibly on different hosts, and the host CPU is not
 reported. With the engine code unchanged (the Dec 21 and Dec 22 07:12 rounds below), my
-throughput moved 1.1% at B=32 and 1.6% at B=128 between rounds, and in the K4 round the host
-ran prefill 2.3 to 3.5% faster. Read the ratio as good to a few percent.
+throughput moved 1.1% at B=32 and 1.6% at B=128 between rounds, and in the K4 round prefill took
+2.3 to 3.4% less time. Read the ratio as good to a few percent.
 
 Three rounds, each with its file:
 
@@ -400,8 +400,9 @@ Three rounds, each with its file:
 Matching the work changed two things at once (adding vLLM's logprob, dropping its
 detokenization). Together they moved vLLM shipped by −0.6% at B=32 and +1.3% at B=128, inside
 cross-round noise, and neither was measured on its own. The K4 round moved my engine's
-throughput by +2.1% at B=32 and +4.9% at B=128, but not all of that is K4: its prefill, which
-K4 does not touch, also got 2.3 to 3.5% faster, so that round's host was faster too. Only the
+throughput by +2.1% at B=32 and +4.9% at B=128, but not all of that is K4: its prefill, where K4
+only picks each request's first token (tens of milliseconds over a run at most), also took 2.3
+to 3.4% less time, so that round's host was faster too. Only the
 decode step belongs to K4. At B=128 it went from 33.7 ms (33.3 ms in the Dec 21 round) to
 31.4 ms, the 2.2 ms per step the [sampler microbenchmark](#greedy-sampler-k4-kernel-vs-the-torch-path)
 predicts, worth about 3.7% of throughput. At B=32 it went from 21.5 to 21.2 ms against
