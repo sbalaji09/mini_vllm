@@ -170,8 +170,9 @@ P99_SENSITIVITY_MULTIPLES = (1.8, 1.9, 2.2, 2.5)
 
 
 def _ratio(ts, hs, tc, hc):
-    """continuous / static at a budget. A lower bound only when static's side is a real crossing;
-    two censored sides give the ratio at the top rate tested, which bounds nothing."""
+    """continuous / static at a budget. Both real crossings: the ratio. Static censored (its side is a
+    floor) and continuous crossing: an upper bound. Continuous censored: no bound, because its top
+    rates can be past its own capacity. Both censored: the ratio at the top rate tested."""
     if ts is None or tc is None:
         return "–"
     if hs == "at least":   # static's side is a floor
@@ -251,7 +252,8 @@ def p99_section(path, doc):
                        .replace("× (continuous under budget at every rate)", " †").replace("×", ""))
         lines.append(f"| {label} | {show(ts, hs)} | {show(tc, hc)} | {_ratio(ts, hs, tc, hc)} | {', '.join(per)} |")
     lines += ["", "† continuous under budget at every rate. Not a lower bound: at its top rates continuous is past its own "
-              "capacity (latency drift above 1.3), where a finite run's P99 stays under the budget only because the run ends."]
+              f"capacity (mean latency drift {_latency_drift(g[(rates[-2], cont)]):.2f} and {_latency_drift(g[(rates[-1], cont)]):.2f} "
+              f"at {rates[-2]:g} and {rates[-1]:g} req/s), where a finite run's P99 stays under the budget only because the run ends."]
     return "\n".join(lines)
 
 
