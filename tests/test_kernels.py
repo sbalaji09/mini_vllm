@@ -161,10 +161,11 @@ def test_k3_bf16_tolerance_catches_a_wrong_block(measure):
     assert rel > BF16_MAX_ELEMENTWISE_REL
 
 
-# K4: argmax + logprob per row. bench_smoke_sampler_microbench_20261222T075725Z.json measured a
-# max |logprob error| of 4.8e-7 against fp32 log_softmax over bf16 logits (151,936 columns, std
-# 4): a few fp32 ulps from summing the row in 4096-wide chunks instead of torch's order. The
-# bound is 4x that; a dropped rescale or a wrong max is off by orders of magnitude more.
+# K4: argmax + logprob per row. Against fp32 log_softmax over bf16 logits (151,936 columns, std
+# 4) the max |logprob error| measured 4.8e-7 (bench_sampler_microbench_20261222T185143Z.json)
+# and 5.7e-7 on this test's rows (bench_tests_20261222T080836Z.json): a few fp32 ulps from
+# summing the row in 4096-wide chunks instead of torch's order. The bound is 3.5x the larger;
+# a dropped rescale or a wrong max is off by orders of magnitude more (3.69 measured).
 K4_LOGPROB_ATOL = 2e-6
 
 
@@ -176,6 +177,7 @@ def test_k4_argmax_logprob(measure):
     ties = {0: (5, 4100, 150000), 1: (8191, 8192), 2: (100, 101)}
     for row, cols in ties.items():
         logits[row, list(cols)] = 40.0
+    logits[3, :2 * 4096 + 7] = float("-inf")   # a masked prefix longer than the first chunks
     ref_ids = logits.argmax(-1)
     ref_lp = torch.log_softmax(logits.float(), dim=-1).gather(1, ref_ids[:, None]).squeeze(1)
     ids, lp = argmax_logprob(logits)
@@ -185,3 +187,23 @@ def test_k4_argmax_logprob(measure):
     assert [ids[r].item() for r in ties] == [cols[0] for cols in ties.values()]
     assert torch.equal(ids, ref_ids)
     assert err.max().item() <= K4_LOGPROB_ATOL
+
+
+def test_sampler_mixed_batch_matches_its_parts():
+    """sample() on a batch mixing greedy and sampled rows: greedy rows are K4's argmax and
+    logprob, and sampled rows draw exactly what they draw when the batch is all sampled (the
+    path that runs their full tempered log_softmax)."""
+    import paged_kernel_engine as pke
+    from paged_attention import argmax_logprob
+    from types import SimpleNamespace as NS
+    g = torch.Generator(device="cuda").manual_seed(1)
+    logits = (torch.randn(9, 151936, device="cuda", generator=g) * 4).to(torch.bfloat16)
+    spec = [(0, 1), (1, 1), (0.7, 1), (0, 1), (1, 0.9), (1.3, 1), (0, 1), (1, 0.5), (0.9, 0.95)]
+    reqs = lambda: [NS(temperature=t, top_p=p, generator=pke._generator(i)) for i, (t, p) in enumerate(spec)]
+    ids, lps = pke.sample(logits, reqs())
+    greedy = [i for i, (t, _) in enumerate(spec) if t == 0]
+    sampled = [i for i, (t, _) in enumerate(spec) if t > 0]
+    k_ids, k_lps = argmax_logprob(logits)
+    assert torch.equal(ids[greedy], k_ids[greedy]) and torch.equal(lps[greedy], k_lps[greedy])
+    alone_ids, alone_lps = pke.sample(logits[sampled], [reqs()[i] for i in sampled])
+    assert torch.equal(ids[sampled], alone_ids) and torch.equal(lps[sampled], alone_lps)

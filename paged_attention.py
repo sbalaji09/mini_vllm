@@ -318,7 +318,8 @@ def argmax_logprob_kernel(logits_ptr, ids_ptr, lp_ptr, n_cols, row_stride, BLOCK
         # within a chunk breaks ties left, so ties resolve to the first index, as torch.argmax
         best = tl.where(bm > m, start + tl.argmax(x, axis=0), best)
         m_new = tl.maximum(m, bm)
-        s = s * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), axis=0)
+        # while every column so far is -inf (a masked prefix), exp(-inf - -inf) would be NaN
+        s = tl.where(m_new == float("-inf"), 0.0, s * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), axis=0))
         m = m_new
     tl.store(ids_ptr + row, best.to(tl.int64))
     tl.store(lp_ptr + row, -tl.log(s))   # log_softmax at the argmax: m - m - log(sum exp(x - m))

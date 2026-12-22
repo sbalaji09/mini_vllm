@@ -58,7 +58,6 @@ if DEVICE == "cuda":
     from paged_attention import argmax_logprob, paged_decode_batched  # noqa: E402
 else:
     paged_decode_batched = _paged_decode_torch
-    argmax_logprob = _argmax_logprob_torch
 
 
 def _block_tables_tensor(tables):
@@ -240,16 +239,22 @@ def sample(logits, reqs):
     its smallest probability are kept). Greedy rows (temperature 0) take argmax of the raw
     logits, exactly as before sampling existed.
     """
-    dev = logits.device
-    # Every row's argmax and its T=1 logprob in one pass, without a [R, vocab] fp32 copy: that
-    # is all a greedy row needs.
-    ids, lps = argmax_logprob(logits)
+    dev, R = logits.device, logits.shape[0]
     sampled = [i for i, r in enumerate(reqs) if r.temperature > 0]
+    if len(sampled) < R:
+        # Every row's argmax and its T=1 logprob in one pass, without a [R, vocab] fp32 copy:
+        # that is all a greedy row needs. Sampled rows overwrite theirs below.
+        ids, lps = (argmax_logprob if logits.is_cuda else _argmax_logprob_torch)(logits)
+    else:
+        ids = torch.empty(R, dtype=torch.long, device=dev)
+        lps = torch.empty(R, dtype=torch.float32, device=dev)
     if sampled:
         rows = torch.tensor(sampled, device=dev)
         temps = torch.tensor([reqs[i].temperature for i in sampled], device=dev)
-        # sampled rows need their whole tempered distribution for the CDF anyway
-        logp = torch.log_softmax(logits[rows].float() / temps[:, None], dim=-1)
+        # sampled rows need their whole tempered distribution for the CDF anyway; an all-sampled
+        # batch (a GRPO rollout) skips the gather copy
+        sub = logits if len(sampled) == R else logits[rows]
+        logp = torch.log_softmax(sub.float() / temps[:, None], dim=-1)
         top_p = torch.tensor([reqs[i].top_p for i in sampled], device=dev)
         u = torch.cat([torch.rand(1, generator=reqs[i].generator, dtype=torch.float64) for i in sampled]).to(dev)
         # float64: an fp32 CDF over 151,936 tokens can't resolve tokens below ~1e-7 of mass
