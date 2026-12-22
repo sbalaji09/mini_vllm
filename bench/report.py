@@ -171,29 +171,47 @@ def p99_section(path, doc):
     static, cont = "paged_kernel_static", "paged_kernel_graphs_bp_min4"
     rates = sorted(c["rates_req_s"])
     mean = lambda rs, f: statistics.mean(f(r["summary"]) for r in rs)
-    pts = {e: [(r, mean(g[(r, e)], lambda s: s["latency_s"]["p99"]), mean(g[(r, e)], lambda s: s["ttft_s"]["p99"]),
-                mean(g[(r, e)], lambda s: s["throughput_tok_s"])) for r in rates] for e in (static, cont)}
+    curve = lambda rs_of: [(r, mean(rs_of(r), lambda s: s["latency_s"]["p99"]), mean(rs_of(r), lambda s: s["ttft_s"]["p99"]),
+                            mean(rs_of(r), lambda s: s["throughput_tok_s"])) for r in rates]
+    pts = {e: curve(lambda r: g[(r, e)]) for e in (static, cont)}
+    # each rep's own curve (reps share arrival seeds across policies), for the spread of N
+    rep_pts = [{e: curve(lambda r: [x for x in g[(r, e)] if x["rep"] == k]) for e in (static, cont)}
+               for k in range(c["reps"])]
     lines = [f"Source: [`{rel(path)}`]({rel(path)}) · workload `{c['workload']}`, N={c['n']} per rate, Poisson, "
              f"B={c['max_batch_size']}, max_new_tokens={c['max_new_tokens']}, {c['reps']} reps, {doc['env']['gpu']}, "
              f"git `{doc['git']['sha'][:7]}`. Both policies run the same engine (kernel engine, CUDA graphs, batched "
              "prefill); `paged_kernel_static` admits only into an empty engine.\n",
-             "| offered req/s | static tok/s | continuous tok/s | static P99 latency (s) | continuous P99 latency (s) | static P99 TTFT (s) | continuous P99 TTFT (s) |",
-             "|---|---|---|---|---|---|---|"]
+             "| offered req/s | static tok/s | continuous tok/s | static P99 latency (s) | continuous P99 latency (s) | static P99 TTFT (s) | continuous P99 TTFT (s) | delivered ÷ offered req/s: static / continuous |",
+             "|---|---|---|---|---|---|---|---|"]
     for i, r in enumerate(rates):
         S, C = g[(r, static)], g[(r, cont)]
         f = lambda rs, k: fmt([x["summary"][k]["p99"] for x in rs], 2)
+        # below ~0.95 the queue is growing over the run (finite N also trims it slightly at every rate)
+        kept = lambda rs: mean(rs, lambda s: s["throughput_req_s"]) / r
         lines.append(f"| {r:g} | {fmt([x['summary']['throughput_tok_s'] for x in S])} | {fmt([x['summary']['throughput_tok_s'] for x in C])} | "
-                     f"{f(S, 'latency_s')} | {f(C, 'latency_s')} | {f(S, 'ttft_s')} | {f(C, 'ttft_s')} |")
+                     f"{f(S, 'latency_s')} | {f(C, 'latency_s')} | {f(S, 'ttft_s')} | {f(C, 'ttft_s')} | {kept(S):.2f} / {kept(C):.2f} |")
+    # decode rows per decode step: output tokens minus each request's first token (from prefill)
+    occ = lambda rs: statistics.mean((x["summary"]["output_tokens"] - x["summary"]["requests"]) / x["phases"]["steps"] for x in rs)
+    step = lambda rs: statistics.mean(1000 * x["phases"]["decode_retire_s"] / x["phases"]["steps"] for x in rs)
+    lines += ["", f"Where static loses, at {rates[-1]:g} req/s (both saturated, B={c['max_batch_size']} slots): static decodes "
+              f"{occ(g[(rates[-1], static)]):.1f} rows per step at {step(g[(rates[-1], static)]):.1f} ms, continuous "
+              f"{occ(g[(rates[-1], cont)]):.1f} rows at {step(g[(rates[-1], cont)]):.1f} ms. Static prefills in "
+              f"{statistics.mean(x['phases']['admitting_steps'] for x in g[(rates[-1], static)]):.0f} admissions, continuous in "
+              f"{statistics.mean(x['phases']['admitting_steps'] for x in g[(rates[-1], cont)]):.0f}."]
     unloaded = pts[cont][0][1]
     lines += ["", f"Continuous P99 latency at {rates[0]:g} req/s (the budget unit): {unloaded:.2f} s.", "",
-              "| budget | static tok/s at budget | continuous tok/s at budget | continuous ÷ static |", "|---|---|---|---|"]
+              "| budget | static tok/s at budget | continuous tok/s at budget | continuous ÷ static | per rep |", "|---|---|---|---|---|"]
     budgets = [(f"P99 latency ≤ {k}× = {k * unloaded:.2f} s" + (" (headline)" if k == P99_HEADLINE_MULTIPLE else ""), 1, k * unloaded)
                for k in P99_LATENCY_MULTIPLES] + [(f"P99 TTFT ≤ {t:g} s", 2, t) for t in P99_TTFT_BUDGETS_S]
     for label, col, budget in budgets:
         (ts, hs), (tc, hc) = (_throughput_at([(p[0], p[col], p[3]) for p in pts[e]], budget) for e in (static, cont))
         show = lambda t, h: "never meets it" if t is None else (f"≥ {t:.0f}" if h == "at least" else f"{t:.0f}")
         ratio = "–" if ts is None or tc is None else (f"{'≥ ' if hc == 'at least' else ''}{tc / ts:.2f}×")
-        lines.append(f"| {label} | {show(ts, hs)} | {show(tc, hc)} | {ratio} |")
+        per = []
+        for rp in rep_pts:
+            (a, ha), (z, hz) = (_throughput_at([(p[0], p[col], p[3]) for p in rp[e]], budget) for e in (static, cont))
+            per.append("–" if a is None or z is None else f"{'≥' if hz == 'at least' else ''}{z / a:.2f}")
+        lines.append(f"| {label} | {show(ts, hs)} | {show(tc, hc)} | {ratio} | {', '.join(per)} |")
     return "\n".join(lines)
 
 
