@@ -24,7 +24,7 @@ triton 3.7.0, transformers 5.10.2.
 | Full generation through the kernel (`paged_kernel_engine.py`), same 1000 prompts | 570.1 ± 2.6 tok/s eager. 866.9 ± 4.8 tok/s with the decode step replayed from CUDA graphs. The engine started at 212.7 tok/s before its K/V writes were vectorized | [closed](bench/results/bench_closed_20261218T065144Z.json), [profile](bench/results/bench_profile_20261218T054219Z.json) |
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× static**, P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
-| Greedy sampler in one Triton pass (K4: argmax and its logprob per row, no [rows, vocab] fp32 copy) | 2.273 → 0.068 ms at 128 rows, 0.194 → 0.064 ms at 32; argmax identical, logprob within 4.8e-7. The B=128 decode step drops from 33.7 to 31.4 ms in the vLLM comparison below, the 2.2 ms the microbenchmark predicts | [sampler](bench/results/bench_sampler_microbench_20261222T185143Z.json), [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
+| Greedy sampler in one Triton pass (K4: argmax and its logprob per row, no [rows, vocab] fp32 copy) | 2.279 → 0.066 ms at 128 rows, 0.177 → 0.061 ms at 32; argmax identical, logprob within 4.8e-7. In the vLLM comparison the B=128 decode step drops 1.8 to 2.2 ms (33.3 and 33.7 ms in the two old-sampler rounds, 31.4 ms with K4), against the 2.2 ms the microbenchmark predicts; at B=32 the gain is inside host drift | [sampler](bench/results/bench_sampler_microbench_20261222T203632Z.json), [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
 | vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **59% of vLLM's throughput at B=32, 53% at B=128.** 1,036.3 ± 1.6 vs 1,744.9 ± 21.7 tok/s (vLLM as shipped) and 1,744.4 ± 13.3 (vLLM with my KV budget, no prefix caching) at B=32. 1,930.3 ± 2.2 vs 3,670.4 ± 41.9 and 3,631.7 ± 59.3 at B=128. Both sides take the same number of steps; prefill and per-step cost make the gap: see [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1) | Mean \|Δ\| 0.0128 nats vs a bf16 trainer, 0.0117 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.29% of tokens. The sampled token's rank differs for 1.71% of tokens and the top-1 token for 0.58% (vs the bf16 trainer) | [mismatch](bench/results/bench_mismatch_20261221T051652Z.json) |
@@ -290,8 +290,10 @@ cover reference counting, the fork layout and tail copy, that a sample growing p
 block never touches the shared ones, and that any free order returns every block.
 
 **Sampling and logprobs.** GRPO needs a group's samples to differ and needs the sampling
-policy's logprob of every token. `sample()` runs outside the CUDA graph on its logits: fp32
-`log_softmax(logits / T)`, then one uniform per row from that request's own CPU
+policy's logprob of every token. `sample()` runs outside the CUDA graph on its logits. Greedy
+rows go through one Triton pass (K4, [below](#against-real-vllm)) that returns the argmax and
+its logprob. Sampled rows get fp32 `log_softmax(logits / T)`, then one uniform per row from
+that request's own CPU
 `torch.Generator`, inverted through the CDF of the top-p nucleus. Each sample of a
 `submit_group` group draws its own first token from the shared prompt logits. Temperature 0 is
 argmax of the raw logits, bit-identical to the greedy engine. The CDF is inverted in vocab
@@ -368,8 +370,11 @@ runs take 1,020 decode steps; a sampled step costs 36.1 ms against 31.6 ms (mean
 That 4.5 ms is what a
 sampled step adds, not profiled separately: float64 exp and cumsum over 128 × 151,936
 probabilities, a per-row draw from each request's CPU generator and its copy to the GPU. The
-three reps share seeds, so their spread is timing noise, not sampling variance. Every engine now also computes the fp32 log-softmax for the logprobs;
-the greedy groups here still produce exactly the 118,128 tokens of the earlier sharing run.
+three reps share seeds, so their spread is timing noise, not sampling variance. Both numbers
+predate the K4 kernel: then every row, greedy ones included, paid a full fp32 log-softmax, so
+part of the greedy 31.6 ms is that cost. A sampled batch does the same work now as it did then,
+minus a full-batch argmax; these runs were not repeated. The greedy groups here still produce
+exactly the 118,128 tokens of the earlier sharing run.
 
 ## Against real vLLM
 
@@ -379,8 +384,8 @@ round on Modal L4s with both sides doing the same per-token work (21.6 GPU-minut
 1,036 and 1,930 tok/s. The Dec 18 numbers in the rows above are 1,034 and 2,018, which is why
 both sides ran in the same round. Back to back is as close as it gets: the two sides run in
 separate containers (different images), possibly on different hosts, and the host CPU is not
-reported. Between Dec 18 and this round my engine moved 4% at B=128, about the error that
-leaves in the ratio.
+reported. With the engine code unchanged, its B=128 throughput moved 9% between Dec 18 and the
+07:12 round below, which is the size of error that leaves in the ratio.
 
 Three rounds, each with its file:
 
@@ -392,12 +397,16 @@ Three rounds, each with its file:
 
 Matching the work changed two things at once (adding vLLM's logprob, dropping its
 detokenization). Together they moved vLLM shipped by −0.6% at B=32 and +1.3% at B=128, inside
-cross-round noise, and neither was measured on its own. The K4 round moved my engine by
-+2.1% and +4.9% while vLLM moved +0.3% and +1.1%. At B=128 my decode step went from 33.7 to
+cross-round noise, and neither was measured on its own. The K4 round moved my engine's
+throughput by +2.1% at B=32 and +4.9% at B=128, but not all of that is K4: its prefill, which
+K4 does not touch, also got 2.4 to 3.5% faster, so that round's host was faster too. Only the
+decode step belongs to K4. At B=128 it went from 33.7 ms (33.3 ms in the Dec 21 round) to
 31.4 ms, the 2.2 ms per step the [sampler microbenchmark](#greedy-sampler-k4-kernel-vs-the-torch-path)
-predicts. At B=32 it went from 21.5 to 21.2 ms against 0.13 ms predicted; I can't separate
-the rest from host drift. Greedy output is unchanged: the engine produced the same 83,800 and
-84,263 tokens in both rounds.
+predicts, worth about 3.7% of throughput. At B=32 it went from 21.5 to 21.2 ms against
+0.13 ms predicted, so the 58% → 59% move there is mostly drift. Greedy output is unchanged:
+every request produced the same number of tokens in both rounds. The vLLM round ran before a
+guard for fully masked chunks was added to K4; the microbenchmark after it shows the same
+kernel time.
 
 **Method.** vLLM is a baseline only. It lives in
 [`bench/vllm_baseline.py`](bench/vllm_baseline.py), in its own Modal image with vLLM pinned
@@ -912,45 +921,46 @@ Source: [`bench/results/bench_microbench_20261218T010752Z.json`](bench/results/b
 
 ### Greedy sampler: K4 kernel vs the torch path
 
-Source: [`bench/results/bench_sampler_microbench_20261222T185143Z.json`](bench/results/bench_sampler_microbench_20261222T185143Z.json) · bf16 logits over 151,936 columns (std 4), NVIDIA L4, git `5444409`; median of 5 × 50 calls. Old path: fp32 copy, divide by a temperature tensor, log_softmax, argmax, gather. K4: one pass per row.
+Source: [`bench/results/bench_sampler_microbench_20261222T203632Z.json`](bench/results/bench_sampler_microbench_20261222T203632Z.json) · bf16 logits over 151,936 columns (std 4), NVIDIA L4, git `9af5576`; median of 5 × 50 calls. Old path: fp32 copy, divide by a temperature tensor, log_softmax, argmax, gather. K4: one pass per row.
 
 | rows | old path (ms) | K4 kernel (ms) | speedup | argmax identical | max \|logprob error\| | rows with a tied max |
 |---|---|---|---|---|---|---|
-| 1 | 0.138 | 0.050 | 2.8× | yes | 2.4e-07 | 0 |
-| 32 | 0.194 | 0.064 | 3.0× | yes | 4.8e-07 | 1 |
-| 128 | 2.273 | 0.068 | 33.2× | yes | 4.8e-07 | 5 |
+| 1 | 0.134 | 0.050 | 2.7× | yes | 2.4e-07 | 0 |
+| 32 | 0.177 | 0.061 | 2.9× | yes | 4.8e-07 | 1 |
+| 128 | 2.279 | 0.066 | 34.5× | yes | 4.8e-07 | 5 |
 
 ### GPU tests
 
-Source: [`bench/results/bench_tests_20261222T080836Z.json`](bench/results/bench_tests_20261222T080836Z.json)
+Source: [`bench/results/bench_tests_20261222T203821Z.json`](bench/results/bench_tests_20261222T203821Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | passed | 5.208 |
-| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.933 |
-| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.29 |
+| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | passed | 5.044 |
+| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.453 |
+| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.295 |
 | `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.001 |
-| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.946 |
-| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.932 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.822 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.748 |
-| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.501 |
-| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.455 |
-| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.257 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.563 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.899 |
-| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | passed | 10.882 |
-| `tests/test_kernels.py::test_k0_softmax` | passed | 0.131 |
-| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.352 |
-| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.251 |
-| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.274 |
-| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.019 |
+| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.847 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 13.008 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.813 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.699 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.264 |
+| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.445 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.219 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.561 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.921 |
+| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | passed | 10.762 |
+| `tests/test_kernels.py::test_k0_softmax` | passed | 0.136 |
+| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.348 |
+| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.256 |
+| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.26 |
+| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.029 |
 | `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.009 |
 | `tests/test_kernels.py::test_k4_argmax_logprob` | passed | 0.004 |
+| `tests/test_kernels.py::test_sampler_mixed_batch_matches_its_parts` | passed | 0.03 |
 
 ### Numerical checks (GPU)
 
-Source: [`bench/results/bench_tests_20261222T080836Z.json`](bench/results/bench_tests_20261222T080836Z.json)
+Source: [`bench/results/bench_tests_20261222T203821Z.json`](bench/results/bench_tests_20261222T203821Z.json)
 
 | check | measured | tolerance |
 |---|---|---|
