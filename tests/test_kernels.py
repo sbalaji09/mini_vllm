@@ -165,7 +165,7 @@ def test_k3_bf16_tolerance_catches_a_wrong_block(measure):
 # 4) the max |logprob error| measured 4.8e-7 (bench_sampler_microbench_20261222T185143Z.json)
 # and 5.7e-7 on this test's rows (bench_tests_20261222T080836Z.json): a few fp32 ulps from
 # summing the row in 4096-wide chunks instead of torch's order. The bound is 3.5x the larger;
-# a dropped rescale or a wrong max is off by orders of magnitude more (3.69 measured).
+# a dropped rescale or a wrong max is off by orders of magnitude more.
 K4_LOGPROB_ATOL = 2e-6
 
 
