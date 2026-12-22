@@ -60,8 +60,12 @@ KERNEL_VARIANTS = {
     # flag too); per-token logprobs are computed for every engine, greedy or not
     "paged_kernel_graphs_bp_min4_shared_t1": {"cuda_graphs": True, "prefill_batch_tokens": 8192,
                                               "min_admit": 4, "share": True, "temperature": 1.0},
+    # Static batching on the same engine: same kernels, CUDA graphs and batched prefill as
+    # paged_kernel_graphs_bp_min4, but a new batch is admitted only once the last one has fully
+    # drained, so the policy is the only difference ("static" is a harness flag).
+    "paged_kernel_static": {"cuda_graphs": True, "prefill_batch_tokens": 8192, "min_admit": 4, "static": True},
 }
-HARNESS_FLAGS = ("share", "temperature")   # variant keys the harness acts on, not engine arguments
+HARNESS_FLAGS = ("share", "temperature", "static")   # variant keys the harness acts on, not engine arguments
 ENGINES = ("static", "continuous", "paged_gather", *KERNEL_VARIANTS)
 
 
@@ -120,9 +124,10 @@ def make_engine(name, B, num_blocks):
     raise ValueError(name)
 
 
-def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, temperature=0.0):
+def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, temperature=0.0, static=False):
     """prompts/arrivals are per sequence; with group_size G, each run of G consecutive entries
-    is one prompt's samples. share=True submits each run as one group (submit_group)."""
+    is one prompt's samples. share=True submits each run as one group (submit_group).
+    static=True admits only into an empty engine: each batch runs until its last row finishes."""
     n = len(prompts)
     recs = [{"arrival": a, "first": None, "finish": None, "tokens": 0} for a in arrivals]
     idx_of, seen_done, nxt = {}, 0, 0
@@ -169,7 +174,8 @@ def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, tem
             phases["idle_s"] += time.perf_counter() - t
             continue
         t = time.perf_counter()
-        eng._admit()
+        if not (static and eng.running):
+            eng._admit()
         admitted = stamp()
         t1 = time.perf_counter()
         eng._decode_step()
@@ -253,7 +259,8 @@ def run_one(engine, prompts, prompt_tokens, arrivals, cap, B, num_blocks, group_
         free0 = eng.kv.allocator.num_free() if hasattr(eng, "kv") else None
         flags = KERNEL_VARIANTS.get(engine, {})
         recs, extra["phases"] = drive_continuous(eng, prompts, arrivals, cap, group_size,
-                                                 flags.get("share", False), flags.get("temperature", 0.0))
+                                                 flags.get("share", False), flags.get("temperature", 0.0),
+                                                 flags.get("static", False))
         if free0 is not None:
             free = eng.kv.allocator.num_free()
             assert free == free0, f"{engine} leaked {free0 - free} KV blocks"
