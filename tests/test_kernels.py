@@ -159,3 +159,29 @@ def test_k3_bf16_tolerance_catches_a_wrong_block(measure):
     rel = ((got.float() - ref).abs() / ref.abs().clamp_min(1e-3)).max().item()
     measure.update(max_elementwise_rel_with_wrong_block=rel)
     assert rel > BF16_MAX_ELEMENTWISE_REL
+
+
+# K4: argmax + logprob per row. bench_smoke_sampler_microbench_20261222T075725Z.json measured a
+# max |logprob error| of 4.8e-7 against fp32 log_softmax over bf16 logits (151,936 columns, std
+# 4): a few fp32 ulps from summing the row in 4096-wide chunks instead of torch's order. The
+# bound is 4x that; a dropped rescale or a wrong max is off by orders of magnitude more.
+K4_LOGPROB_ATOL = 2e-6
+
+
+def test_k4_argmax_logprob(measure):
+    from paged_attention import argmax_logprob
+    g = torch.Generator(device="cuda").manual_seed(0)
+    logits = (torch.randn(129, 151936, device="cuda", generator=g) * 4).to(torch.bfloat16)
+    # tied maxima: across chunk boundaries (chunks are 4096 wide), adjacent within one chunk
+    ties = {0: (5, 4100, 150000), 1: (8191, 8192), 2: (100, 101)}
+    for row, cols in ties.items():
+        logits[row, list(cols)] = 40.0
+    ref_ids = logits.argmax(-1)
+    ref_lp = torch.log_softmax(logits.float(), dim=-1).gather(1, ref_ids[:, None]).squeeze(1)
+    ids, lp = argmax_logprob(logits)
+    err = (lp - ref_lp).abs()
+    measure.update(max_abs=err.max().item(), mean_abs=err.mean().item(), atol=K4_LOGPROB_ATOL,
+                   rows=logits.shape[0], ids_equal=bool(torch.equal(ids, ref_ids)))
+    assert [ids[r].item() for r in ties] == [cols[0] for cols in ties.values()]
+    assert torch.equal(ids, ref_ids)
+    assert err.max().item() <= K4_LOGPROB_ATOL

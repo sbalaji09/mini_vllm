@@ -48,10 +48,17 @@ def _paged_decode_torch(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, s
     return out
 
 
+def _argmax_logprob_torch(logits):
+    """Same contract as paged_attention.argmax_logprob, in plain torch, for CPU runs."""
+    ids = logits.argmax(-1)
+    return ids, torch.log_softmax(logits.float(), dim=-1).gather(1, ids[:, None]).squeeze(1)
+
+
 if DEVICE == "cuda":
-    from paged_attention import paged_decode_batched  # noqa: E402
+    from paged_attention import argmax_logprob, paged_decode_batched  # noqa: E402
 else:
     paged_decode_batched = _paged_decode_torch
+    argmax_logprob = _argmax_logprob_torch
 
 
 def _block_tables_tensor(tables):
@@ -234,16 +241,19 @@ def sample(logits, reqs):
     logits, exactly as before sampling existed.
     """
     dev = logits.device
-    temps = torch.tensor([r.temperature if r.temperature > 0 else 1.0 for r in reqs], device=dev)
-    logp = torch.log_softmax(logits.float() / temps[:, None], dim=-1)
-    ids = logits.argmax(-1)
+    # Every row's argmax and its T=1 logprob in one pass, without a [R, vocab] fp32 copy: that
+    # is all a greedy row needs.
+    ids, lps = argmax_logprob(logits)
     sampled = [i for i, r in enumerate(reqs) if r.temperature > 0]
     if sampled:
         rows = torch.tensor(sampled, device=dev)
+        temps = torch.tensor([reqs[i].temperature for i in sampled], device=dev)
+        # sampled rows need their whole tempered distribution for the CDF anyway
+        logp = torch.log_softmax(logits[rows].float() / temps[:, None], dim=-1)
         top_p = torch.tensor([reqs[i].top_p for i in sampled], device=dev)
         u = torch.cat([torch.rand(1, generator=reqs[i].generator, dtype=torch.float64) for i in sampled]).to(dev)
         # float64: an fp32 CDF over 151,936 tokens can't resolve tokens below ~1e-7 of mass
-        probs = logp[rows].double().exp()
+        probs = logp.double().exp()
         nucleus = top_p < 1
         if nucleus.any():
             # Only top-p rows: the nucleus is the smallest set of most likely tokens whose mass
@@ -261,8 +271,10 @@ def sample(logits, reqs):
         # strictly below total, so a right-sided search always lands on a token with mass (u * total
         # rounding up to total would run past the end, onto the padded last vocab id)
         x = torch.minimum(u * total, torch.nextafter(total, torch.zeros_like(total)))
-        ids[rows] = torch.searchsorted(cdf, x[:, None], right=True).squeeze(1)
-    return ids, logp.gather(1, ids[:, None]).squeeze(1)
+        drawn = torch.searchsorted(cdf, x[:, None], right=True)
+        ids[rows] = drawn.squeeze(1)
+        lps[rows] = logp.gather(1, drawn).squeeze(1)
+    return ids, lps
 
 
 # full continuous batching generation through the kernel

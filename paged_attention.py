@@ -299,6 +299,42 @@ def paged_decode_batched(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, 
     return o
 
 
+# K4: per row of logits, the argmax and its log-softmax value, in one pass over the row. The
+# sampler needs both every step for every greedy row; doing it in torch materializes an fp32 copy
+# of [rows, vocab] and a log_softmax of it. Here each program streams one row in BLOCK-wide
+# chunks with an online max / sum-of-exp (the K1 recurrence) and writes two scalars.
+@triton.jit
+def argmax_logprob_kernel(logits_ptr, ids_ptr, lp_ptr, n_cols, row_stride, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    base = logits_ptr + row.to(tl.int64) * row_stride
+    m = tl.zeros((), tl.float32) - float("inf")
+    s = tl.zeros((), tl.float32)
+    best = tl.zeros((), tl.int32)
+    for start in range(0, n_cols, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        x = tl.load(base + cols, mask=cols < n_cols, other=float("-inf")).to(tl.float32)
+        bm = tl.max(x, axis=0)
+        # strictly greater: an equal max in a later chunk keeps the earlier index, and argmax
+        # within a chunk breaks ties left, so ties resolve to the first index, as torch.argmax
+        best = tl.where(bm > m, start + tl.argmax(x, axis=0), best)
+        m_new = tl.maximum(m, bm)
+        s = s * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), axis=0)
+        m = m_new
+    tl.store(ids_ptr + row, best.to(tl.int64))
+    tl.store(lp_ptr + row, -tl.log(s))   # log_softmax at the argmax: m - m - log(sum exp(x - m))
+
+
+def argmax_logprob(logits):
+    """logits [R, V] -> (argmax [R] int64, its log-softmax value [R] fp32). Ties go to the
+    first index, as torch.argmax; no [R, V] tensor is written."""
+    R, V = logits.shape
+    assert logits.stride(1) == 1
+    ids = torch.empty(R, dtype=torch.int64, device=logits.device)
+    lp = torch.empty(R, dtype=torch.float32, device=logits.device)
+    argmax_logprob_kernel[(R,)](logits, ids, lp, V, logits.stride(0), BLOCK=4096)
+    return ids, lp
+
+
 # ---- glue: build a paged batch, and the gather+attend baseline (what the kernel replaces) ----
 
 def _build_batch(R, n_kv_heads, head_dim, BLK=16, max_len=512, seed=0):
