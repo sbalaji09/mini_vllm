@@ -383,10 +383,11 @@ error that leaves in the ratio.
 
 An earlier round ([file](bench/results/bench_vllm_20261221T204930Z.json)) measured 59% and
 52% with vLLM returning no logprobs and detokenizing, while my engine computed logprobs and
-never detokenizes. Matching the work moved vLLM by −0.6% at B=32 and +1.3% at B=128, inside
-its own run-to-run spread, and my engine moved −1.1% and −1.6% between the two rounds. vLLM
-gets the sampled token's logprob almost for free, from a fused kernel. My engine materializes
-a full fp32 log-softmax over the vocabulary every step (next section).
+never detokenizes. The two changes together, adding the logprob and dropping
+detokenization, moved vLLM shipped by −0.6% at B=32 and +1.3% at B=128 (matched: −1.1% and
+0.0%). My engine, unchanged, moved −1.1% and −1.6% between the rounds, so the net change is
+within cross-round noise. Neither change was measured on its own, so this does not show what
+the logprob alone costs vLLM.
 
 **Method.** vLLM is a baseline only. It lives in
 [`bench/vllm_baseline.py`](bench/vllm_baseline.py), in its own Modal image with vLLM pinned
@@ -468,10 +469,11 @@ per-token prefill costs are computed in the full results below.
   21.7 ms. So most of what is left is GPU work, not Python. vLLM does the same math in fewer,
   larger kernels: torch.compile fuses the residual adds, RMSNorm, SiLU × mul and RoPE that run
   as separate kernels in my graph, and one full CUDA graph covers its whole step. Both sides
-  return the sampled token's logprob, but differently. vLLM computes it in a fused kernel
-  (log-sum-exp plus a gather) at almost no cost, as the earlier round shows. My engine runs an
-  eager fp32 log_softmax over all 151,936 vocabulary entries after the graph. How the decode
-  gap splits among these is not measured.
+  return the sampled token's logprob, but differently. vLLM runs one Triton kernel that
+  computes each row's max and log-sum-exp and writes only the sampled token's fp32 logprob,
+  plus a second kernel for that token's rank; neither writes a vocabulary-sized tensor. My
+  engine runs an eager fp32 log_softmax over all 151,936 vocabulary entries after the graph,
+  which writes one. How the decode gap splits among these is not measured.
 
 It is not the scheduler. Both sides take about the same number of steps (2,755 vs 2,715 at
 B=32, 723 vs 734 at B=128), so batching decisions match.
@@ -482,8 +484,9 @@ K/V straight into the pool's slots) into the same forward as the running rows. A
 per-token cost, the 110,213 real prompt tokens would take about 8.8 s instead of 21 to 23 s.
 That estimate would recover roughly 42% of the gap at B=32 and 55% at B=128, and it would
 also end the decode stall. Decode is the larger share at B=32. There the cheap first move is
-the logprob: compute only the sampled token's log-sum-exp inside the graph, as vLLM does,
-then compile the decode step with torch.compile.
+the logprob, computing only the sampled token's log-sum-exp inside the graph as vLLM does
+(its cost on my side is not measured here), then compiling the decode step with
+torch.compile.
 
 ## Honest limitations
 
