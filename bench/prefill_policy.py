@@ -153,6 +153,16 @@ def main():
                 runs.append((f"B={c['max_batch_size']} {kind} rep {r['rep']}", admissions(r["records"]),
                              r["phases"]["admit_s"], sum(x["prompt_tokens"] for x in r["records"])))
     pairs = [(s, t) for _, s, t, _ in runs]
+    # (B, rep) -> (span_s, output tokens) for the engine's full runs; vLLM shipped's mean tok/s per B
+    full, vllm = {}, {}
+    for b in doc["benches"]:
+        c = b["config"]
+        if c["max_new_tokens"] > 1:
+            for r in b["runs"]:
+                if "phases" in r:
+                    full[(c["max_batch_size"], r["rep"])] = (r["summary"]["span_s"], r["summary"]["output_tokens"])
+                elif r["engine"] == "vllm_shipped":
+                    vllm.setdefault(c["max_batch_size"], []).append(r["summary"]["throughput_tok_s"])
     F, c1, err = fit(pairs)
     alt = [(F0, fit_c1(pairs, F0)) for F0 in (0.0, F_prof)]
     cost = lambda g: next(forward_costs([g], False, F, c1))
@@ -176,6 +186,32 @@ def main():
             print(f"| {label[:-6]} | {name} | {len(gs)} | {toks:,} | {toks / real:.2f} | "
                   f"{attn_tokens2(gs, is_packed) / 1e6:,.0f} | {sum(forward_costs(gs, is_packed, F, c1)):.1f} | "
                   + " / ".join(f"{sum(forward_costs(gs, is_packed, *a)):.1f}" for a in alt) + f" | {admit_s:.1f} |")
+
+    predict(runs, full, vllm, [(F, c1), *alt])
+
+
+def predict(runs, full, vllm, models, cap=2048):
+    """Pre-registered effect of packed prefill (forwards of at most `cap` real tokens) on the
+    full runs: prefill saved = recorded admit_s - predicted packed prefill, decode unchanged."""
+    print(f"\nPrediction, packed prefill (<= {cap} real tokens per forward), mean of reps; "
+          "range = F = 0 / profile F:\n")
+    print("| B | recorded prefill s | predicted prefill s | prefill saved s | run s | tok/s | change | vs vLLM shipped |")
+    print("|---|---|---|---|---|---|---|---|")
+    for B in sorted({b for b, _ in full}):
+        reps = [(steps, admit_s, *full[(B, int(label.rsplit(" ", 1)[1]))]) for label, steps, admit_s, _ in runs
+                if label.startswith(f"B={B} run ")]
+        span = sum(r[2] for r in reps) / len(reps)
+        toks = sum(r[3] for r in reps) / len(reps)
+        admit = sum(r[1] for r in reps) / len(reps)
+        v = sum(vllm[B]) / len(vllm[B])
+        per = []
+        for F, c1 in models:
+            pre = sum(sum(forward_costs([g for s in r[0] for g in packed(s, cap)], True, F, c1)) for r in reps) / len(reps)
+            tps = toks / (span - (admit - pre))
+            per.append((pre, admit - pre, tps, tps * len(reps) / sum(r[3] / r[2] for r in reps) - 1, tps / v))
+        fmt = lambda i, f: f.format(per[0][i]) + " (" + " / ".join(f.format(x[i]) for x in per[1:]) + ")"
+        print(f"| {B} | {admit:.1f} | {fmt(0, '{:.1f}')} | {fmt(1, '{:.1f}')} | {span:.1f} | {fmt(2, '{:,.0f}')} | "
+              f"{fmt(3, '{:+.0%}')} | {fmt(4, '{:.0%}')} |")
 
 
 if __name__ == "__main__":
