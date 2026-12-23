@@ -51,6 +51,10 @@ KERNEL_VARIANTS = {
     "paged_kernel_graphs_bp": {"cuda_graphs": True, "prefill_batch_tokens": 8192},
     # ...and admission waits for 4 / 8 free slots so those batches are not size 1
     "paged_kernel_graphs_bp_min4": {"cuda_graphs": True, "prefill_batch_tokens": 8192, "min_admit": 4},
+    # packed prefill: each forward runs its prompts unpadded, back to back, under a
+    # block-diagonal mask; the budget counts real tokens
+    "paged_kernel_graphs_packed": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 4,
+                                   "packed_prefill": True},
     "paged_kernel_graphs_bp_min8": {"cuda_graphs": True, "prefill_batch_tokens": 8192, "min_admit": 8},
     # same engine, but the G samples of a prompt go in through submit_group: one prefill,
     # shared prompt KV blocks ("share" is a harness flag, not an engine argument)
@@ -190,6 +194,11 @@ def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, tem
         phases["steps"] += 1
         phases["admitting_steps"] += admitted > 0
         phases["admitted"] += admitted
+    log = getattr(eng, "prefill_log", None)
+    if log:
+        phases["prefill_tokens_run"] = sum(x[0] for x in log)
+        phases["prefill_tokens_real"] = sum(x[1] for x in log)
+        phases["prefill_forwards"] = [list(x) for x in log]
     return recs, phases
 
 

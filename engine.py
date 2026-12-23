@@ -34,6 +34,23 @@ def left_padded_batch(seqs, device=DEVICE):
     return ids.to(device), mask.to(device), positions.to(device)
 
 
+def packed_batch(seqs, device=DEVICE):
+    """Token-id lists -> (input_ids [1, T], attention_mask [1, 1, T, T], position_ids [1, T],
+    last [n]) for one unpadded forward over every sequence back to back. Positions restart at
+    0 for each sequence; the bool mask (True = attend) is causal within a sequence and blocks
+    attention across them; last indexes each sequence's final token. With a cache the mask must
+    be passed in 4D: transformers 5.10 skips its position_ids-based packing detection when
+    past_key_values is set, and would attend across sequences."""
+    lens = torch.tensor([len(s) for s in seqs], device=device)
+    seg = torch.repeat_interleave(torch.arange(len(seqs), device=device), lens)
+    ends = lens.cumsum(0)
+    positions = torch.arange(seg.numel(), device=device) - (ends - lens)[seg]
+    T = seg.numel()
+    mask = torch.ones(T, T, dtype=torch.bool, device=device).tril() & (seg[:, None] == seg[None, :])
+    ids = torch.tensor([t for s in seqs for t in s], device=device)
+    return ids[None], mask[None, None], positions[None], ends - 1
+
+
 @torch.no_grad()
 def generate(prompt: str, max_new_tokens: int = 64):
     # wraps the prompt in a specific format so that Qwen can actually run it.

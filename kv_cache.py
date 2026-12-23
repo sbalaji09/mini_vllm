@@ -167,10 +167,11 @@ class PagedKVCache:
         return self.write_prompts([table], prompt_cache, [prompt_cache.layers[0].keys.shape[-2]])
 
     # writes a batch of prompts from one left-padded prefill: row i's real tokens are the last
-    # lengths[i] positions of prompt_cache's [B, H, L, D] tensors. One gather and one indexed
+    # lengths[i] positions of prompt_cache's [B, H, L, D] tensors. packed=True: one packed
+    # prefill instead, every prompt in row 0, back to back in order. One gather and one indexed
     # write per layer for the whole batch. All-or-nothing: if any table can't reserve its
     # blocks, every reservation made here is undone and nothing is written.
-    def write_prompts(self, tables, prompt_cache, lengths) -> bool:
+    def write_prompts(self, tables, prompt_cache, lengths, packed=False) -> bool:
         before = [(len(t.block_ids), t.length) for t in tables]
         for i, (t, p) in enumerate(zip(tables, lengths)):
             if not t.reserve(p):
@@ -181,10 +182,16 @@ class PagedKVCache:
                 return False
         L = prompt_cache.layers[0].keys.shape[-2]
         rows, src, blk, off = [], [], [], []
+        packed_start = 0
         for i, (t, p, (_, start)) in enumerate(zip(tables, lengths, before)):
             dst = torch.arange(start, start + p)
-            rows.append(torch.full((p,), i))
-            src.append(torch.arange(L - p, L))
+            if packed:
+                rows.append(torch.zeros(p, dtype=torch.long))
+                src.append(torch.arange(packed_start, packed_start + p))
+                packed_start += p
+            else:
+                rows.append(torch.full((p,), i))
+                src.append(torch.arange(L - p, L))
             blk.append(torch.tensor(t.block_ids)[dst // BLOCK_SIZE])
             off.append(dst % BLOCK_SIZE)
         dev = self.k_pool[0].device

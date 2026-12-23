@@ -127,6 +127,24 @@ def test_write_prompts_batched_matches_one_at_a_time():
         assert torch.equal(many.v_pool[l], one.v_pool[l])
 
 
+def test_write_prompts_packed_matches_one_at_a_time():
+    """packed=True: every prompt's K/V back to back in row 0 of one [1, H, sum(lens), D] cache."""
+    lens = [17, 1, 40, 16]
+    caches = [_random_prompt(p, seed=i) for i, p in enumerate(lens)]
+    packed = _PromptCache([_Layer(torch.cat([c.layers[l].keys for c in caches], 2),
+                                  torch.cat([c.layers[l].values for c in caches], 2)) for l in range(3)])
+    one, many = _fragmented_pool(), _fragmented_pool()
+    t_one = [one.new_table() for _ in lens]
+    for t, c in zip(t_one, caches):
+        assert one.write_prompt(t, c)
+    t_many = [many.new_table() for _ in lens]
+    assert many.write_prompts(t_many, packed, lens, packed=True)
+    assert [(t.block_ids, t.length) for t in t_many] == [(t.block_ids, t.length) for t in t_one]
+    for l in range(3):
+        assert torch.equal(many.k_pool[l], one.k_pool[l])
+        assert torch.equal(many.v_pool[l], one.v_pool[l])
+
+
 def test_write_prompts_is_all_or_nothing():
     pool = PagedKVCache(4, 3, 2, 8)
     lens = [20, 40]                            # 2 + 3 blocks, only 4 exist
