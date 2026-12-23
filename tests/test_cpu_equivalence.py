@@ -73,7 +73,7 @@ def test_left_padded_prefill_matches_single_prompt_prefill():
     assert worst < 1e-4, worst   # measured 8e-6 at layer 27; a wrong position or mask is O(1)
 
 
-def test_packed_prefill_matches_single_prompt_prefill():
+def test_packed_prefill_matches_single_prompt_prefill(measure):
     """One packed forward (engine.packed_batch: prompts back to back, positions restarting,
     block-diagonal causal mask, logits_to_keep at each prompt's last token) must give every
     prompt the K/V and first-token logits of prefilling it alone. fp32 on CPU. Both checks are
@@ -104,6 +104,7 @@ def test_packed_prefill_matches_single_prompt_prefill():
             start += len(s)
     # Measured on these 6 prompts: K/V 8.0e-6 relative, logits 7.5e-5 max abs (logits are O(10)). A
     # mask that crosses prompts gave 0.99 and 21 on 4 of them; positions that don't restart gave 0.84 on K/V.
+    measure.update(kv_max_rel_norm_err=kv_worst, first_token_logit_max_abs_err=logit_worst, n_prompts=len(seqs))
     assert kv_worst < 1e-4, kv_worst
     assert logit_worst < 5e-4, logit_worst
 
