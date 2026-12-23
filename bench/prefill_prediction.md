@@ -2,7 +2,7 @@
 
 Written 2026-12-22, before any packed-prefill code ran on a GPU. Stage 4 reports against this file.
 
-Source: `python bench/prefill_policy.py`, over the engine runs in
+Source: `python bench/prefill_policy.py bench/results/bench_vllm_20261222T191318Z.json`, over the engine runs in
 [`bench_vllm_20261222T191318Z.json`](results/bench_vllm_20261222T191318Z.json)
 (`paged_kernel_graphs_bp_min4`, 1000 Dolly prompts, cap 128, 3 reps per B).
 

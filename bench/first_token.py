@@ -64,7 +64,7 @@ def engine_first_token(prompts, **engine_kw):
         longest = max(len(r.prompt_ids) for r in rs)
         for i, r in enumerate(rs):
             row[r.id] = lp[i]
-            shape[r.id] = (len(rs), longest - len(r.prompt_ids))
+            shape[r.id] = (len(rs), 0 if eng.packed_prefill else longest - len(r.prompt_ids))
     return torch.stack([row[r.id] for r in reqs]), [shape[r.id] for r in reqs]
 
 
@@ -233,7 +233,8 @@ def run(n_prompts=128, pad=64, rollout_prompts=64, group=8, cap=256, micro_batch
     nb = n_prompts * -(-(max(map(len, prompts)) + 1) // BLOCK_SIZE) + 2
     paths, shapes = {}, {}
     paths["A_engine_batched"], shapes["A"] = engine_first_token(
-        prompts, max_batch_size=n_prompts, num_blocks=nb, cuda_graphs=False, prefill_batch_tokens=8192, min_admit=4)
+        prompts, max_batch_size=n_prompts, num_blocks=nb, cuda_graphs=False, prefill_batch_tokens=8192, min_admit=4,
+        packed_prefill=False)
     paths["B_engine_alone"], shapes["B"] = engine_first_token(
         prompts, max_batch_size=n_prompts, num_blocks=nb, cuda_graphs=False, prefill_batch_tokens=None, min_admit=1)
     assert all(s == (1, 0) for s in shapes["B"])

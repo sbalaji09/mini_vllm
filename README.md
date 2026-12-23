@@ -27,7 +27,7 @@ triton 3.7.0, transformers 5.10.2.
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | Greedy sampler in one Triton pass (K4: argmax and its logprob per row, no [rows, vocab] fp32 copy) | 2.279 → 0.066 ms at 128 rows, 0.177 → 0.061 ms at 32; argmax identical, logprob within 4.8e-7. In the vLLM comparison the B=128 decode step drops 1.8 to 2.2 ms (33.3 and 33.7 ms in the two old-sampler rounds, 31.4 ms with K4), against the 2.2 ms the microbenchmark predicts; at B=32 the gain is inside host drift | [sampler](bench/results/bench_sampler_microbench_20261222T203632Z.json), [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
 | vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **66% of vLLM's throughput at B=32 and at B=128** with packed prefill. 1,139.3 ± 5.5 vs 1,720.7 ± 19.7 tok/s (vLLM as shipped) and 1,717.0 ± 13.7 (vLLM with my KV budget, no prefix caching) at B=32. 2,374.9 ± 4.8 vs 3,612.4 ± 50.5 and 3,636.6 ± 64.6 at B=128. Both sides take the same number of steps; the per-step cost of decode is now most of the gap: see [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261223T194204Z.json) |
-| Packed prefill: each forward runs its prompts back to back without padding, under a block-diagonal causal mask, vs left-padded batches, same round | Prefill tokens per real token 2.56 → **1.00** (B=32) and 2.44 → **1.00** (B=128). In-run prefill 24.0 → 13.7 s and 22.0 → 12.4 s. **Throughput +14.4% at B=32 (996.1 → 1,139.3 tok/s) and +28.3% at B=128 (1,850.9 → 2,374.9)**, P99 latency 83.6 → 73.0 s and 45.3 → 35.1 s. Inside the pre-registered ranges for throughput, at their slow end: each forward has a 50 ms floor the model put at 31 ms | [vllm](bench/results/bench_vllm_20261223T194204Z.json), [prediction](bench/prefill_prediction.md) |
+| Packed prefill: each forward runs its prompts back to back without padding, under a block-diagonal causal mask, vs left-padded batches, same round | Prefill tokens per real token 2.56 → **1.00** (B=32) and 2.44 → **1.00** (B=128). In-run prefill 24.0 → 13.7 s and 22.0 → 12.4 s. **Throughput +14.4% at B=32 (996.1 → 1,139.3 tok/s) and +28.3% at B=128 (1,850.9 → 2,374.9)**, P99 latency 83.6 → 73.0 s and 45.3 → 35.1 s. Throughput landed inside its pre-registered range, at the slow end; prefill time came in above its range, because each forward has a 50 ms floor the model put at 31 ms | [vllm](bench/results/bench_vllm_20261223T194204Z.json), [prediction](bench/prefill_prediction.md) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1) | Mean \|Δ\| 0.0128 nats vs a bf16 trainer, 0.0117 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.29% of tokens. The sampled token's rank differs for 1.71% of tokens and the top-1 token for 0.58% (vs the bf16 trainer) | [mismatch](bench/results/bench_mismatch_20261221T051652Z.json) |
 | GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1); not yet shown to plateau after 60 steps. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
@@ -594,11 +594,14 @@ floor of 0 and of 58 ms:
 | vs vLLM shipped, B=32 | 70% (67–72%) | 66% |
 | vs vLLM shipped, B=128 | 71% (66–73%) | 66% |
 
-The miss is the floor. The model fitted 31 ms per forward from total admission times, where
-most padded forwards were large enough to hide it. The logged forwards measure 50 ms, near
-the Dec 18 profile's 58 ms, so the results land at the slow end of each range. Prefill also
-came in slightly above the range, partly host drift: the padded engine's in-run prefill took
-24.0 s in this round against the 22.5 s the model was fitted to. The 2048-token cap per packed
+The padding prediction held and the throughput gains landed inside their ranges, at the slow
+end. The prefill times missed: both came in above their ranges, and so the B=32 vLLM ratio came
+in under its range. Two of the falsifiers the prediction file names fired. The miss is the
+floor. The model fitted 31 ms per forward from total admission times, where most padded
+forwards were large enough to hide it (refit on this round's padded runs it still says 34 ms).
+The logged forwards measure 50 ms, near the Dec 18 profile's 58 ms. Host drift adds a little:
+the padded engine's in-run prefill took 24.0 s in this round against the 22.5 s the model was
+fitted to. The 2048-token cap per packed
 forward was chosen from the model's attention estimate, not measured against 8192.
 
 What's left of the prefill gap is the per-forward floor, not padding. Two ways at it: run

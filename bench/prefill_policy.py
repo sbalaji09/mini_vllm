@@ -22,6 +22,7 @@ import json
 import sys
 
 BUDGET = 8192   # prefill_batch_tokens
+PADDED = "paged_kernel_graphs_bp_min4"   # the left-padded engine the replay models; files may hold other variants
 
 
 def admissions(records):
@@ -149,7 +150,7 @@ def main():
         c = b["config"]
         kind = "run" if c["max_new_tokens"] > 1 else "prefill-only"
         for r in b["runs"]:
-            if "phases" in r:
+            if r["engine"] == PADDED:
                 runs.append((f"B={c['max_batch_size']} {kind} rep {r['rep']}", admissions(r["records"]),
                              r["phases"]["admit_s"], sum(x["prompt_tokens"] for x in r["records"])))
     pairs = [(s, t) for _, s, t, _ in runs]
@@ -159,7 +160,7 @@ def main():
         c = b["config"]
         if c["max_new_tokens"] > 1:
             for r in b["runs"]:
-                if "phases" in r:
+                if r["engine"] == PADDED:
                     full[(c["max_batch_size"], r["rep"])] = (r["summary"]["span_s"], r["summary"]["output_tokens"])
                 elif r["engine"] == "vllm_shipped":
                     vllm.setdefault(c["max_batch_size"], []).append(r["summary"]["throughput_tok_s"])
