@@ -135,6 +135,14 @@ Flat modules at the repo root (no package, no HTTP API yet):
   old configuration, which the benchmark variants and older GPU tests start from.
 - Batch size: the kernel engine scales to 2,018 tok/s at B=128 (1.88x its B=32 rate);
   scheduler.py gets slower as B grows. At B=128 prefill is half the run again.
+- Headline (bench_p99, B=32, Poisson, same kernel engine; `paged_kernel_static` = admit only into
+  an empty engine): about 1.25x static's throughput at the pre-registered P99 budget (3x unloaded,
+  8.5 s; the rule reads 1.29x), which there equals the capacity ratio (733 vs 908 tok/s saturated,
+  1.25x closed loop; static sustains ~9 req/s, continuous ~11);
+  at every load both sustain (3-9 req/s) static's P99 latency is 1.5-1.8x continuous's. Ratios at
+  tighter budgets (1.6-3.0x) are budget-sensitive; don't headline them. engine.static_batch_generate
+  is not a fair baseline: it differs in implementation (eager HF, full prompt logits, per-row
+  syncs), so ratios against it overstate scheduling.
 - Prompt-block sharing is in: `submit_group(prompt, n)` prefills once and forks refcounted
   blocks (+7.4% tok/s, -25% peak KV on 64 GSM8K prompts x 8 samples at B=128).
 - GRPO (grpo.py, bench/grpo_run.py, gsm8k.py): LoRA merged in place into the weights the

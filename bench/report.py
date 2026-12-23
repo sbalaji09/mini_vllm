@@ -144,6 +144,119 @@ def microbench_section(path, doc):
     return "\n".join(lines)
 
 
+# Fixed-P99 headline. Rule, set before the run: a latency budget is a multiple of the continuous
+# engine's P99 end-to-end latency at the lowest offered rate (its near-unloaded latency). The
+# headline is 3x; 2x and 5x are shown. At 2x static is near its floor at any load (waiting out one
+# batch roughly doubles latency); at 5x both policies run near capacity. TTFT budgets are fixed
+# seconds, since static's TTFT includes the wait for the running batch at any load.
+P99_LATENCY_MULTIPLES, P99_HEADLINE_MULTIPLE = (2, 3, 5), 3
+P99_TTFT_BUDGETS_S = (0.5, 1.0, 2.0)
+
+
+def _throughput_at(points, budget):
+    """points: [(rate, p99, tok/s)] by rising rate. Linear interpolation at the first crossing of
+    the budget: (tok/s, how) where how is "at", "below the lowest rate" or "above the highest"."""
+    if points[0][1] > budget:
+        return None, "never meets it"
+    for (r0, l0, t0), (r1, l1, t1) in zip(points, points[1:]):
+        if l0 <= budget < l1:
+            f = (budget - l0) / (l1 - l0)
+            return t0 + f * (t1 - t0), "at"
+    return points[-1][2], "at least"
+
+
+# Added after the run: the ratio at more budgets near static's floor, to show how much it moves.
+P99_SENSITIVITY_MULTIPLES = (1.8, 1.9, 2.2, 2.5)
+
+
+def _ratio(ts, hs, tc, hc):
+    """continuous / static at a budget. Both real crossings: the ratio. Static censored (its side is a
+    floor) and continuous crossing: an upper bound. Continuous censored: no bound, because its top
+    rates can be past its own capacity. Both censored: the ratio at the top rate tested."""
+    if ts is None or tc is None:
+        return "–"
+    if hs == "at least":   # static's side is a floor
+        return f"{tc / ts:.2f}× at the top rate" if hc == "at least" else f"≤ {tc / ts:.2f}×"
+    if hc == "at least":
+        # Not a lower bound: continuous's top rates can be past its own capacity, where its P99 in a
+        # finite run is still under the budget only because the run ended.
+        return f"{tc / ts:.2f}× (continuous under budget at every rate)"
+    return f"{tc / ts:.2f}×"
+
+
+def _latency_drift(rs):
+    """Mean latency of the last third of arrivals ÷ the first third, mean over reps: about 1 (1.05
+    at light load here) while the system keeps up, rising while its queue grows over the run."""
+    out = []
+    for x in rs:
+        rec = sorted(x["records"], key=lambda q: q["arrival"])
+        third = len(rec) // 3
+        lat = lambda qs: statistics.mean(q["finish"] - q["arrival"] for q in qs)
+        out.append(lat(rec[-third:]) / lat(rec[:third]))
+    return statistics.mean(out)
+
+
+def p99_section(path, doc):
+    b = doc["benches"][0]
+    c, g = b["config"], group(b["runs"])
+    static, cont = "paged_kernel_static", "paged_kernel_graphs_bp_min4"
+    rates = sorted(c["rates_req_s"])
+    mean = lambda rs, f: statistics.mean(f(r["summary"]) for r in rs)
+    curve = lambda rs_of: [(r, mean(rs_of(r), lambda s: s["latency_s"]["p99"]), mean(rs_of(r), lambda s: s["ttft_s"]["p99"]),
+                            mean(rs_of(r), lambda s: s["throughput_tok_s"])) for r in rates]
+    pts = {e: curve(lambda r: g[(r, e)]) for e in (static, cont)}
+    # each rep's own curve (reps share arrival seeds across policies), for the spread of N
+    rep_pts = [{e: curve(lambda r: [x for x in g[(r, e)] if x["rep"] == k]) for e in (static, cont)}
+               for k in range(c["reps"])]
+    lines = [f"Source: [`{rel(path)}`]({rel(path)}) · workload `{c['workload']}`, N={c['n']} per rate, Poisson, "
+             f"B={c['max_batch_size']}, max_new_tokens={c['max_new_tokens']}, {c['reps']} reps, {doc['env']['gpu']}, "
+             f"git `{doc['git']['sha'][:7]}`. Both policies run the same engine (kernel engine, CUDA graphs, batched "
+             "prefill); `paged_kernel_static` admits only into an empty engine.\n",
+             "| offered req/s | static tok/s | continuous tok/s | static P99 latency (s) | continuous P99 latency (s) | "
+             "static ÷ continuous P99 latency | static P99 TTFT (s) | continuous P99 TTFT (s) | latency drift, last third ÷ first third: static / continuous |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for r in rates:
+        S, C = g[(r, static)], g[(r, cont)]
+        f = lambda rs, k: fmt([x["summary"][k]["p99"] for x in rs], 2)
+        lat = lambda rs: mean(rs, lambda s: s["latency_s"]["p99"])
+        lines.append(f"| {r:g} | {fmt([x['summary']['throughput_tok_s'] for x in S])} | {fmt([x['summary']['throughput_tok_s'] for x in C])} | "
+                     f"{f(S, 'latency_s')} | {f(C, 'latency_s')} | {lat(S) / lat(C):.2f}× | {f(S, 'ttft_s')} | {f(C, 'ttft_s')} | "
+                     f"{_latency_drift(S):.2f} / {_latency_drift(C):.2f} |")
+    top = rates[-1]
+    S, C = g[(top, static)], g[(top, cont)]
+    ph = lambda rs, k: statistics.mean(x["phases"][k] for x in rs)
+    # decode rows per decode step: output tokens minus each request's first token (from prefill)
+    occ = lambda rs: statistics.mean((x["summary"]["output_tokens"] - x["summary"]["requests"]) / x["phases"]["steps"] for x in rs)
+    step = lambda rs: 1000 * ph(rs, "decode_retire_s") / ph(rs, "steps")
+    dec = lambda rs: statistics.mean((x["summary"]["output_tokens"] - x["summary"]["requests"]) / x["phases"]["decode_retire_s"] for x in rs)
+    lines += ["", f"Where the time goes at {top:g} req/s (both saturated, B={c['max_batch_size']} slots): static decodes "
+              f"{occ(S):.1f} rows per step at {step(S):.1f} ms, continuous {occ(C):.1f} rows at {step(C):.1f} ms, so decode alone "
+              f"runs {dec(C) / dec(S):.2f}× faster for continuous ({dec(S):.0f} vs {dec(C):.0f} tokens per decode-second). "
+              f"Admission and prefill take {ph(S, 'admit_s'):.1f} s per run for static ({ph(S, 'admitting_steps'):.0f} admissions) and "
+              f"{ph(C, 'admit_s'):.1f} s for continuous ({ph(C, 'admitting_steps'):.0f})."]
+    unloaded = pts[cont][0][1]
+    lines += ["", f"Continuous P99 latency at {rates[0]:g} req/s (the budget unit): {unloaded:.2f} s.", "",
+              "| budget | static tok/s at budget | continuous tok/s at budget | continuous ÷ static | per rep |", "|---|---|---|---|---|"]
+    tag = lambda k: (" (pre-registered headline)" if k == P99_HEADLINE_MULTIPLE else
+                     " (pre-registered)" if k in P99_LATENCY_MULTIPLES else " (added after the run)")
+    budgets = [(f"P99 latency ≤ {k:g}× = {k * unloaded:.2f} s{tag(k)}", 1, k * unloaded)
+               for k in sorted(P99_LATENCY_MULTIPLES + P99_SENSITIVITY_MULTIPLES)] + \
+              [(f"P99 TTFT ≤ {t:g} s (pre-registered)", 2, t) for t in P99_TTFT_BUDGETS_S]
+    for label, col, budget in budgets:
+        (ts, hs), (tc, hc) = (_throughput_at([(p[0], p[col], p[3]) for p in pts[e]], budget) for e in (static, cont))
+        show = lambda t, h: "never meets it" if t is None else (f"{t:.0f} (top rate)" if h == "at least" else f"{t:.0f}")
+        per = []
+        for rp in rep_pts:
+            (a, ha), (z, hz) = (_throughput_at([(p[0], p[col], p[3]) for p in rp[e]], budget) for e in (static, cont))
+            per.append(_ratio(a, ha, z, hz).replace("× at the top rate", " (top rate)")
+                       .replace("× (continuous under budget at every rate)", " †").replace("×", ""))
+        lines.append(f"| {label} | {show(ts, hs)} | {show(tc, hc)} | {_ratio(ts, hs, tc, hc)} | {', '.join(per)} |")
+    lines += ["", "† continuous under budget at every rate. Not a lower bound: at its top rates continuous is past its own "
+              f"capacity (mean latency drift {_latency_drift(g[(rates[-2], cont)]):.2f} and {_latency_drift(g[(rates[-1], cont)]):.2f} "
+              f"at {rates[-2]:g} and {rates[-1]:g} req/s), where a finite run's P99 stays under the budget only because the run ends."]
+    return "\n".join(lines)
+
+
 def sampler_section(path, doc):
     m = doc["sampler_microbench"]
     c = m["config"]
@@ -450,6 +563,7 @@ def main():
         ("GRPO-shaped rollout, sampled", "bench_rl_rollout", bench_table),
         ("Engine vs trainer logprob mismatch", "bench_mismatch", mismatch_section),
         ("First-token mismatch: where it comes from", "bench_first_token", first_token_section),
+        ("Continuous vs static at a fixed P99 latency (same engine)", "bench_p99", p99_section),
         ("Kernel engine vs vLLM", "bench_vllm", vllm_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),

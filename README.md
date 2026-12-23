@@ -16,13 +16,14 @@ triton 3.7.0, transformers 5.10.2.
 
 | What | Result | Source |
 |---|---|---|
-| Continuous vs static batching, 1000 Dolly prompts, all arriving at once, B=32 | 387.6 ± 1.7 vs 298.1 ± 1.3 output tok/s, **1.30×**. P99 latency 216 s vs 277 s, 1.28× lower | [closed](bench/results/bench_closed_20261218T075054Z.json) |
+| **Continuous vs static batching on the same engine** (kernel engine, CUDA graphs, batched prefill for both; only the admission policy differs), Poisson arrivals, Dolly, B=32 | **About 1.25× the throughput at the pre-registered P99 latency budget** (the rule reads 1.29× at 8.5 s, 3× the unloaded P99). That budget sits past both policies' steady state, so this is the capacity ratio: 733 vs 908 tok/s with both saturated (1.24×), 1.25× closed loop; static keeps up to about 9 req/s and continuous to about 11. **At every load both sustain (3 to 9 req/s), static's P99 latency is 1.5× to 1.8× continuous's** and its P99 time to first token is 3.0 s or more against 0.10 to 0.49 s. Near static's latency floor the ratio is steep and budget-sensitive (3.0× at 5.1 s, 1.8× at 5.7 s, 1.6× at 6.2 s). See [the section](#continuous-vs-static-at-a-fixed-p99-latency) | [p99](bench/results/bench_p99_20261222T223329Z.json) |
+| Continuous vs static batching (`scheduler.py` vs `engine.static_batch_generate`, which differ in more than policy; see the row above for the same-engine comparison), 1000 Dolly prompts, all arriving at once, B=32 | 387.6 ± 1.7 vs 298.1 ± 1.3 output tok/s, **1.30×**. P99 latency 216 s vs 277 s, 1.28× lower | [closed](bench/results/bench_closed_20261218T075054Z.json) |
 | Same comparison on the original 16-prompt workload, N=100, B=16 | 255.6 vs 158.6 tok/s, **1.61 ± 0.02×**. P99 latency 1.58× lower | [legacy](bench/results/bench_legacy_20261218T072021Z.json) |
 | Continuous vs static under Poisson arrivals, 4 rates | P99 latency 1.8× to 2.0× lower at every rate. Throughput 1.25× and 1.29× once load exceeds static's capacity | [open](bench/results/bench_open_20261218T013632Z.json) |
 | Paged vs pad-to-max KV allocation (accounting simulation, no model) | 2.0×, 3.0× and 5.4× more concurrent sequences for 50%, 30% and 10% long sequences. Utilization 46.3%, 39.3%, 16.5% becomes 96.8%, 95.5%, 92.1% | [paging](bench/results/paging_experiment_20261218T010032Z.json) |
 | Triton paged decode kernel vs the per-sequence gather it replaces (microbenchmark) | 0.159 vs 15.9 ms, **100×** (fp32). Against SDPA on an already-contiguous cache in bf16, 3.6× | [microbench](bench/results/bench_microbench_20261218T010752Z.json) |
 | Full generation through the kernel (`paged_kernel_engine.py`), same 1000 prompts | 570.1 ± 2.6 tok/s eager. 866.9 ± 4.8 tok/s with the decode step replayed from CUDA graphs. The engine started at 212.7 tok/s before its K/V writes were vectorized | [closed](bench/results/bench_closed_20261218T065144Z.json), [profile](bench/results/bench_profile_20261218T054219Z.json) |
-| Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× static**, P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
+| Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× the old static baseline** (most of that is implementation, not scheduling: on the same engine the capacity gap is about 1.25×), P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | Greedy sampler in one Triton pass (K4: argmax and its logprob per row, no [rows, vocab] fp32 copy) | 2.279 → 0.066 ms at 128 rows, 0.177 → 0.061 ms at 32; argmax identical, logprob within 4.8e-7. In the vLLM comparison the B=128 decode step drops 1.8 to 2.2 ms (33.3 and 33.7 ms in the two old-sampler rounds, 31.4 ms with K4), against the 2.2 ms the microbenchmark predicts; at B=32 the gain is inside host drift | [sampler](bench/results/bench_sampler_microbench_20261222T203632Z.json), [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
 | vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **59% of vLLM's throughput at B=32, 53% at B=128.** 1,036.3 ± 1.6 vs 1,744.9 ± 21.7 tok/s (vLLM as shipped) and 1,744.4 ± 13.3 (vLLM with my KV budget, no prefix caching) at B=32. 1,930.3 ± 2.2 vs 3,670.4 ± 41.9 and 3,631.7 ± 59.3 at B=128. Both sides take the same number of steps; prefill and per-step cost make the gap: see [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
@@ -375,6 +376,66 @@ predate the K4 kernel: then every row, greedy ones included, paid a full fp32 lo
 part of the greedy 31.6 ms is that cost. A sampled batch does the same work now as it did then,
 minus a full-batch argmax; these runs were not repeated. The greedy groups here still produce
 exactly the 118,128 tokens of the earlier sharing run.
+
+## Continuous vs static at a fixed P99 latency
+
+The resume claim this project is built around is "N× the throughput of static batching at a fixed
+P99 latency budget". Measured on equal machinery, N is **about 1.25× at the pre-registered
+budget**, which here is the capacity ratio. The larger and steadier difference is latency:
+**at every load both policies sustain, static's P99 latency is 1.5× to 1.8× continuous's**
+([file](bench/results/bench_p99_20261222T223329Z.json), 49.4 GPU-minutes).
+
+**The baseline had to be fixed first.** `engine.static_batch_generate`, the static baseline
+behind every earlier "vs static" number, differs from the continuous engines in more than
+scheduling. It runs plain HF eager forwards with no CUDA graphs. It computes logits for every
+prompt position, which is why it peaked at 13.8 GB and could not run above B=32. It syncs the
+host once per row per step, and it stops on one end token where the kernel engine stops on
+two. So the 3.47× "vs static" above is mostly implementation. The fair baseline is
+`paged_kernel_static`: the same kernel engine, kernels, CUDA graphs and batched prefill as
+`paged_kernel_graphs_bp_min4`, admitting only into an empty engine, so each batch runs until
+its last row finishes. [`tests/test_harness_static.py`](tests/test_harness_static.py) checks
+that no request joins a running batch, and fails when the gate is removed.
+
+**Method.** Poisson arrivals at 3 to 13 req/s, 300 requests per rate, 3 reps with the two
+policies interleaved in one container on the same arrival seeds. The budget rule was committed
+after a smoke run (closed loop plus one 6 req/s point) and before the sweep. A budget is a
+multiple of the continuous engine's P99 latency at the lowest rate (2.84 s, its near-unloaded
+latency). The headline was to be 3×, with 2× and 5× alongside, plus fixed TTFT budgets. N is
+the ratio of the two policies' throughputs where each one's P99 curve crosses the budget,
+interpolated linearly.
+
+**What came out.**
+
+- **Where each policy stops keeping up.** The table's latency drift (mean latency of the last
+  third of arrivals over the first third) sits near 1.05 while a policy keeps up and climbs
+  once its queue grows. Static's climbs from 9 to 10 req/s (1.20, then 1.65); continuous's stays
+  flat through 11 req/s (1.10) and climbs at 12 and 13 (1.35, 1.64); these are means over reps,
+  and single reps scatter by about 0.15. So static sustains about 9 req/s and continuous about
+  11, roughly 1.2× in request rate on this 1 req/s grid. In throughput, with both saturated at
+  13 req/s, static delivers 733 tok/s and continuous 908, a 1.24× capacity ratio.
+- **Pre-registered headline, 3× (8.5 s): 1.29×.** Static reaches 8.5 s between 10 and 11 req/s,
+  already past its capacity. Continuous stays under 8.5 s at every tested rate, but at 12 and
+  13 req/s it is past its own capacity too, and its P99 stays under the budget only because a
+  300-request run ends. So 1.29× is not a lower bound. With the 1.24× above and the 1.25×
+  closed-loop smoke, the capacity ratio is about 1.25×. At 5× both sides run out
+  of tested rates, and the 1.24× there is just the ratio at 13 req/s.
+- **At equal load the gap is steady.** At every rate both policies sustain (3 to 9 req/s),
+  static's P99 latency is 1.52× to 1.77× continuous's. Above that static's queue grows over the
+  run and the ratio, up to 1.89× at 13 req/s, depends on run length. Static's P99 time to first
+  token is 2.99 s or more at every tested rate, against 0.10 to 0.49 s for continuous up to
+  9 req/s. That is the cost of a request arriving mid-batch and waiting for the whole batch.
+- **Near static's floor the ratio depends almost entirely on the budget.** Static's P99 is
+  already 5.0 to 5.5 s at 3 to 6 req/s, so a budget just above that admits almost no static
+  load. The ratio is 3.0× at 5.1 s, 2.3× at 5.4 s, 1.8× at 5.7 s (the pre-registered 2×) and
+  1.6× at 6.2 s. I would not quote any one of these as the headline.
+
+**Why static loses.** At 13 req/s, where both are saturated, static decodes 17.7 rows per step
+out of 32 slots and continuous 26.6. A step costs only 7% more for the fuller batch (20.8 vs
+19.4 ms), because decode is bound by reading the weights, so decode alone runs 1.40× faster
+under continuous batching. Admission and prefill cost both policies about the same 7 to 8 s per
+run, which dilutes that to about 1.25× end to end. Static's larger prefill batches save it about
+1 s of that. vLLM and TGI admit at every step for the same reason, with chunked prefill folding
+admissions into the decode step.
 
 ## Against real vLLM
 
@@ -805,6 +866,42 @@ Entropy-matched, per prompt (64 prompts; a group's samples share one prefill): t
 | 3.75–4.00 | 0 | 0 | – | – | 28 | 3.85 | 0.0515 |
 | 4.00–∞ | 0 | 0 | – | – | 41 | 4.71 | 0.0529 |
 
+### Continuous vs static at a fixed P99 latency (same engine)
+
+Source: [`bench/results/bench_p99_20261222T223329Z.json`](bench/results/bench_p99_20261222T223329Z.json) · workload `dolly15k`, N=300 per rate, Poisson, B=32, max_new_tokens=128, 3 reps, NVIDIA L4, git `79e7353`. Both policies run the same engine (kernel engine, CUDA graphs, batched prefill); `paged_kernel_static` admits only into an empty engine.
+
+| offered req/s | static tok/s | continuous tok/s | static P99 latency (s) | continuous P99 latency (s) | static ÷ continuous P99 latency | static P99 TTFT (s) | continuous P99 TTFT (s) | latency drift, last third ÷ first third: static / continuous |
+|---|---|---|---|---|---|---|---|---|
+| 3 | 242.5 ± 3.2 | 246.8 ± 3.6 | 5.02 ± 0.14 | 2.84 ± 0.09 | 1.77× | 2.99 ± 0.09 | 0.10 ± 0.00 | 1.05 / 1.05 |
+| 5 | 398.7 ± 7.2 | 404.3 ± 6.5 | 5.44 ± 0.22 | 3.34 ± 0.19 | 1.63× | 3.29 ± 0.18 | 0.12 ± 0.01 | 1.04 / 1.06 |
+| 6 | 470.0 ± 4.9 | 482.7 ± 8.6 | 5.54 ± 0.09 | 3.63 ± 0.15 | 1.52× | 3.40 ± 0.19 | 0.12 ± 0.00 | 1.09 / 1.05 |
+| 7 | 534.0 ± 16.1 | 558.7 ± 9.2 | 6.09 ± 0.09 | 3.98 ± 0.11 | 1.53× | 3.81 ± 0.08 | 0.16 ± 0.07 | 1.08 / 1.06 |
+| 8 | 605.4 ± 3.4 | 632.7 ± 7.4 | 6.42 ± 0.34 | 4.16 ± 0.11 | 1.54× | 3.99 ± 0.35 | 0.23 ± 0.18 | 1.12 / 1.03 |
+| 9 | 662.2 ± 17.1 | 707.5 ± 11.9 | 6.79 ± 0.40 | 4.38 ± 0.08 | 1.55× | 4.36 ± 0.34 | 0.49 ± 0.28 | 1.20 / 1.01 |
+| 10 | 694.5 ± 22.5 | 777.6 ± 12.7 | 7.84 ± 0.45 | 4.68 ± 0.24 | 1.67× | 5.52 ± 0.54 | 0.87 ± 0.25 | 1.65 / 1.04 |
+| 11 | 713.3 ± 5.7 | 844.1 ± 15.5 | 9.36 ± 0.54 | 5.20 ± 0.06 | 1.80× | 7.22 ± 0.47 | 1.26 ± 0.19 | 1.92 / 1.10 |
+| 12 | 727.4 ± 25.6 | 887.1 ± 21.7 | 10.68 ± 0.64 | 5.74 ± 0.40 | 1.86× | 8.78 ± 0.40 | 1.88 ± 0.49 | 2.23 / 1.35 |
+| 13 | 732.5 ± 18.3 | 908.4 ± 20.2 | 12.12 ± 0.50 | 6.43 ± 0.49 | 1.89× | 9.94 ± 0.36 | 2.79 ± 0.45 | 2.55 / 1.64 |
+
+Where the time goes at 13 req/s (both saturated, B=32 slots): static decodes 17.7 rows per step at 19.4 ms, continuous 26.6 rows at 20.8 ms, so decode alone runs 1.40× faster for continuous (915 vs 1281 tokens per decode-second). Admission and prefill take 7.2 s per run for static (12 admissions) and 8.3 s for continuous (114).
+
+Continuous P99 latency at 3 req/s (the budget unit): 2.84 s.
+
+| budget | static tok/s at budget | continuous tok/s at budget | continuous ÷ static | per rep |
+|---|---|---|---|---|
+| P99 latency ≤ 1.8× = 5.11 s (added after the run) | 274 | 832 | 3.03× | 2.62, –, 3.40 |
+| P99 latency ≤ 1.9× = 5.39 s (added after the run) | 380 | 859 | 2.26× | 2.17, 2.73, 1.87 |
+| P99 latency ≤ 2× = 5.67 s (pre-registered) | 486 | 882 | 1.82× | 1.87, 2.29, 1.74 |
+| P99 latency ≤ 2.2× = 6.24 s (added after the run) | 566 | 903 | 1.59× | 1.43 †, 1.64, 1.53 |
+| P99 latency ≤ 2.5× = 7.09 s (added after the run) | 671 | 908 (top rate) | 1.35× (continuous under budget at every rate) | 1.34 †, 1.36 †, 1.35 † |
+| P99 latency ≤ 3× = 8.51 s (pre-registered headline) | 703 | 908 (top rate) | 1.29× (continuous under budget at every rate) | 1.28 †, 1.30 †, 1.31 † |
+| P99 latency ≤ 5× = 14.18 s (pre-registered) | 733 (top rate) | 908 (top rate) | 1.24× at the top rate | 1.25 (top rate), 1.24 (top rate), 1.24 (top rate) |
+| P99 TTFT ≤ 0.5 s (pre-registered) | never meets it | 709 | – | –, –, – |
+| P99 TTFT ≤ 1 s (pre-registered) | never meets it | 799 | – | –, –, – |
+| P99 TTFT ≤ 2 s (pre-registered) | never meets it | 890 | – | –, –, – |
+
+† continuous under budget at every rate. Not a lower bound: at its top rates continuous is past its own capacity (mean latency drift 1.35 and 1.64 at 12 and 13 req/s), where a finite run's P99 stays under the budget only because the run ends.
+
 ### Kernel engine vs vLLM
 
 vLLM 0.35.0 on NVIDIA L4 (torch 2.14.0+cu130), engine-side torch 2.12.0+cu130. GPU-minutes for the whole job, both containers: 21.6.
@@ -979,47 +1076,47 @@ Source: [`bench/results/bench_tests_20261222T203821Z.json`](bench/results/bench_
 
 ### CPU tests
 
-Source: [`bench/results/tests_cpu_20261222T204400Z.json`](bench/results/tests_cpu_20261222T204400Z.json)
+Source: [`bench/results/tests_cpu_20261222T230451Z.json`](bench/results/tests_cpu_20261222T230451Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.575 |
-| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 5.302 |
-| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 2.444 |
-| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 5.161 |
-| `tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill` | passed | 2.507 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-serial]` | passed | 2.514 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-default]` | passed | 2.651 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-serial]` | passed | 5.6 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-default]` | passed | 5.119 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.477 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 5.158 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 2.389 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 4.923 |
+| `tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill` | passed | 2.439 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-serial]` | passed | 2.471 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-default]` | passed | 2.458 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-serial]` | passed | 5.12 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-default]` | passed | 4.681 |
 | `tests/test_cpu_equivalence.py::test_paged_decode_torch_matches_dense_attention` | passed | 0.001 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-serial]` | passed | 10.237 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-batched_min4]` | passed | 10.587 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-serial]` | passed | 11.141 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-batched_min4]` | passed | 11.342 |
-| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[46]` | passed | 7.755 |
-| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[47]` | passed | 7.435 |
-| `tests/test_cpu_equivalence.py::test_request_that_can_never_fit_raises_and_is_dropped` | passed | 0.275 |
-| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[32]` | passed | 0.178 |
-| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[31]` | passed | 0.181 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-serial]` | passed | 9.469 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-batched_min4]` | passed | 9.396 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-serial]` | passed | 9.342 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-batched_min4]` | passed | 9.388 |
+| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[46]` | passed | 6.354 |
+| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[47]` | passed | 6.378 |
+| `tests/test_cpu_equivalence.py::test_request_that_can_never_fit_raises_and_is_dropped` | passed | 0.27 |
+| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[32]` | passed | 0.171 |
+| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[31]` | passed | 0.174 |
 | `tests/test_cpu_equivalence.py::test_zero_new_tokens_is_rejected` | passed | 0.0 |
-| `tests/test_first_token.py::test_every_prefill_path_agrees_in_fp32` | passed | 17.065 |
-| `tests/test_first_token.py::test_trainer_path_is_the_trainers_logprob` | passed | 1.798 |
+| `tests/test_first_token.py::test_every_prefill_path_agrees_in_fp32` | passed | 15.002 |
+| `tests/test_first_token.py::test_trainer_path_is_the_trainers_logprob` | passed | 1.677 |
 | `tests/test_first_token.py::test_entropy_matching_on_known_data` | passed | 0.001 |
 | `tests/test_first_token.py::test_entropy_matching_averages_per_prompt_with_its_standard_error` | passed | 0.0 |
-| `tests/test_grpo.py::test_sync_merges_from_the_base_weights_every_time` | passed | 0.007 |
+| `tests/test_grpo.py::test_sync_merges_from_the_base_weights_every_time` | passed | 0.008 |
 | `tests/test_grpo.py::test_attached_hooks_leave_the_forward_bit_identical` | passed | 0.005 |
-| `tests/test_grpo.py::test_lora_gradient_matches_explicit_merged_weights` | passed | 0.017 |
+| `tests/test_grpo.py::test_lora_gradient_matches_explicit_merged_weights` | passed | 0.016 |
 | `tests/test_grpo.py::test_token_logprobs_match_a_full_forward_per_sequence` | passed | 0.004 |
 | `tests/test_grpo.py::test_group_advantages` | passed | 0.0 |
 | `tests/test_grpo.py::test_clipped_loss_values` | passed | 0.0 |
 | `tests/test_grpo.py::test_micro_batches_cover_every_sample_once_within_budget` | passed | 0.0 |
-| `tests/test_grpo.py::test_train_step_moves_logprobs_toward_the_advantage` | passed | 0.007 |
+| `tests/test_grpo.py::test_train_step_moves_logprobs_toward_the_advantage` | passed | 0.008 |
 | `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | skipped | 0.0 |
 | `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | skipped | 0.0 |
-| `tests/test_grpo_run.py::test_resume_matches_an_uninterrupted_run` | passed | 108.994 |
-| `tests/test_grpo_run.py::test_a_rollout_that_fails_raises_its_own_error_and_restores_the_base_weights` | passed | 14.797 |
-| `tests/test_grpo_sync_guard.py::test_weight_writes_refuse_while_the_engine_has_requests` | passed | 1.342 |
+| `tests/test_grpo_run.py::test_resume_matches_an_uninterrupted_run` | passed | 91.247 |
+| `tests/test_grpo_run.py::test_a_rollout_that_fails_raises_its_own_error_and_restores_the_base_weights` | passed | 14.413 |
+| `tests/test_grpo_sync_guard.py::test_weight_writes_refuse_while_the_engine_has_requests` | passed | 1.418 |
 | `tests/test_gsm8k.py::test_strict_accepts[step\n#### 18-18]` | passed | 0.0 |
 | `tests/test_gsm8k.py::test_strict_accepts[step\n#### 18\n\n  \n-18]` | passed | 0.0 |
 | `tests/test_gsm8k.py::test_strict_accepts[####18-18]` | passed | 0.0 |
@@ -1046,11 +1143,13 @@ Source: [`bench/results/tests_cpu_20261222T204400Z.json`](bench/results/tests_cp
 | `tests/test_gsm8k.py::test_strict_rejects[####\n18]` | passed | 0.0 |
 | `tests/test_gsm8k.py::test_lenient_takes_last_number_anywhere` | passed | 0.0 |
 | `tests/test_gsm8k.py::test_reward` | passed | 0.0 |
-| `tests/test_gsm8k.py::test_gold_parses_back` | passed | 0.014 |
+| `tests/test_gsm8k.py::test_gold_parses_back` | passed | 0.016 |
 | `tests/test_gsm8k.py::test_eval_ids` | passed | 0.002 |
 | `tests/test_gsm8k.py::test_messages` | passed | 0.0 |
-| `tests/test_gsm8k.py::test_evaluate_smoke` | passed | 1.958 |
+| `tests/test_gsm8k.py::test_evaluate_smoke` | passed | 1.961 |
 | `tests/test_gsm8k.py::test_evaluate_scores_outputs` | passed | 0.0 |
+| `tests/test_harness_static.py::test_static_admits_only_into_an_empty_engine` | passed | 13.745 |
+| `tests/test_harness_static.py::test_continuous_does_join_running_batches` | passed | 5.592 |
 | `tests/test_kernel_engine.py::test_t2a_single_decode_step` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | skipped | 0.0 |
@@ -1064,22 +1163,22 @@ Source: [`bench/results/tests_cpu_20261222T204400Z.json`](bench/results/tests_cp
 | `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | skipped | 0.0 |
 | `tests/test_kernel_engine_rl.py::test_eos_ids_are_both_qwen_end_tokens` | passed | 0.0 |
-| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[0]` | passed | 1.142 |
-| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[3]` | passed | 1.497 |
-| `tests/test_kernel_engine_rl.py::test_max_new_tokens_one_yields_one_token` | passed | 0.301 |
-| `tests/test_kernel_engine_rl.py::test_run_returns_only_this_calls_completions` | passed | 0.633 |
-| `tests/test_kernel_engine_rl.py::test_prompt_forms_agree` | passed | 2.615 |
-| `tests/test_kernel_engine_rl.py::test_system_message_changes_the_prompt` | passed | 0.34 |
-| `tests/test_kernel_engine_rl.py::test_sampler_draws_the_truncated_tempered_distribution` | passed | 0.088 |
-| `tests/test_kernel_engine_rl.py::test_full_distribution_rows_ignore_other_rows_top_p` | passed | 0.266 |
+| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[0]` | passed | 1.134 |
+| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[3]` | passed | 1.41 |
+| `tests/test_kernel_engine_rl.py::test_max_new_tokens_one_yields_one_token` | passed | 0.288 |
+| `tests/test_kernel_engine_rl.py::test_run_returns_only_this_calls_completions` | passed | 0.585 |
+| `tests/test_kernel_engine_rl.py::test_prompt_forms_agree` | passed | 2.359 |
+| `tests/test_kernel_engine_rl.py::test_system_message_changes_the_prompt` | passed | 0.289 |
+| `tests/test_kernel_engine_rl.py::test_sampler_draws_the_truncated_tempered_distribution` | passed | 0.084 |
+| `tests/test_kernel_engine_rl.py::test_full_distribution_rows_ignore_other_rows_top_p` | passed | 0.222 |
 | `tests/test_kernel_engine_rl.py::test_draw_at_the_top_of_the_cdf_stays_in_the_nucleus` | passed | 0.0 |
 | `tests/test_kernel_engine_rl.py::test_sampler_resolves_a_token_far_below_fp32_resolution` | passed | 0.0 |
 | `tests/test_kernel_engine_rl.py::test_sampler_greedy_rows_take_argmax_in_a_mixed_batch` | passed | 0.0 |
-| `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[1.0]` | passed | 0.029 |
-| `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[0.95]` | passed | 0.029 |
-| `tests/test_kernel_engine_rl.py::test_fixed_seed_reproduces_samples_and_is_batch_independent` | passed | 10.538 |
-| `tests/test_kernel_engine_rl.py::test_group_samples_differ_and_draw_their_own_first_token` | passed | 2.701 |
-| `tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute` | passed | 2.851 |
+| `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[1.0]` | passed | 0.027 |
+| `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[0.95]` | passed | 0.027 |
+| `tests/test_kernel_engine_rl.py::test_fixed_seed_reproduces_samples_and_is_batch_independent` | passed | 9.428 |
+| `tests/test_kernel_engine_rl.py::test_group_samples_differ_and_draw_their_own_first_token` | passed | 2.442 |
+| `tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute` | passed | 2.689 |
 | `tests/test_kernels.py::test_k0_softmax` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k1_flash_decode` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k2_paged_decode` | skipped | 0.0 |
@@ -1111,9 +1210,9 @@ Source: [`bench/results/tests_cpu_20261222T204400Z.json`](bench/results/tests_cp
 | `tests/test_logprob_mismatch.py::test_result_is_json_serializable` | passed | 0.0 |
 | `tests/test_logprob_mismatch.py::test_ranks_from_logits_counts_strictly_greater_and_ties_share_a_rank` | passed | 0.0 |
 | `tests/test_logprob_mismatch.py::test_rank_flip_stats_on_known_flips` | passed | 0.0 |
-| `tests/test_static_batch.py::test_static_batch_leaves_the_tokenizer_alone_and_matches_generate` | passed | 9.716 |
+| `tests/test_static_batch.py::test_static_batch_leaves_the_tokenizer_alone_and_matches_generate` | passed | 8.75 |
 | `tests/test_vllm_harness.py::test_prompt_ids_are_what_the_engine_prefills` | passed | 0.017 |
-| `tests/test_vllm_harness.py::test_padded_prefill_replay_matches_the_engine` | passed | 0.205 |
+| `tests/test_vllm_harness.py::test_padded_prefill_replay_matches_the_engine` | passed | 0.188 |
 
 ### Paging accounting
 
