@@ -102,8 +102,8 @@ def test_packed_prefill_matches_single_prompt_prefill():
                     b = getattr(packed.past_key_values.layers[l], name)[0, :, start:start + len(s)]
                     kv_worst = max(kv_worst, ((a - b).norm() / a.norm()).item())
             start += len(s)
-    # Measured on 4 prompts: K/V 6.7e-6 relative, logits 5.9e-5 max abs (logits are O(10)). A
-    # mask that crosses prompts gave 0.99 and 21; positions that don't restart gave 0.84 on K/V.
+    # Measured on these 6 prompts: K/V 8.0e-6 relative, logits 7.5e-5 max abs (logits are O(10)). A
+    # mask that crosses prompts gave 0.99 and 21 on 4 of them; positions that don't restart gave 0.84 on K/V.
     assert kv_worst < 1e-4, kv_worst
     assert logit_worst < 5e-4, logit_worst
 
@@ -120,6 +120,8 @@ def test_kernel_engine_matches_generate(reference, batch, kw):
     assert got == reference
     assert eng.kv.allocator.num_free() == 512, "KV blocks leaked"
     run, real = (sum(x) for x in list(zip(*eng.prefill_log))[:2])
+    if batch > 1 and kw.get("prefill_batch_tokens", 2048):
+        assert len(eng.prefill_log) == 1   # all four admitted together share one forward
     if kw.get("packed_prefill", True):
         assert run == real
     elif batch > 1:
@@ -150,7 +152,8 @@ def test_paged_decode_torch_matches_dense_attention():
         assert torch.allclose(got[r], ref, atol=1e-5), (r, (got[r] - ref).abs().max())
 
 
-@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": 8192, "min_admit": 4}], ids=["serial", "batched_min4"])
+@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": 8192, "min_admit": 4, "packed_prefill": False}],
+                         ids=["default_packed", "padded_min4"])
 @pytest.mark.parametrize("p", [47, 48])
 def test_admission_reserves_each_sequences_whole_answer(p, kw):
     """Two groups of 4 samples, cap 16. A 47- or 48-token prompt has 2 or 3 full blocks shared

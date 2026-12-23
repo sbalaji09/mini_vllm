@@ -1,6 +1,8 @@
 # Pre-registered prediction: packed prefill
 
 Written 2026-12-22, before any packed-prefill code ran on a GPU. Stage 4 reports against this file.
+(2026-12-23, after the run: the Source command below gained its explicit file argument, because
+the newest result file now holds two engine variants. No number changed.)
 
 Source: `python bench/prefill_policy.py bench/results/bench_vllm_20261222T191318Z.json`, over the engine runs in
 [`bench_vllm_20261222T191318Z.json`](results/bench_vllm_20261222T191318Z.json)

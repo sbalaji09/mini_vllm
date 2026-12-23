@@ -251,7 +251,7 @@ crossing mask). Dense attention over the packed length is cheap at these sizes: 
 run by a FLOP estimate, less than the padded batches spent.
 
 Correctness: in fp32 on CPU, one packed forward gives every prompt the K/V (within 1e-4
-relative; 6.7e-6 measured) and first-token logits (within 5e-4; 5.9e-5 measured) of prefilling
+relative; 8.0e-6 measured on 6 prompts) and first-token logits (within 5e-4; 7.5e-5 measured) of prefilling
 it alone. Four seeded bugs fail the tests: a mask that crosses prompts, positions that don't
 restart (logits stay right because RoPE is relative, only the K/V check catches it), every
 prompt reading the last prompt's logits, and a K/V write that reads the wrong slice. On GPU in
@@ -563,8 +563,9 @@ the split and the per-forward costs are computed in the full results below.
   tokens or fewer takes a median 50 ms, whatever its size, and above 1,024 tokens each token
   costs a steady 73 to 85 µs. A step mid-run admits about 5 prompts, a median of about 430 real tokens, so most
   packed forwards sit on the floor: 215 forwards × 50 ms is 10.8 s of the 13.7 s at B=32. The
-  floor is the eager HuggingFace forward's host time (about 1,300 kernel launches issued from
-  Python), the cost CUDA graphs removed from decode. My prefill also still stalls decode, but
+  Dec 18 profile puts most of a lone prompt's admit in the eager HuggingFace forward's host
+  time (about 1,300 kernel launches issued from Python), the cost CUDA graphs removed from
+  decode; the logged time also covers the K/V write and the first-token sample. My prefill also still stalls decode, but
   for less time: TPOT p50 dropped from 28.8 to 26.1 ms at B=32 and from 64.0 to 49.6 ms at B=128.
 - **Decode, about 74% at B=32 and 56% at B=128.** My decode step costs about 1.4× vLLM's at
   both batch sizes. It already replays from a CUDA graph. The Dec 18 profile below
