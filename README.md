@@ -944,34 +944,67 @@ Continuous P99 latency at 3 req/s (the budget unit): 2.84 s.
 
 ### Kernel engine vs vLLM
 
-vLLM 0.35.0 on NVIDIA L4 (torch 2.14.0+cu130), engine-side torch 2.12.0+cu130. GPU-minutes for the whole job, both containers: 21.6.
+vLLM 0.35.0 on NVIDIA L4 (torch 2.14.0+cu130), engine-side torch 2.12.0+cu130. GPU-minutes for the whole job, both containers: 28.8.
 
-| B | kernel engine tok/s | vLLM shipped | vLLM matched | engine ÷ shipped | engine ÷ matched | output tokens: engine / shipped / matched |
-|---|---|---|---|---|---|---|
-| 32 | 1036.3 ± 1.6 | 1744.9 ± 21.7 | 1744.4 ± 13.3 | 59% | 59% | 83,800 / 83,810 / 83,787 |
-| 128 | 1930.3 ± 2.2 | 3670.4 ± 41.9 | 3631.7 ± 59.3 | 53% | 53% | 84,263 / 83,675 / 83,674 |
+| B | engine | engine tok/s | vLLM shipped | vLLM matched | engine ÷ shipped | engine ÷ matched | output tokens: engine / shipped / matched |
+|---|---|---|---|---|---|---|---|
+| 32 | paged_kernel_graphs_bp_min4 | 996.1 ± 0.8 | 1720.7 ± 19.7 | 1717.0 ± 13.7 | 58% | 58% | 83,800 / 83,837 / 83,763 |
+| 32 | paged_kernel_graphs_packed | 1139.3 ± 5.5 | 1720.7 ± 19.7 | 1717.0 ± 13.7 | 66% | 66% | 83,815 / 83,837 / 83,763 |
+| 128 | paged_kernel_graphs_bp_min4 | 1850.9 ± 1.4 | 3612.4 ± 50.5 | 3636.6 ± 64.6 | 51% | 51% | 84,263 / 83,548 / 84,026 |
+| 128 | paged_kernel_graphs_packed | 2374.9 ± 4.8 | 3612.4 ± 50.5 | 3636.6 ± 64.6 | 66% | 65% | 84,050 / 83,548 / 84,026 |
 
 | B | side | run (s) | of which admission + prefill (s) | engine steps | ms per step | TPOT p50 (ms) | prefill-only pass (s) | prompt tokens served from prefix cache |
 |---|---|---|---|---|---|---|---|---|
-| 32 | paged_kernel_graphs_bp_min4 | 80.9 | 22.5 | 2,755 | 29.4 | 27.8 | 21.6 | 0 |
-| 32 | vllm_shipped | 48.0 | mixed into steps | 2,715 | 17.7 | 17.4 | 7.2 | 0 |
-| 32 | vllm_matched | 48.0 | mixed into steps | 2,715 | 17.7 | 17.3 | 7.2 | 0 |
-| 128 | paged_kernel_graphs_bp_min4 | 43.7 | 20.9 | 723 | 60.4 | 61.3 | 14.1 | 0 |
-| 128 | vllm_shipped | 22.8 | mixed into steps | 737 | 30.9 | 31.6 | 7.1 | 0 |
-| 128 | vllm_matched | 23.0 | mixed into steps | 734 | 31.4 | 31.5 | 7.0 | 0 |
+| 32 | paged_kernel_graphs_bp_min4 | 84.1 | 24.0 | 2,755 | 30.5 | 28.8 | 22.9 | 0 |
+| 32 | paged_kernel_graphs_packed | 73.6 | 13.7 | 2,755 | 26.7 | 26.1 | 10.0 | 0 |
+| 32 | vllm_shipped | 48.7 | mixed into steps | 2,716 | 17.9 | 17.6 | 7.4 | 0 |
+| 32 | vllm_matched | 48.8 | mixed into steps | 2,714 | 18.0 | 17.6 | 7.4 | 0 |
+| 128 | paged_kernel_graphs_bp_min4 | 45.5 | 22.0 | 723 | 63.0 | 64.0 | 15.0 | 0 |
+| 128 | paged_kernel_graphs_packed | 35.4 | 12.4 | 723 | 49.0 | 49.6 | 10.1 | 0 |
+| 128 | vllm_shipped | 23.1 | mixed into steps | 733 | 31.6 | 32.0 | 7.1 | 0 |
+| 128 | vllm_matched | 23.1 | mixed into steps | 739 | 31.3 | 32.0 | 7.0 | 0 |
 
-Gap split, assuming vLLM's in-run prefill costs what its prefill-only pass does (unmeasured; the error could go either way): B=32: gap 32.8 s = prefill 15.3 s (47%) + decode 17.5 s (53%); vLLM decode ≈ 15.0 ms per step; B=128: gap 20.9 s = prefill 13.8 s (66%) + decode 7.0 s (34%); vLLM decode ≈ 21.3 ms per step.
+Gap split, assuming vLLM's in-run prefill costs what its prefill-only pass does (unmeasured; the error could go either way): B=32, paged_kernel_graphs_bp_min4: gap 35.4 s = prefill 16.6 s (47%) + decode 18.8 s (53%); B=32, paged_kernel_graphs_packed: gap 24.8 s = prefill 6.4 s (26%) + decode 18.5 s (74%); B=32: vLLM decode ≈ 15.2 ms per step; B=128, paged_kernel_graphs_bp_min4: gap 22.4 s = prefill 15.0 s (67%) + decode 7.4 s (33%); B=128, paged_kernel_graphs_packed: gap 12.3 s = prefill 5.4 s (44%) + decode 6.9 s (56%); B=128: vLLM decode ≈ 21.9 ms per step.
 
-Prefill cost per token (rep 0; the engine's padding replayed from its admission rule over the requests each step admitted):
+Prefill cost per token (rep 0; tokens run are the engine's logged counts, or its admission rule replayed over the requests each step admitted in files without them):
 
 | B | pass | side | admissions | forwards | prefill tokens | × real | prefill s | µs per prefill token |
 |---|---|---|---|---|---|---|---|---|
-| 32 | run | paged_kernel_graphs_bp_min4 (padded) | 212 | 213 | 282,366 | 2.56 | 22.5 | 80 |
-| 32 | prefill-only | paged_kernel_graphs_bp_min4 (padded) | 32 | 61 | 282,350 | 2.56 | 21.5 | 76 |
-| 32 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 7.2 | 65 |
-| 128 | run | paged_kernel_graphs_bp_min4 (padded) | 170 | 175 | 269,150 | 2.44 | 20.9 | 78 |
-| 128 | prefill-only | paged_kernel_graphs_bp_min4 (padded) | 8 | 28 | 179,230 | 1.63 | 14.1 | 79 |
+| 32 | run | paged_kernel_graphs_bp_min4 (logged) | 212 | 213 | 282,366 | 2.56 | 24.0 | 85 |
+| 32 | run | paged_kernel_graphs_packed (logged) | 214 | 215 | 110,213 | 1.00 | 13.8 | 125 |
+| 32 | prefill-only | paged_kernel_graphs_bp_min4 (logged) | 32 | 61 | 282,350 | 2.56 | 22.9 | 81 |
+| 32 | prefill-only | paged_kernel_graphs_packed (logged) | 32 | 72 | 110,213 | 1.00 | 10.0 | 91 |
+| 32 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 7.4 | 67 |
+| 128 | run | paged_kernel_graphs_bp_min4 (logged) | 170 | 175 | 269,150 | 2.44 | 22.0 | 82 |
+| 128 | run | paged_kernel_graphs_packed (logged) | 168 | 179 | 110,213 | 1.00 | 12.5 | 113 |
+| 128 | prefill-only | paged_kernel_graphs_bp_min4 (logged) | 8 | 28 | 179,230 | 1.63 | 15.0 | 84 |
+| 128 | prefill-only | paged_kernel_graphs_packed (logged) | 8 | 61 | 110,213 | 1.00 | 10.1 | 91 |
 | 128 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 7.1 | 64 |
+
+Cost of one prefill forward by tokens run (every in-run rep), from the engine's prefill log:
+
+| B | engine | tokens run per forward | forwards | median ms per forward | median µs per token run |
+|---|---|---|---|---|---|
+| 32 | paged_kernel_graphs_bp_min4 | 1–256 | 99 | 49.7 | 262 |
+| 32 | paged_kernel_graphs_bp_min4 | 257–512 | 84 | 49.9 | 149 |
+| 32 | paged_kernel_graphs_bp_min4 | 513–1024 | 150 | 56.1 | 76 |
+| 32 | paged_kernel_graphs_bp_min4 | 1025–2048 | 168 | 109.2 | 75 |
+| 32 | paged_kernel_graphs_bp_min4 | 2049–4096 | 123 | 215.7 | 75 |
+| 32 | paged_kernel_graphs_bp_min4 | 4097–8192 | 15 | 432.9 | 78 |
+| 32 | paged_kernel_graphs_packed | 1–256 | 171 | 49.7 | 266 |
+| 32 | paged_kernel_graphs_packed | 257–512 | 249 | 50.6 | 137 |
+| 32 | paged_kernel_graphs_packed | 513–1024 | 156 | 58.6 | 81 |
+| 32 | paged_kernel_graphs_packed | 1025–2048 | 69 | 105.3 | 85 |
+| 128 | paged_kernel_graphs_bp_min4 | 1–256 | 48 | 50.0 | 238 |
+| 128 | paged_kernel_graphs_bp_min4 | 257–512 | 78 | 50.7 | 136 |
+| 128 | paged_kernel_graphs_bp_min4 | 513–1024 | 129 | 58.9 | 75 |
+| 128 | paged_kernel_graphs_bp_min4 | 1025–2048 | 141 | 109.4 | 74 |
+| 128 | paged_kernel_graphs_bp_min4 | 2049–4096 | 93 | 192.9 | 73 |
+| 128 | paged_kernel_graphs_bp_min4 | 4097–8192 | 36 | 449.9 | 76 |
+| 128 | paged_kernel_graphs_packed | 1–256 | 108 | 50.0 | 256 |
+| 128 | paged_kernel_graphs_packed | 257–512 | 195 | 50.5 | 142 |
+| 128 | paged_kernel_graphs_packed | 513–1024 | 147 | 55.9 | 79 |
+| 128 | paged_kernel_graphs_packed | 1025–2048 | 87 | 109.6 | 85 |
 
 vLLM settings (requested, then as vLLM resolved them):
 
@@ -982,37 +1015,41 @@ vLLM settings (requested, then as vLLM resolved them):
 
 Every run of both sides, including the prefill-only passes (max_new_tokens=1). Peak MB is not comparable across sides: the engine's is torch.cuda.max_memory_allocated(), vLLM's is the driver's device-wide usage after the pass (its model runs in another process).
 
-Source: [`bench/results/bench_vllm_20261222T191318Z.json`](bench/results/bench_vllm_20261222T191318Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `5444409`
+Source: [`bench/results/bench_vllm_20261223T194204Z.json`](bench/results/bench_vllm_20261223T194204Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `7e3eb76`
 
 | engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
 |---|---|---|---|---|---|---|---|---|---|
-| paged_kernel_graphs_bp_min4 | 1036.3 ± 1.6 | 12.37 ± 0.02 | 39.85 ± 0.27 | 72.96 ± 0.14 | 80.32 ± 0.12 | 80.87 ± 0.12 | 37.72 ± 0.26 | 78.03 ± 0.13 | 5130 ± 60 |
-| vllm_shipped | 1744.9 ± 21.7 | 20.82 ± 0.26 | 23.90 ± 0.47 | 42.99 ± 0.57 | 47.53 ± 0.60 | 48.04 ± 0.60 | 22.57 ± 0.46 | 45.85 ± 0.59 | 22444 ± 0 |
-| vllm_matched | 1744.4 ± 13.3 | 20.82 ± 0.16 | 23.93 ± 0.46 | 42.99 ± 0.38 | 47.47 ± 0.37 | 48.03 ± 0.37 | 22.60 ± 0.46 | 45.75 ± 0.37 | 5449 ± 0 |
+| paged_kernel_graphs_bp_min4 | 996.1 ± 0.8 | 11.89 ± 0.01 | 41.64 ± 0.18 | 75.97 ± 0.07 | 83.57 ± 0.07 | 84.13 ± 0.07 | 39.43 ± 0.19 | 81.21 ± 0.07 | 5187 ± 49 |
+| paged_kernel_graphs_packed | 1139.3 ± 5.5 | 13.59 ± 0.07 | 36.11 ± 0.17 | 66.16 ± 0.33 | 73.02 ± 0.35 | 73.57 ± 0.35 | 34.08 ± 0.16 | 70.60 ± 0.35 | 4632 ± 15 |
+| vllm_shipped | 1720.7 ± 19.7 | 20.52 ± 0.23 | 24.27 ± 0.46 | 43.65 ± 0.51 | 48.21 ± 0.55 | 48.73 ± 0.54 | 22.92 ± 0.46 | 46.48 ± 0.58 | 22445 ± 0 |
+| vllm_matched | 1717.0 ± 13.7 | 20.50 ± 0.16 | 24.40 ± 0.43 | 43.70 ± 0.41 | 48.24 ± 0.39 | 48.79 ± 0.38 | 23.05 ± 0.42 | 46.51 ± 0.41 | 5450 ± 0 |
 
-Source: [`bench/results/bench_vllm_20261222T191318Z.json`](bench/results/bench_vllm_20261222T191318Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=1, 1 reps, bfloat16, greedy, NVIDIA L4, git `5444409`
-
-| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
-|---|---|---|---|---|---|---|---|---|---|
-| paged_kernel_graphs_bp_min4 | 46.4 | 46.37 | 10.95 | 19.70 | 21.24 | 21.57 | 10.95 | 21.24 | 5118 |
-| vllm_shipped | 138.8 | 138.84 | 3.75 | 6.59 | 7.11 | 7.20 | 3.75 | 7.11 | 23088 |
-| vllm_matched | 138.1 | 138.13 | 3.71 | 6.59 | 7.14 | 7.24 | 3.71 | 7.14 | 6118 |
-
-Source: [`bench/results/bench_vllm_20261222T191318Z.json`](bench/results/bench_vllm_20261222T191318Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `5444409`
+Source: [`bench/results/bench_vllm_20261223T194204Z.json`](bench/results/bench_vllm_20261223T194204Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=1, 1 reps, bfloat16, greedy, NVIDIA L4, git `7e3eb76`
 
 | engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
 |---|---|---|---|---|---|---|---|---|---|
-| paged_kernel_graphs_bp_min4 | 1930.3 ± 2.2 | 22.91 ± 0.03 | 22.45 ± 0.04 | 40.96 ± 0.04 | 43.41 ± 0.05 | 43.65 ± 0.05 | 17.57 ± 0.03 | 39.69 ± 0.04 | 8541 ± 0 |
-| vllm_shipped | 3670.4 ± 41.9 | 43.87 ± 0.56 | 12.02 ± 0.26 | 21.01 ± 0.29 | 22.60 ± 0.31 | 22.80 ± 0.29 | 9.46 ± 0.24 | 20.34 ± 0.29 | 22748 ± 0 |
-| vllm_matched | 3631.7 ± 59.3 | 43.40 ± 0.83 | 12.23 ± 0.40 | 21.24 ± 0.43 | 22.84 ± 0.46 | 23.04 ± 0.44 | 9.68 ± 0.39 | 20.57 ± 0.43 | 9106 ± 0 |
+| paged_kernel_graphs_bp_min4 | 43.7 | 43.68 | 11.64 | 20.93 | 22.56 | 22.90 | 11.64 | 22.56 | 5118 |
+| paged_kernel_graphs_packed | 100.0 | 100.00 | 4.88 | 9.09 | 9.86 | 10.00 | 4.88 | 9.86 | 4534 |
+| vllm_shipped | 135.8 | 135.80 | 3.79 | 6.71 | 7.25 | 7.36 | 3.79 | 7.25 | 23123 |
+| vllm_matched | 135.6 | 135.61 | 3.77 | 6.71 | 7.28 | 7.37 | 3.77 | 7.28 | 6119 |
 
-Source: [`bench/results/bench_vllm_20261222T191318Z.json`](bench/results/bench_vllm_20261222T191318Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=1, 1 reps, bfloat16, greedy, NVIDIA L4, git `5444409`
+Source: [`bench/results/bench_vllm_20261223T194204Z.json`](bench/results/bench_vllm_20261223T194204Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `7e3eb76`
 
 | engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
 |---|---|---|---|---|---|---|---|---|---|
-| paged_kernel_graphs_bp_min4 | 70.9 | 70.89 | 6.70 | 14.11 | 14.11 | 14.11 | 6.70 | 14.11 | 8134 |
-| vllm_shipped | 141.0 | 141.04 | 3.67 | 6.67 | 7.09 | 7.09 | 3.67 | 7.09 | 22748 |
-| vllm_matched | 143.8 | 143.76 | 3.57 | 6.54 | 6.96 | 6.96 | 3.57 | 6.96 | 9106 |
+| paged_kernel_graphs_bp_min4 | 1850.9 ± 1.4 | 21.97 ± 0.02 | 23.49 ± 0.04 | 42.75 ± 0.03 | 45.28 ± 0.03 | 45.53 ± 0.03 | 18.37 ± 0.02 | 41.44 ± 0.03 | 8541 ± 0 |
+| paged_kernel_graphs_packed | 2374.9 ± 4.8 | 28.26 ± 0.06 | 18.51 ± 0.07 | 32.70 ± 0.07 | 35.12 ± 0.07 | 35.39 ± 0.07 | 14.39 ± 0.05 | 31.62 ± 0.07 | 8019 ± 0 |
+| vllm_shipped | 3612.4 ± 50.5 | 43.24 ± 0.52 | 12.20 ± 0.23 | 21.33 ± 0.26 | 22.92 ± 0.25 | 23.13 ± 0.28 | 9.59 ± 0.27 | 20.64 ± 0.29 | 22750 ± 0 |
+| vllm_matched | 3636.6 ± 64.6 | 43.28 ± 0.94 | 12.21 ± 0.40 | 21.34 ± 0.47 | 22.90 ± 0.51 | 23.11 ± 0.51 | 9.59 ± 0.33 | 20.62 ± 0.48 | 9108 ± 0 |
+
+Source: [`bench/results/bench_vllm_20261223T194204Z.json`](bench/results/bench_vllm_20261223T194204Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=1, 1 reps, bfloat16, greedy, NVIDIA L4, git `7e3eb76`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs_bp_min4 | 66.6 | 66.60 | 7.12 | 15.01 | 15.01 | 15.01 | 7.12 | 15.01 | 8134 |
+| paged_kernel_graphs_packed | 99.1 | 99.14 | 4.90 | 10.09 | 10.09 | 10.09 | 4.90 | 10.09 | 7549 |
+| vllm_shipped | 141.4 | 141.44 | 3.67 | 6.65 | 7.07 | 7.07 | 3.67 | 7.07 | 22750 |
+| vllm_matched | 143.6 | 143.55 | 3.60 | 6.56 | 6.97 | 6.97 | 3.60 | 6.97 | 9108 |
 
 
 ### Kernel engine profile
@@ -1071,36 +1108,37 @@ Source: [`bench/results/bench_sampler_microbench_20261222T203632Z.json`](bench/r
 
 ### GPU tests
 
-Source: [`bench/results/bench_tests_20261222T203821Z.json`](bench/results/bench_tests_20261222T203821Z.json)
+Source: [`bench/results/bench_tests_20261223T195215Z.json`](bench/results/bench_tests_20261223T195215Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | passed | 5.044 |
-| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.453 |
-| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.295 |
-| `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.001 |
-| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.847 |
-| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 13.008 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.813 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.699 |
-| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.264 |
+| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | passed | 5.185 |
+| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.592 |
+| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.281 |
+| `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | passed | 0.002 |
+| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.991 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.772 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8]` | passed | 1.807 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6]` | passed | 1.704 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.319 |
 | `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.445 |
-| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.219 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.561 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.921 |
-| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | passed | 10.762 |
-| `tests/test_kernels.py::test_k0_softmax` | passed | 0.136 |
-| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.348 |
-| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.256 |
-| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.26 |
-| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.029 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.259 |
+| `tests/test_kernel_engine.py::test_packed_prefill_engine_vs_padded` | passed | 8.683 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.559 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.923 |
+| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | passed | 11.6 |
+| `tests/test_kernels.py::test_k0_softmax` | passed | 0.138 |
+| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.393 |
+| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.248 |
+| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.256 |
+| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.018 |
 | `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.009 |
 | `tests/test_kernels.py::test_k4_argmax_logprob` | passed | 0.004 |
-| `tests/test_kernels.py::test_sampler_mixed_batch_matches_its_parts` | passed | 0.03 |
+| `tests/test_kernels.py::test_sampler_mixed_batch_matches_its_parts` | passed | 0.026 |
 
 ### Numerical checks (GPU)
 
-Source: [`bench/results/bench_tests_20261222T203821Z.json`](bench/results/bench_tests_20261222T203821Z.json)
+Source: [`bench/results/bench_tests_20261223T195215Z.json`](bench/results/bench_tests_20261223T195215Z.json)
 
 | check | measured | tolerance |
 |---|---|---|
@@ -1116,47 +1154,50 @@ Source: [`bench/results/bench_tests_20261222T203821Z.json`](bench/results/bench_
 
 ### CPU tests
 
-Source: [`bench/results/tests_cpu_20261222T230451Z.json`](bench/results/tests_cpu_20261222T230451Z.json)
+Source: [`bench/results/tests_cpu_20261223T194947Z.json`](bench/results/tests_cpu_20261223T194947Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.477 |
-| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 5.158 |
-| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 2.389 |
-| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 4.923 |
-| `tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill` | passed | 2.439 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-serial]` | passed | 2.471 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-default]` | passed | 2.458 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-serial]` | passed | 5.12 |
-| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-default]` | passed | 4.681 |
-| `tests/test_cpu_equivalence.py::test_paged_decode_torch_matches_dense_attention` | passed | 0.001 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-serial]` | passed | 9.469 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-batched_min4]` | passed | 9.396 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-serial]` | passed | 9.342 |
-| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-batched_min4]` | passed | 9.388 |
-| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[46]` | passed | 6.354 |
-| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[47]` | passed | 6.378 |
-| `tests/test_cpu_equivalence.py::test_request_that_can_never_fit_raises_and_is_dropped` | passed | 0.27 |
-| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[32]` | passed | 0.171 |
-| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[31]` | passed | 0.174 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[1]` | passed | 2.45 |
+| `tests/test_cpu_equivalence.py::test_paged_engine_b2[4]` | passed | 5.044 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[1]` | passed | 2.35 |
+| `tests/test_cpu_equivalence.py::test_scheduler_matches_generate[4]` | passed | 4.882 |
+| `tests/test_cpu_equivalence.py::test_left_padded_prefill_matches_single_prompt_prefill` | passed | 2.414 |
+| `tests/test_cpu_equivalence.py::test_packed_prefill_matches_single_prompt_prefill` | passed | 2.154 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-serial]` | passed | 2.419 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-default_packed]` | passed | 2.405 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-padded]` | passed | 2.41 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-serial]` | passed | 5.001 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-default_packed]` | passed | 4.568 |
+| `tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-padded]` | passed | 4.627 |
+| `tests/test_cpu_equivalence.py::test_paged_decode_torch_matches_dense_attention` | passed | 0.007 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-serial]` | passed | 9.311 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[47-batched_min4]` | passed | 9.297 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-serial]` | passed | 9.296 |
+| `tests/test_cpu_equivalence.py::test_admission_reserves_each_sequences_whole_answer[48-batched_min4]` | passed | 9.29 |
+| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[46]` | passed | 6.299 |
+| `tests/test_cpu_equivalence.py::test_admission_keeps_blocks_running_rows_may_still_grow_into[47]` | passed | 6.294 |
+| `tests/test_cpu_equivalence.py::test_request_that_can_never_fit_raises_and_is_dropped` | passed | 0.267 |
+| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[32]` | passed | 0.17 |
+| `tests/test_cpu_equivalence.py::test_max_new_tokens_one_on_a_block_boundary[31]` | passed | 0.173 |
 | `tests/test_cpu_equivalence.py::test_zero_new_tokens_is_rejected` | passed | 0.0 |
-| `tests/test_first_token.py::test_every_prefill_path_agrees_in_fp32` | passed | 15.002 |
-| `tests/test_first_token.py::test_trainer_path_is_the_trainers_logprob` | passed | 1.677 |
+| `tests/test_first_token.py::test_every_prefill_path_agrees_in_fp32` | passed | 14.56 |
+| `tests/test_first_token.py::test_trainer_path_is_the_trainers_logprob` | passed | 1.652 |
 | `tests/test_first_token.py::test_entropy_matching_on_known_data` | passed | 0.001 |
 | `tests/test_first_token.py::test_entropy_matching_averages_per_prompt_with_its_standard_error` | passed | 0.0 |
-| `tests/test_grpo.py::test_sync_merges_from_the_base_weights_every_time` | passed | 0.008 |
-| `tests/test_grpo.py::test_attached_hooks_leave_the_forward_bit_identical` | passed | 0.005 |
-| `tests/test_grpo.py::test_lora_gradient_matches_explicit_merged_weights` | passed | 0.016 |
+| `tests/test_grpo.py::test_sync_merges_from_the_base_weights_every_time` | passed | 0.009 |
+| `tests/test_grpo.py::test_attached_hooks_leave_the_forward_bit_identical` | passed | 0.006 |
+| `tests/test_grpo.py::test_lora_gradient_matches_explicit_merged_weights` | passed | 0.022 |
 | `tests/test_grpo.py::test_token_logprobs_match_a_full_forward_per_sequence` | passed | 0.004 |
 | `tests/test_grpo.py::test_group_advantages` | passed | 0.0 |
-| `tests/test_grpo.py::test_clipped_loss_values` | passed | 0.0 |
+| `tests/test_grpo.py::test_clipped_loss_values` | passed | 0.001 |
 | `tests/test_grpo.py::test_micro_batches_cover_every_sample_once_within_budget` | passed | 0.0 |
-| `tests/test_grpo.py::test_train_step_moves_logprobs_toward_the_advantage` | passed | 0.008 |
+| `tests/test_grpo.py::test_train_step_moves_logprobs_toward_the_advantage` | passed | 0.01 |
 | `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs` | skipped | 0.0 |
 | `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | skipped | 0.0 |
-| `tests/test_grpo_run.py::test_resume_matches_an_uninterrupted_run` | passed | 91.247 |
-| `tests/test_grpo_run.py::test_a_rollout_that_fails_raises_its_own_error_and_restores_the_base_weights` | passed | 14.413 |
-| `tests/test_grpo_sync_guard.py::test_weight_writes_refuse_while_the_engine_has_requests` | passed | 1.418 |
+| `tests/test_grpo_run.py::test_resume_matches_an_uninterrupted_run` | passed | 87.064 |
+| `tests/test_grpo_run.py::test_a_rollout_that_fails_raises_its_own_error_and_restores_the_base_weights` | passed | 13.969 |
+| `tests/test_grpo_sync_guard.py::test_weight_writes_refuse_while_the_engine_has_requests` | passed | 1.302 |
 | `tests/test_gsm8k.py::test_strict_accepts[step\n#### 18-18]` | passed | 0.0 |
 | `tests/test_gsm8k.py::test_strict_accepts[step\n#### 18\n\n  \n-18]` | passed | 0.0 |
 | `tests/test_gsm8k.py::test_strict_accepts[####18-18]` | passed | 0.0 |
@@ -1183,13 +1224,13 @@ Source: [`bench/results/tests_cpu_20261222T230451Z.json`](bench/results/tests_cp
 | `tests/test_gsm8k.py::test_strict_rejects[####\n18]` | passed | 0.0 |
 | `tests/test_gsm8k.py::test_lenient_takes_last_number_anywhere` | passed | 0.0 |
 | `tests/test_gsm8k.py::test_reward` | passed | 0.0 |
-| `tests/test_gsm8k.py::test_gold_parses_back` | passed | 0.016 |
+| `tests/test_gsm8k.py::test_gold_parses_back` | passed | 0.014 |
 | `tests/test_gsm8k.py::test_eval_ids` | passed | 0.002 |
 | `tests/test_gsm8k.py::test_messages` | passed | 0.0 |
-| `tests/test_gsm8k.py::test_evaluate_smoke` | passed | 1.961 |
+| `tests/test_gsm8k.py::test_evaluate_smoke` | passed | 1.898 |
 | `tests/test_gsm8k.py::test_evaluate_scores_outputs` | passed | 0.0 |
-| `tests/test_harness_static.py::test_static_admits_only_into_an_empty_engine` | passed | 13.745 |
-| `tests/test_harness_static.py::test_continuous_does_join_running_batches` | passed | 5.592 |
+| `tests/test_harness_static.py::test_static_admits_only_into_an_empty_engine` | passed | 13.311 |
+| `tests/test_harness_static.py::test_continuous_does_join_running_batches` | passed | 5.424 |
 | `tests/test_kernel_engine.py::test_t2a_single_decode_step` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_decode_logits_vs_hf` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | skipped | 0.0 |
@@ -1199,26 +1240,27 @@ Source: [`bench/results/tests_cpu_20261222T230451Z.json`](bench/results/tests_cp
 | `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | skipped | 0.0 |
+| `tests/test_kernel_engine.py::test_packed_prefill_engine_vs_padded` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | skipped | 0.0 |
 | `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs` | skipped | 0.0 |
 | `tests/test_kernel_engine_rl.py::test_eos_ids_are_both_qwen_end_tokens` | passed | 0.0 |
-| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[0]` | passed | 1.134 |
-| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[3]` | passed | 1.41 |
-| `tests/test_kernel_engine_rl.py::test_max_new_tokens_one_yields_one_token` | passed | 0.288 |
-| `tests/test_kernel_engine_rl.py::test_run_returns_only_this_calls_completions` | passed | 0.585 |
-| `tests/test_kernel_engine_rl.py::test_prompt_forms_agree` | passed | 2.359 |
-| `tests/test_kernel_engine_rl.py::test_system_message_changes_the_prompt` | passed | 0.289 |
-| `tests/test_kernel_engine_rl.py::test_sampler_draws_the_truncated_tempered_distribution` | passed | 0.084 |
-| `tests/test_kernel_engine_rl.py::test_full_distribution_rows_ignore_other_rows_top_p` | passed | 0.222 |
-| `tests/test_kernel_engine_rl.py::test_draw_at_the_top_of_the_cdf_stays_in_the_nucleus` | passed | 0.0 |
+| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[0]` | passed | 1.104 |
+| `tests/test_kernel_engine_rl.py::test_any_eos_id_stops_generation[3]` | passed | 1.38 |
+| `tests/test_kernel_engine_rl.py::test_max_new_tokens_one_yields_one_token` | passed | 0.281 |
+| `tests/test_kernel_engine_rl.py::test_run_returns_only_this_calls_completions` | passed | 0.574 |
+| `tests/test_kernel_engine_rl.py::test_prompt_forms_agree` | passed | 2.315 |
+| `tests/test_kernel_engine_rl.py::test_system_message_changes_the_prompt` | passed | 0.234 |
+| `tests/test_kernel_engine_rl.py::test_sampler_draws_the_truncated_tempered_distribution` | passed | 0.083 |
+| `tests/test_kernel_engine_rl.py::test_full_distribution_rows_ignore_other_rows_top_p` | passed | 0.219 |
+| `tests/test_kernel_engine_rl.py::test_draw_at_the_top_of_the_cdf_stays_in_the_nucleus` | passed | 0.001 |
 | `tests/test_kernel_engine_rl.py::test_sampler_resolves_a_token_far_below_fp32_resolution` | passed | 0.0 |
 | `tests/test_kernel_engine_rl.py::test_sampler_greedy_rows_take_argmax_in_a_mixed_batch` | passed | 0.0 |
 | `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[1.0]` | passed | 0.027 |
 | `tests/test_kernel_engine_rl.py::test_sampler_is_stable_under_tiny_logit_noise[0.95]` | passed | 0.027 |
-| `tests/test_kernel_engine_rl.py::test_fixed_seed_reproduces_samples_and_is_batch_independent` | passed | 9.428 |
-| `tests/test_kernel_engine_rl.py::test_group_samples_differ_and_draw_their_own_first_token` | passed | 2.442 |
-| `tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute` | passed | 2.689 |
+| `tests/test_kernel_engine_rl.py::test_fixed_seed_reproduces_samples_and_is_batch_independent` | passed | 9.216 |
+| `tests/test_kernel_engine_rl.py::test_group_samples_differ_and_draw_their_own_first_token` | passed | 2.385 |
+| `tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute` | passed | 2.629 |
 | `tests/test_kernels.py::test_k0_softmax` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k1_flash_decode` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k2_paged_decode` | skipped | 0.0 |
@@ -1227,7 +1269,7 @@ Source: [`bench/results/tests_cpu_20261222T230451Z.json`](bench/results/tests_cp
 | `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | skipped | 0.0 |
 | `tests/test_kernels.py::test_k4_argmax_logprob` | skipped | 0.0 |
 | `tests/test_kernels.py::test_sampler_mixed_batch_matches_its_parts` | skipped | 0.0 |
-| `tests/test_kv_cache.py::test_kv_cache_a1_b1` | passed | 0.005 |
+| `tests/test_kv_cache.py::test_kv_cache_a1_b1` | passed | 0.006 |
 | `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[1]` | passed | 0.0 |
 | `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[15]` | passed | 0.001 |
 | `tests/test_kv_cache.py::test_write_prompt_matches_per_token_scatter[16]` | passed | 0.001 |
@@ -1237,6 +1279,7 @@ Source: [`bench/results/tests_cpu_20261222T230451Z.json`](bench/results/tests_cp
 | `tests/test_kv_cache.py::test_write_prompt_refuses_when_pool_is_short` | passed | 0.0 |
 | `tests/test_kv_cache.py::test_last_token_slots_match_block_table_physical` | passed | 0.0 |
 | `tests/test_kv_cache.py::test_write_prompts_batched_matches_one_at_a_time` | passed | 0.001 |
+| `tests/test_kv_cache.py::test_write_prompts_packed_matches_one_at_a_time` | passed | 0.0 |
 | `tests/test_kv_cache.py::test_write_prompts_is_all_or_nothing` | passed | 0.0 |
 | `tests/test_kv_cache.py::test_refcounted_free_returns_block_only_at_zero` | passed | 0.0 |
 | `tests/test_kv_cache.py::test_fork_shares_full_blocks_and_copies_the_tail[16]` | passed | 0.0 |
@@ -1250,9 +1293,9 @@ Source: [`bench/results/tests_cpu_20261222T230451Z.json`](bench/results/tests_cp
 | `tests/test_logprob_mismatch.py::test_result_is_json_serializable` | passed | 0.0 |
 | `tests/test_logprob_mismatch.py::test_ranks_from_logits_counts_strictly_greater_and_ties_share_a_rank` | passed | 0.0 |
 | `tests/test_logprob_mismatch.py::test_rank_flip_stats_on_known_flips` | passed | 0.0 |
-| `tests/test_static_batch.py::test_static_batch_leaves_the_tokenizer_alone_and_matches_generate` | passed | 8.75 |
-| `tests/test_vllm_harness.py::test_prompt_ids_are_what_the_engine_prefills` | passed | 0.017 |
-| `tests/test_vllm_harness.py::test_padded_prefill_replay_matches_the_engine` | passed | 0.188 |
+| `tests/test_static_batch.py::test_static_batch_leaves_the_tokenizer_alone_and_matches_generate` | passed | 8.579 |
+| `tests/test_vllm_harness.py::test_prompt_ids_are_what_the_engine_prefills` | passed | 0.015 |
+| `tests/test_vllm_harness.py::test_padded_prefill_replay_matches_the_engine` | passed | 0.165 |
 
 ### Paging accounting
 
