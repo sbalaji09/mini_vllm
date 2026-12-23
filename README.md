@@ -26,7 +26,8 @@ triton 3.7.0, transformers 5.10.2.
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× the old static baseline** (most of that is implementation, not scheduling: on the same engine the capacity gap is about 1.25×), P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | Greedy sampler in one Triton pass (K4: argmax and its logprob per row, no [rows, vocab] fp32 copy) | 2.279 → 0.066 ms at 128 rows, 0.177 → 0.061 ms at 32; argmax identical, logprob within 4.8e-7. In the vLLM comparison the B=128 decode step drops 1.8 to 2.2 ms (33.3 and 33.7 ms in the two old-sampler rounds, 31.4 ms with K4), against the 2.2 ms the microbenchmark predicts; at B=32 the gain is inside host drift | [sampler](bench/results/bench_sampler_microbench_20261222T203632Z.json), [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
-| vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **59% of vLLM's throughput at B=32, 53% at B=128.** 1,036.3 ± 1.6 vs 1,744.9 ± 21.7 tok/s (vLLM as shipped) and 1,744.4 ± 13.3 (vLLM with my KV budget, no prefix caching) at B=32. 1,930.3 ± 2.2 vs 3,670.4 ± 41.9 and 3,631.7 ± 59.3 at B=128. Both sides take the same number of steps; prefill and per-step cost make the gap: see [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
+| vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **66% of vLLM's throughput at B=32 and at B=128** with packed prefill. 1,139.3 ± 5.5 vs 1,720.7 ± 19.7 tok/s (vLLM as shipped) and 1,717.0 ± 13.7 (vLLM with my KV budget, no prefix caching) at B=32. 2,374.9 ± 4.8 vs 3,612.4 ± 50.5 and 3,636.6 ± 64.6 at B=128. Both sides take the same number of steps; the per-step cost of decode is now most of the gap: see [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261223T194204Z.json) |
+| Packed prefill: each forward runs its prompts back to back without padding, under a block-diagonal causal mask, vs left-padded batches, same round | Prefill tokens per real token 2.56 → **1.00** (B=32) and 2.44 → **1.00** (B=128). In-run prefill 24.0 → 13.7 s and 22.0 → 12.4 s. **Throughput +14.4% at B=32 (996.1 → 1,139.3 tok/s) and +28.3% at B=128 (1,850.9 → 2,374.9)**, P99 latency 83.6 → 73.0 s and 45.3 → 35.1 s. Inside the pre-registered ranges for throughput, at their slow end: each forward has a 50 ms floor the model put at 31 ms | [vllm](bench/results/bench_vllm_20261223T194204Z.json), [prediction](bench/prefill_prediction.md) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1) | Mean \|Δ\| 0.0128 nats vs a bf16 trainer, 0.0117 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.29% of tokens. The sampled token's rank differs for 1.71% of tokens and the top-1 token for 0.58% (vs the bf16 trainer) | [mismatch](bench/results/bench_mismatch_20261221T051652Z.json) |
 | GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1); not yet shown to plateau after 60 steps. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
@@ -235,6 +236,29 @@ bf16 the gap is 4.2% at the deepest layer, accumulated rounding that starts at 0
 8 batched first tokens match serial ones, and in greedy generation over 24 prompts every
 divergence from the serial engine is a bf16 tie ([tests](bench/results/bench_tests_20261218T071316Z.json)).
 
+**Packed prefill.** Left padding made batched prefill run 2.56× the real prompt tokens at B=32
+(2.44× at B=128): a step mid-run admits about 5 prompts of mixed length, and each pads to the
+longest. Packing runs a group as one sequence instead: the prompts back to back, positions
+restarting at 0 for each, a 4D boolean mask that is causal inside each prompt and blocks
+attention across them, and `logits_to_keep` set to every prompt's last position.
+`write_prompts(..., packed=True)` reads each prompt's K/V slice from that one row. It is the
+default now (`packed_prefill=True`, `prefill_batch_tokens=2048` real tokens per forward).
+
+The mask has to be passed in 4D. transformers 5.10.2 can derive the block-diagonal mask from
+`position_ids` alone, but only when there is no cache, and prefill needs one. With the cache it
+silently attends across prompts, as a probe showed (K/V 99% off, the same as a deliberately
+crossing mask). Dense attention over the packed length is cheap at these sizes: about 0.3 s per
+run by a FLOP estimate, less than the padded batches spent.
+
+Correctness: in fp32 on CPU, one packed forward gives every prompt the K/V (within 1e-4
+relative; 6.7e-6 measured) and first-token logits (within 5e-4; 5.9e-5 measured) of prefilling
+it alone. Four seeded bugs fail the tests: a mask that crosses prompts, positions that don't
+restart (logits stay right because RoPE is relative, only the K/V check catches it), every
+prompt reading the last prompt's logits, and a K/V write that reads the wrong slice. On GPU in
+bf16, greedy generation over 24 prompts matches the padded engine exactly for 16, and every
+divergence in the other 8 is a bf16 tie ([tests](bench/results/bench_tests_20261223T190622Z.json)).
+End to end it gains 14.4% at B=32 and 28.3% at B=128 ([Against real vLLM](#against-real-vllm)).
+
 **Batch size.** With host overhead gone, a decode step at 32 rows took about the GPU's own
 time, so more rows per step is the next lever: decode rereads all the weights every step
 however many rows it serves. Same 1000 Dolly prompts, one host, 3 runs each ([sweep](bench/results/bench_batch_sweep_20261218T201545Z.json)):
@@ -439,24 +463,24 @@ admissions into the decode step.
 
 ## Against real vLLM
 
-My engine reaches **59% of vLLM's throughput at B=32 and 53% at B=128**, measured in one
-round on Modal L4s with both sides doing the same per-token work (21.6 GPU-minutes,
-[file](bench/results/bench_vllm_20261222T191318Z.json)). In this round my engine measured
-1,036 and 1,930 tok/s. The Dec 18 numbers in the rows above are 1,034 and 2,018; they predate
-the per-token logprobs the GRPO work added (a full fp32 log-softmax every step until K4), so
-they are not the same engine. Both sides ran in the same round for that reason. Back to back is as close as it gets: the two sides run in
-separate containers (different images), possibly on different hosts, and the host CPU is not
-reported. With the engine code unchanged (the Dec 21 and Dec 22 07:12 rounds below), my
-throughput moved 1.1% at B=32 and 1.6% at B=128 between rounds, and in the K4 round prefill took
-2.3 to 3.4% less time. Read the ratio as good to a few percent.
+My engine reaches **66% of vLLM's throughput at B=32 and at B=128** with packed prefill,
+measured in one round on Modal L4s with both sides doing the same per-token work (28.8
+GPU-minutes, [file](bench/results/bench_vllm_20261223T194204Z.json)). The same round ran the
+engine's old left-padded prefill as a separate variant, at 58% and 51%. In this round my engine
+measured 1,139 and 2,375 tok/s packed, 996 and 1,851 padded. The padded engine is unchanged
+from the Dec 22 round and came in 3.9% and 4.1% slower, and vLLM 1.4% and 1.6% slower, so this
+round's host was slower. Every ratio here is within one round for that reason. The two sides
+run in separate containers (different images), possibly on different hosts, and the host CPU is
+not reported. Read the ratio as good to a few percent.
 
-Three rounds, each with its file:
+Four rounds, each with its file:
 
 | round | what changed | B=32 | B=128 |
 |---|---|---|---|
 | [Dec 21](bench/results/bench_vllm_20261221T204930Z.json) | first comparison: vLLM returned no logprobs and detokenized | 59% | 52% |
 | [Dec 22, 07:12](bench/results/bench_vllm_20261222T071220Z.json) | per-token work matched: vLLM `logprobs=0`, `detokenize=False` | 58% | 51% |
 | [Dec 22, 19:13](bench/results/bench_vllm_20261222T191318Z.json) | my sampler's greedy path through the K4 kernel | 59% | 53% |
+| [Dec 23](bench/results/bench_vllm_20261223T194204Z.json) | packed prefill (same round, old padded prefill: 58%, 51%) | 66% | 66% |
 
 Matching the work changed two things at once (adding vLLM's logprob, dropping its
 detokenization). Together they moved vLLM shipped by −0.6% at B=32 and +1.3% at B=128, inside
@@ -475,8 +499,8 @@ kernel time.
 **Method.** vLLM is a baseline only. It lives in
 [`bench/vllm_baseline.py`](bench/vllm_baseline.py), in its own Modal image with vLLM pinned
 to 0.35.0 (which pins torch 2.14; the engine stays on 2.12), and no engine module imports it.
-The `vllm` job runs my engine (`paged_kernel_graphs_bp_min4`, 3 reps per B) and then vLLM on
-the same workload:
+The `vllm` job runs my engine (`paged_kernel_graphs_bp_min4` and `paged_kernel_graphs_packed`,
+interleaved, 3 reps per B) and then vLLM on the same workload:
 
 - the 1000 Dolly prompts as the exact token ids the harness builds (vLLM's own prompt-token
   counter reads 110,213 on every run, as the harness does), bf16, greedy, max_new_tokens=128,
@@ -485,8 +509,9 @@ the same workload:
   load, torch.compile and CUDA-graph capture are not timed. vLLM runs through `AsyncLLM` with
   every request streamed, so its first-token and finish times are stamped on arrival, as the
   harness stamps mine. The prefix cache is reset before each rep.
-- output tokens agree to within 1% (B=32: 83,800 mine vs 83,810 shipped and 83,787 matched;
-  B=128: 84,263 vs 83,675 and 83,674), under the 2% at which I'd force both to 128 tokens.
+- output tokens agree to within 1% (B=32: 83,815 packed and 83,800 padded vs 83,837 shipped and
+  83,763 matched; B=128: 84,050 and 84,263 vs 83,548 and 84,026), under the 2% at which I'd
+  force both to 128 tokens.
 - the same per-token work. My engine returns the sampled token's fp32 logprob every step
   (the GRPO loop needs it) and never detokenizes. vLLM is asked for `logprobs=0` (the sampled
   token's logprob, no top-k) and `detokenize=False`, and the baseline asserts every token came
@@ -501,7 +526,7 @@ use on the device after each pass.
 **Matched** turns prefix caching off, uses 16-token blocks, caps the pool to my engine's block
 count with `num_gpu_blocks_override` (2,248 blocks at B=32, 8,968 at B=128; the prefill-only
 passes reuse that pool) and sets max_model_len to my engine's 2,048. vLLM refuses to start a
-pool that small with its default 32,768. The two come out within 1.1% of each other. Qwen's
+pool that small with its default 32,768. The two come out within 1% of each other. Qwen's
 chat-template prefix is shorter than one 64-token block, so the prefix cache served 0
 tokens, and at these batch sizes neither pool fills. The gap is engine efficiency, not
 memory. The tables' memory column is not comparable across sides: mine is PyTorch's peak
@@ -513,41 +538,36 @@ cache and q/k/v fused into one projection, all compiled.
 
 **Where the time goes.** Measured on both sides: the run, the step count, and a
 prefill-only pass (every prompt, one output token). Measured on mine only: the time inside
-the run spent admitting and prefilling. vLLM's chunked prefill shares steps with decode, so
-its in-run prefill cost is unknown. I assume it equals its prefill-only pass. It could be
-lower (prompt chunks ride on decode steps that read the weights anyway) or higher (mixed
-steps leave the full CUDA graph), so vLLM's decode figure and the split below are estimates.
+the run spent admitting and prefilling, and each prefill forward's time and token count.
+vLLM's chunked prefill shares steps with decode, so its in-run prefill cost is unknown. I
+assume it equals its prefill-only pass. It could be lower (prompt chunks ride on decode steps
+that read the weights anyway) or higher (mixed steps leave the full CUDA graph), so vLLM's
+decode figure and the split below are estimates.
 
-| | B=32, mine | B=32, vLLM shipped | B=128, mine | B=128, vLLM shipped |
-|---|---|---|---|---|
-| run | 80.9 s | 48.0 s | 43.7 s | 22.8 s |
-| prefill-only pass | 21.6 s | 7.2 s | 14.1 s | 7.1 s |
-| admission + prefill inside the run | 22.5 s | not separable | 20.9 s | not separable |
-| decode per step | 21.2 ms | ≈ 15.0 ms | 31.4 ms | ≈ 21.3 ms |
-| engine steps | 2,755 | 2,715 | 723 | 737 |
-| TPOT p50 | 27.8 ms | 17.4 ms | 61.3 ms | 31.6 ms |
+| | B=32, packed | B=32, padded | B=32, vLLM shipped | B=128, packed | B=128, padded | B=128, vLLM shipped |
+|---|---|---|---|---|---|---|
+| run | 73.6 s | 84.1 s | 48.7 s | 35.4 s | 45.5 s | 23.1 s |
+| prefill tokens per real token | 1.00 | 2.56 | 1.00 | 1.00 | 2.44 | 1.00 |
+| prefill-only pass | 10.0 s | 22.9 s | 7.4 s | 10.1 s | 15.0 s | 7.1 s |
+| admission + prefill inside the run | 13.7 s | 24.0 s | not separable | 12.4 s | 22.0 s | not separable |
+| decode per step | 21.7 ms | 21.8 ms | ≈ 15.2 ms | 31.8 ms | 32.5 ms | ≈ 21.9 ms |
+| engine steps | 2,755 | 2,755 | 2,716 | 723 | 723 | 733 |
+| TPOT p50 | 26.1 ms | 28.8 ms | 17.6 ms | 49.6 ms | 64.0 ms | 32.0 ms |
 
-Splitting the gap (32.8 s at B=32, 20.9 s at B=128) under that assumption; the split and the
-per-token prefill costs are computed in the full results below.
+Splitting the gap with packed prefill (24.8 s at B=32, 12.3 s at B=128) under that assumption;
+the split and the per-forward costs are computed in the full results below.
 
-- **Prefill, about 47% of the gap at B=32 and 66% at B=128.** Inside the run my engine
-  spends 22.5 s (B=32) and 20.9 s (B=128) admitting and prefilling. vLLM's prefill-only pass
-  takes 7.2 s and 7.1 s. Almost all of the difference is padding. Per token actually run
-  through the model, my prefill costs a steady 76 to 80 µs in every pass, against vLLM
-  shipped's 64 to 65 µs per real token. But my batched prefill left-pads each forward to its
-  longest prompt, so inside the run it processes 2.56× the real tokens at B=32 and 2.44× at
-  B=128 (replaying its admission rule over the requests each step admitted). The
-  prefill-only pass at B=128 pads less (1.63×) because it sorts 128 prompts at once into
-  even-length forwards. Mid-run, slots free up a few at a time, and about 5 mixed-length
-  prompts share each forward. vLLM concatenates prompts without padding and hands
-  FlashAttention the sequence boundaries. The fixed cost per forward is small: at B=32 the run
-  issues 152 more forwards than the prefill-only pass on the same padded tokens and spends
-  0.9 s more (mean of 3 reps), about 6 ms each. My prefill also stalls decode. While it admits,
-  the running rows wait, which is why my TPOT (27.8 ms at B=32) sits above my decode step
-  (21.2 ms). vLLM's chunked prefill puts prompt chunks into the same step as the decode
-  tokens, so nothing waits.
-- **Decode, about 53% at B=32 and 34% at B=128.** My decode step costs about 1.4× vLLM's at
-  B=32 and 1.5× at B=128. It already replays from a CUDA graph. The Dec 18 profile below
+- **Prefill, about 26% of the gap at B=32 and 44% at B=128** (47% and 67% with padded
+  prefill in the same round). Packing removed the padding: the engine now runs exactly the
+  110,213 real prompt tokens. What is left is a floor per forward. Every forward that runs 512
+  tokens or fewer takes a median 50 ms, whatever its size, and above 1,024 tokens each token
+  costs a steady 73 to 85 µs. A step mid-run admits about 5 prompts, a median of about 430 real tokens, so most
+  packed forwards sit on the floor: 215 forwards × 50 ms is 10.8 s of the 13.7 s at B=32. The
+  floor is the eager HuggingFace forward's host time (about 1,300 kernel launches issued from
+  Python), the cost CUDA graphs removed from decode. My prefill also still stalls decode, but
+  for less time: TPOT p50 dropped from 28.8 to 26.1 ms at B=32 and from 64.0 to 49.6 ms at B=128.
+- **Decode, about 74% at B=32 and 56% at B=128.** My decode step costs about 1.4× vLLM's at
+  both batch sizes. It already replays from a CUDA graph. The Dec 18 profile below
   (B=32) measured 19.6 ms of GPU kernels in the eager step, and the graphed step took
   21.7 ms. So most of what is left is GPU work, not Python. vLLM does the same math in fewer,
   larger kernels: torch.compile fuses the residual adds, RMSNorm, SiLU × mul and RoPE that run
@@ -556,16 +576,36 @@ per-token prefill costs are computed in the full results below.
   that writes no vocabulary-sized tensor: vLLM's fused log-sum-exp kernel, and my K4 kernel.
   How the decode gap splits between fusion and graph coverage is not measured.
 
-It is not the scheduler. Both sides take about the same number of steps (2,755 vs 2,715 at
-B=32, 723 vs 737 at B=128), so batching decisions match.
+It is not the scheduler. Both sides take about the same number of steps (2,755 vs 2,716 at
+B=32, 723 vs 733 at B=128), so batching decisions match.
 
-What I'd go after first is prefill without padding, folded into the decode step the way
-vLLM's chunked prefill does it: admitted prompts packed unpadded (varlen attention writing
-K/V straight into the pool's slots) into the same forward as the running rows. At my measured
-per-token cost, the 110,213 real prompt tokens would take about 8.8 s instead of 21 to 23 s.
-That estimate would recover roughly 42% of the gap at B=32 and 58% at B=128, and it would
-also end the decode stall. Decode is the larger share at B=32, so compiling the decode step
-with torch.compile comes next.
+**Packed prefill against its prediction.** Before the GPU run I committed a prediction from
+replaying the recorded admissions ([prediction](bench/prefill_prediction.md),
+[`bench/prefill_policy.py`](bench/prefill_policy.py)). Ranges are the model at a per-forward
+floor of 0 and of 58 ms:
+
+| | predicted | measured |
+|---|---|---|
+| prefill tokens per real token | 1.00 | 1.00 |
+| in-run prefill, B=32 | 9.8 s (8.8–13.3) | 13.7 s |
+| in-run prefill, B=128 | 9.5 s (8.9–12.1) | 12.4 s |
+| tok/s change, B=32 | +19% (+13 to +20%) | +14.4% |
+| tok/s change, B=128 | +35% (+25 to +38%) | +28.3% |
+| vs vLLM shipped, B=32 | 70% (67–72%) | 66% |
+| vs vLLM shipped, B=128 | 71% (66–73%) | 66% |
+
+The miss is the floor. The model fitted 31 ms per forward from total admission times, where
+most padded forwards were large enough to hide it. The logged forwards measure 50 ms, near
+the Dec 18 profile's 58 ms, so the results land at the slow end of each range. Prefill also
+came in slightly above the range, partly host drift: the padded engine's in-run prefill took
+24.0 s in this round against the 22.5 s the model was fitted to. The 2048-token cap per packed
+forward was chosen from the model's attention estimate, not measured against 8192.
+
+What's left of the prefill gap is the per-forward floor, not padding. Two ways at it: run
+prefill through CUDA graphs or torch.compile, or fold prefill into the decode step the way
+vLLM's chunked prefill does, so prompt tokens ride on a forward that is already paid for. The
+second needs a paged-attention kernel for multi-token queries. Decode is now the larger share
+of the gap at both batch sizes, so compiling the decode step with torch.compile comes first.
 
 ## Honest limitations
 
@@ -590,8 +630,8 @@ with torch.compile comes next.
   logits differed by 0 or 0.125.
 - Static batching cannot run above B=32 on the Dolly prompts (full prefill logits). The
   batch-size sweep compares only the continuous engines.
-- Batched prefill is opt-in (`prefill_batch_tokens`, `min_admit`); the default engine
-  still prefills one request per forward. One GPU.
+- Prefill runs eager, so every prefill forward pays a ~50 ms host floor however few tokens
+  it runs; mid-run, most forwards are that small. One GPU.
 - CUDA graphs cover decode only, up to 2048 tokens per sequence (the graphs' fixed block-table
   width). Longer sequences fall back to eager decode.
 

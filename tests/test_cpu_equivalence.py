@@ -109,7 +109,8 @@ def test_packed_prefill_matches_single_prompt_prefill():
 
 
 @pytest.mark.parametrize("kw", [{"prefill_batch_tokens": None, "min_admit": 1}, {},
-                                {"packed_prefill": True}], ids=["serial", "default", "packed"])
+                                {"prefill_batch_tokens": 8192, "packed_prefill": False}],
+                         ids=["serial", "default_packed", "padded"])
 @pytest.mark.parametrize("batch", [1, 4])
 def test_kernel_engine_matches_generate(reference, batch, kw):
     """paged_kernel_engine on CPU runs decode attention through _paged_decode_torch (Triton has
@@ -119,9 +120,9 @@ def test_kernel_engine_matches_generate(reference, batch, kw):
     assert got == reference
     assert eng.kv.allocator.num_free() == 512, "KV blocks leaked"
     run, real = (sum(x) for x in list(zip(*eng.prefill_log))[:2])
-    if kw.get("packed_prefill"):
+    if kw.get("packed_prefill", True):
         assert run == real
-    elif batch > 1 and kw.get("prefill_batch_tokens", 8192):
+    elif batch > 1:
         assert run > real   # mixed lengths, left-padded
 
 

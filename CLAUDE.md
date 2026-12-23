@@ -130,9 +130,14 @@ Flat modules at the repo root (no package, no HTTP API yet):
 - paged_kernel_engine.py is the fastest engine (vectorized slot-mapping K/V writes, and
   decode replayed from CUDA graphs with `cuda_graphs=True`) and the planned base for the
   GRPO rollout engine.
-- Batched prefill + admission policy (`prefill_batch_tokens=8192, min_admit=4`) is the
-  fastest configuration measured and, with CUDA graphs, the default; `SERIAL_EAGER` is the
-  old configuration, which the benchmark variants and older GPU tests start from.
+- Packed batched prefill + admission policy (`packed_prefill=True, prefill_batch_tokens=2048,
+  min_admit=4`) is the fastest configuration measured and, with CUDA graphs, the default:
+  prompts back to back under a 4D block-diagonal mask (transformers 5.10 ignores position_ids
+  packing when a cache is passed, so the mask must be explicit). It runs 1.00x the real prompt
+  tokens (left-padded: 2.5x) and gains +14% (B=32) / +28% (B=128) tok/s; the engine reaches 66%
+  of vLLM at both. Each eager prefill forward has a ~50 ms host floor, now most of prefill.
+  `SERIAL_EAGER` is the old configuration (padded, serial), which the benchmark variants and
+  older GPU tests start from.
 - Batch size: the kernel engine scales to 2,018 tok/s at B=128 (1.88x its B=32 rate);
   scheduler.py gets slower as B grows. At B=128 prefill is half the run again.
 - Headline (bench_p99, B=32, Poisson, same kernel engine; `paged_kernel_static` = admit only into

@@ -303,15 +303,15 @@ class Req:
 
 # The configuration every result before batched prefill was measured with: eager decode,
 # one prefill forward per request, admit as soon as a slot frees.
-SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1)
+SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1, packed_prefill=False)
 
 
 class PagedKernelEngine:
     def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=DEVICE == "cuda",
-                 max_seq_len=2048, prefill_batch_tokens=8192, min_admit=4, packed_prefill=False):
+                 max_seq_len=2048, prefill_batch_tokens=2048, min_admit=4, packed_prefill=True):
         """Defaults are the fastest measured configuration; SERIAL_EAGER gives the old one.
-        prefill_batch_tokens: padded-token budget for one batched prefill forward; None
-        prefills each request alone. min_admit: while rows are running, wait until this many
+        prefill_batch_tokens: token budget for one batched prefill forward (padding included
+        unless packed); None prefills each request alone. min_admit: while rows are running, wait until this many
         slots are free (or the queue is shorter) before admitting, so admissions share a
         prefill forward instead of paying one each. 1 admits as soon as any slot frees.
         packed_prefill: a batched prefill forward runs its prompts as one unpadded sequence
