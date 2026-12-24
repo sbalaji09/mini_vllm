@@ -338,6 +338,9 @@ def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, s
     fallback if the profiler can't see kernels inside a graph replay."""
     import ab_benchmark as ab
     import paged_kernel_engine as pke
+    # No row may stop while profiling, or the batch shrinks mid-measurement; a step's work does
+    # not depend on which token was drawn. _decode_step reads EOS_IDS at call time.
+    eos, pke.EOS_IDS = pke.EOS_IDS, frozenset()
     out = {}
     prompts_all = ab.load_prompts(workload, max(batch_sizes))
     for B in batch_sizes:
@@ -348,7 +351,6 @@ def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, s
         assert len(eng.running) == B, f"admitted {len(eng.running)} of {B} rows"
         for _ in range(warm_steps):
             eng._decode_step()
-        # every row must still be running, or the batch would shrink mid-measurement
         assert not any(r.finished for r in eng.running), "a row finished during warm-up"
         mean_ctx = statistics.mean(r.table.length for r in eng.running)
         step = _timed(lambda _: eng._decode_step(), 20)
@@ -373,6 +375,7 @@ def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, s
                         "graphed": graphed, "eager_same_shapes": eager_bd}
         del eng
         torch.cuda.empty_cache()
+    pke.EOS_IDS = eos
     return {"config": {"batch_sizes": list(batch_sizes), "workload": workload, "warm_steps": warm_steps,
                        "profiled_steps": steps, "engine": "PagedKernelEngine defaults (CUDA graphs, packed prefill)"},
             "graph_breakdown": out}
