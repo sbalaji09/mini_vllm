@@ -299,6 +299,74 @@ def paged_decode_batched(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, 
     return o
 
 
+# K5: the K3 contract, one program per (sequence, KV head) instead of per (sequence, query
+# head). Under GQA the 6 query heads of a group read the same K/V; K3 loads each block once per
+# query head, K5 once per group, and scores the whole group against TILE_BLOCKS blocks at a time
+# with tl.dot. Math stays fp32 (inputs upcast, IEEE dots), as in K3: decode attention is bound by
+# reading K/V, not by arithmetic.
+@triton.jit
+def paged_decode_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, seqlen_ptr, scale,
+                            stride_qr, stride_qh, stride_qd,
+                            stride_or, stride_oh, stride_od,
+                            stride_btr,
+                            stride_blk, stride_h, stride_t, stride_d,
+                            GROUP: tl.constexpr, BLOCK_G: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+                            TILE_BLOCKS: tl.constexpr, HEAD_DIM: tl.constexpr):
+    pid_r = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    offs_g = tl.arange(0, BLOCK_G)
+    mask_g = offs_g < GROUP
+    heads = kv_head * GROUP + offs_g
+    offs_d = tl.arange(0, HEAD_DIM)
+    q = tl.load(q_ptr + pid_r * stride_qr + heads[:, None] * stride_qh + offs_d[None, :] * stride_qd,
+                mask=mask_g[:, None], other=0.0).to(tl.float32)            # [BLOCK_G, D]
+    seq_len = tl.load(seqlen_ptr + pid_r)
+    bt_row = bt_ptr + pid_r * stride_btr
+    TILE: tl.constexpr = TILE_BLOCKS * BLOCK_SIZE
+    offs_t = tl.arange(0, TILE)
+
+    m = tl.full([BLOCK_G], -float("inf"), tl.float32)
+    l = tl.zeros([BLOCK_G], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
+    for start in range(0, seq_len, TILE):
+        tok = start + offs_t
+        mask_t = tok < seq_len
+        phys = tl.load(bt_row + tok // BLOCK_SIZE, mask=mask_t, other=0)
+        rows = phys[:, None] * stride_blk + kv_head * stride_h + (tok % BLOCK_SIZE)[:, None] * stride_t \
+            + offs_d[None, :] * stride_d
+        k = tl.load(k_pool_ptr + rows, mask=mask_t[:, None], other=0.0).to(tl.float32)   # [TILE, D]
+        v = tl.load(v_pool_ptr + rows, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        scores = tl.dot(q, tl.trans(k), input_precision="ieee") * scale                 # [BLOCK_G, TILE]
+        scores = tl.where(mask_t[None, :], scores, -float("inf"))
+        m_new = tl.maximum(m, tl.max(scores, axis=1))
+        p = tl.exp(scores - m_new[:, None])
+        corr = tl.exp(m - m_new)
+        l = l * corr + tl.sum(p, axis=1)
+        acc = acc * corr[:, None] + tl.dot(p, v, input_precision="ieee")
+        m = m_new
+
+    o = acc / l[:, None]
+    tl.store(o_ptr + pid_r * stride_or + heads[:, None] * stride_oh + offs_d[None, :] * stride_od, o,
+             mask=mask_g[:, None])
+
+
+def paged_decode_gqa(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scale, tile_blocks=4):
+    """Same contract as paged_decode_batched."""
+    R, n_q_heads, head_dim = q.shape
+    group = n_q_heads // n_kv_heads
+    o = torch.empty_like(q)
+    paged_decode_gqa_kernel[(R, n_kv_heads)](
+        q, k_pool, v_pool, o, block_tables, seq_lens, scale,
+        q.stride(0), q.stride(1), q.stride(2),
+        o.stride(0), o.stride(1), o.stride(2),
+        block_tables.stride(0),
+        k_pool.stride(0), k_pool.stride(1), k_pool.stride(2), k_pool.stride(3),
+        GROUP=group, BLOCK_G=max(16, triton.next_power_of_2(group)), BLOCK_SIZE=k_pool.shape[2],
+        TILE_BLOCKS=tile_blocks, HEAD_DIM=head_dim,
+    )
+    return o
+
+
 # K4: per row of logits, the argmax and its log-softmax value, in one pass over the row. The
 # sampler needs both every step for every greedy row; doing it in torch materializes an fp32 copy
 # of [rows, vocab] and a log_softmax of it. Here each program streams one row in BLOCK-wide

@@ -161,6 +161,57 @@ def test_k3_bf16_tolerance_catches_a_wrong_block(measure):
     assert rel > BF16_MAX_ELEMENTWISE_REL
 
 
+# K5: K3's contract, one program per (sequence, KV head). Same inputs and tolerances as K3; tile
+# sizes of 1, 4 and 8 blocks (16, 64, 128 tokens) put BF16_SEQ_LENS on both sides of tile edges.
+TILES = [1, 4, 8]
+
+
+@pytest.mark.parametrize("tile_blocks", TILES)
+def test_k5_gqa_fp32(tile_blocks, measure):
+    from paged_attention import _build_batch, gather_attend, paged_decode_gqa
+    torch.manual_seed(0)
+    R, hq, hkv, d, max_len = 8, 12, 2, 128, 300
+    scale = d ** -0.5
+    k_pool, v_pool, bt, seq_lens = _build_batch(R, hkv, d, max_len=max_len)
+    q = torch.randn(R, hq, d, device="cuda")
+    ref = gather_attend(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len)
+    got = paged_decode_gqa(q, k_pool, v_pool, bt, seq_lens, hkv, scale, tile_blocks=tile_blocks)
+    measure.update(_err(got, ref), dtype="float32", atol=1e-3)
+    assert torch.allclose(got, ref, atol=1e-3)
+
+
+@pytest.mark.parametrize("tile_blocks", TILES)
+def test_k5_bf16_vs_fp32_reference(tile_blocks, measure):
+    from paged_attention import gather_attend, paged_decode_batched, paged_decode_gqa
+    q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len = _bf16_case()
+    ref = gather_attend(q.float(), k_pool.float(), v_pool.float(), bt, seq_lens, hkv, scale, max_len)
+    got = paged_decode_gqa(q, k_pool, v_pool, bt, seq_lens, hkv, scale, tile_blocks=tile_blocks)
+    k3 = paged_decode_batched(q, k_pool, v_pool, bt, seq_lens, hkv, scale)
+    sdpa = _sdpa_bf16(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len)
+    kernel_err, sdpa_err = _err(got, ref), _err(sdpa, ref)
+    rel = ((got.float() - ref).abs() / ref.abs().clamp_min(1e-3)).max().item()
+    measure.update(kernel=kernel_err, sdpa_bf16=sdpa_err, kernel_max_elementwise_rel=rel,
+                   vs_k3=_err(got, k3), output_dtype=str(got.dtype))
+    assert got.dtype == torch.bfloat16
+    assert torch.isfinite(got.float()).all()
+    assert rel <= BF16_MAX_ELEMENTWISE_REL
+    assert kernel_err["max_abs"] <= BF16_VS_SDPA_FACTOR * sdpa_err["max_abs"]
+
+
+def test_k5_bf16_tolerance_catches_a_wrong_block(measure):
+    """K3's negative control, through K5."""
+    from paged_attention import gather_attend, paged_decode_gqa
+    q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len = _bf16_case()
+    ref = gather_attend(q.float(), k_pool.float(), v_pool.float(), bt, seq_lens, hkv, scale, max_len)
+    bad = bt.clone()
+    r = BF16_SEQ_LENS.index(100)
+    bad[r, 0] = bt[r + 1, 0]
+    got = paged_decode_gqa(q, k_pool, v_pool, bad, seq_lens, hkv, scale)
+    rel = ((got.float() - ref).abs() / ref.abs().clamp_min(1e-3)).max().item()
+    measure.update(max_elementwise_rel_with_wrong_block=rel)
+    assert rel > BF16_MAX_ELEMENTWISE_REL
+
+
 # K4: argmax + logprob per row. Against fp32 log_softmax over bf16 logits (151,936 columns, std
 # 4) the max |logprob error| measured 4.8e-7 (bench_sampler_microbench_20261222T185143Z.json)
 # and 5.7e-7 on this test's rows (bench_tests_20261222T080836Z.json): a few fp32 ulps from
