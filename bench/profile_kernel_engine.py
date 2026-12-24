@@ -255,3 +255,124 @@ def run(B=32, workload="dolly15k"):
             "decode_step": decode, "graph_decode_step_same_batch": graph_step,
             "scheduler_decode_step_same_batch": scheduler_step,
             "prefill": prefill, "traces_gz_b64": traces}
+
+
+# ---- graphed decode step: GPU time by kernel category ----
+
+# (substring of the lowercased kernel name, category); first match wins. GEMMs are split
+# afterwards: the last GEMM of each step is the lm_head.
+KERNEL_CATEGORIES = [
+    ("paged_decode_batched", "attention (Triton paged kernel)"),
+    ("argmax_logprob", "sampler (K4 argmax + logprob)"),
+    ("index", "K/V slot writes (index_put)"),
+    ("gemm", "GEMM"), ("gemv", "GEMM"), ("cutlass", "GEMM"), ("xmma", "GEMM"), ("cublas", "GEMM"),
+    ("splitk", "GEMM"), ("s16816", "GEMM"), ("matmul", "GEMM"),
+    ("elementwise", "elementwise / norm / activation / RoPE / residual"),
+    ("reduce", "elementwise / norm / activation / RoPE / residual"),
+    ("cat", "elementwise / norm / activation / RoPE / residual"),
+    ("copy", "elementwise / norm / activation / RoPE / residual"),
+]
+LM_HEAD = "lm_head GEMM (151,936 outputs)"
+
+
+def _category(name):
+    low = name.lower()
+    return next((cat for key, cat in KERNEL_CATEGORIES if key in low), "other")
+
+
+def kernel_breakdown(events, steps):
+    """GPU ms per step by category from a profiler trace covering `steps` decode steps, plus
+    each category's most expensive kernel names (the evidence for the classification)."""
+    kernels = sorted((e for e in events if e.get("cat") == "kernel"), key=lambda e: e["ts"])
+    copies = [e for e in events if e.get("cat") == "gpu_memcpy" or e.get("cat") == "gpu_memset"]
+    cats = [_category(k["name"]) for k in kernels]
+    # the lm_head is the last GEMM before each step's sampler kernel (or the trace's end)
+    last_gemm = None
+    for i, c in enumerate(cats):
+        if c == "GEMM":
+            last_gemm = i
+        elif c.startswith("sampler") and last_gemm is not None:
+            cats[last_gemm], last_gemm = LM_HEAD, None
+    if last_gemm is not None:
+        cats[last_gemm] = LM_HEAD
+    ms, names = defaultdict(float), defaultdict(Counter)
+    for k, c in zip(kernels, cats):
+        ms[c] += k["dur"] / 1e3
+        names[c][k["name"][:90]] += k["dur"] / 1e3
+    for e in copies:
+        ms["memcpy / memset (host-to-device inputs)"] += e["dur"] / 1e3
+    # GPU busy = union of kernel and copy intervals, so overlap is not double counted
+    spans = sorted((e["ts"], e["ts"] + e["dur"]) for e in kernels + copies)
+    busy, end = 0.0, None
+    for s, t in spans:
+        if end is None or s > end:
+            busy, end = busy + (t - s), t
+        elif t > end:
+            busy, end = busy + (t - end), t
+    total = sum(ms.values())
+    return {"steps": steps, "kernels_per_step": round(len(kernels) / steps, 1),
+            "gpu_ms_per_step": {c: round(v / steps, 3) for c, v in sorted(ms.items(), key=lambda kv: -kv[1])},
+            "share": {c: round(v / total, 4) for c, v in sorted(ms.items(), key=lambda kv: -kv[1])},
+            "gpu_kernel_ms_per_step": round(total / steps, 3), "gpu_busy_ms_per_step": round(busy / 1e3 / steps, 3),
+            "top_kernels_ms_per_step": {c: {n: round(v / steps, 3) for n, v in cnt.most_common(4)}
+                                        for c, cnt in names.items()}}
+
+
+def _trace_events(fn, steps):
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        for _ in range(steps):
+            fn()
+        torch.cuda.synchronize()
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+        path = f.name
+    prof.export_chrome_trace(path)
+    with open(path) as f:
+        return json.load(f)["traceEvents"]
+
+
+def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, steps=10):
+    """The decode step as the benchmarks run it (default engine, CUDA graphs), per batch size:
+    wall time of the whole step and of the graph replay alone, then GPU time by kernel
+    category for the replayed step. warm_steps of decode first, so contexts sit near a closed-
+    loop run's (prompt plus a few dozen tokens). The same forward is also profiled eager, the
+    fallback if the profiler can't see kernels inside a graph replay."""
+    import ab_benchmark as ab
+    import paged_kernel_engine as pke
+    out = {}
+    prompts_all = ab.load_prompts(workload, max(batch_sizes))
+    for B in batch_sizes:
+        eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * 60, cuda_graphs=True)
+        for p in prompts_all[:B]:
+            eng.submit(p, max_new_tokens=512)   # no row reaches the cap while profiling
+        eng._admit()
+        assert len(eng.running) == B, f"admitted {len(eng.running)} of {B} rows"
+        for _ in range(warm_steps):
+            eng._decode_step()
+        # every row must still be running, or the batch would shrink mid-measurement
+        assert not any(r.finished for r in eng.running), "a row finished during warm-up"
+        mean_ctx = statistics.mean(r.table.length for r in eng.running)
+        step = _timed(lambda _: eng._decode_step(), 20)
+
+        def replay(_):
+            for r in eng.running:
+                r.table.append_token()
+            last = torch.cat([r.last_token for r in eng.running], dim=0)
+            return eng.graphs(last, [r.table for r in eng.running])
+        replay_only = _timed(replay, 20)
+        graphed = kernel_breakdown(_trace_events(lambda: eng._decode_step(), steps), steps)
+
+        def eager():
+            for r in eng.running:
+                r.table.append_token()
+            last = torch.cat([r.last_token for r in eng.running], dim=0)
+            logits = pke.decode_logits(eng.kv, last, [r.table for r in eng.running])
+            pke.sample(logits, eng.running)
+        eager_bd = kernel_breakdown(_trace_events(eager, steps), steps)
+        out[f"B{B}"] = {"rows": B, "mean_context_tokens": round(mean_ctx, 1),
+                        "step_wall": step, "graph_replay_wall": replay_only,
+                        "graphed": graphed, "eager_same_shapes": eager_bd}
+        del eng
+        torch.cuda.empty_cache()
+    return {"config": {"batch_sizes": list(batch_sizes), "workload": workload, "warm_steps": warm_steps,
+                       "profiled_steps": steps, "engine": "PagedKernelEngine defaults (CUDA graphs, packed prefill)"},
+            "graph_breakdown": out}
