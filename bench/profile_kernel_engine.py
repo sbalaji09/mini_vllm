@@ -263,6 +263,7 @@ def run(B=32, workload="dolly15k"):
 # afterwards: the last GEMM of each step is the lm_head.
 KERNEL_CATEGORIES = [
     ("paged_decode_batched", "attention (Triton paged kernel)"),
+    ("paged_decode_gqa", "attention (Triton paged kernel)"),
     ("argmax_logprob", "sampler (K4 argmax + logprob)"),
     ("index", "K/V slot writes (index_put)"),
     ("gemm", "GEMM"), ("gemv", "GEMM"), ("cutlass", "GEMM"), ("xmma", "GEMM"), ("cublas", "GEMM"),
@@ -330,7 +331,7 @@ def _trace_events(fn, steps):
         return json.load(f)["traceEvents"]
 
 
-def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, steps=10):
+def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, steps=10, kernels=("k3", "k5")):
     """The decode step as the benchmarks run it (default engine, CUDA graphs), per batch size:
     wall time of the whole step and of the graph replay alone, then GPU time by kernel
     category for the replayed step. warm_steps of decode first, so contexts sit near a closed-
@@ -343,39 +344,41 @@ def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, s
     eos, pke.EOS_IDS = pke.EOS_IDS, frozenset()
     out = {}
     prompts_all = ab.load_prompts(workload, max(batch_sizes))
-    for B in batch_sizes:
-        eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * 60, cuda_graphs=True)
-        for p in prompts_all[:B]:
-            eng.submit(p, max_new_tokens=512)   # no row reaches the cap while profiling
-        eng._admit()
-        assert len(eng.running) == B, f"admitted {len(eng.running)} of {B} rows"
-        for _ in range(warm_steps):
-            eng._decode_step()
-        assert not any(r.finished for r in eng.running), "a row finished during warm-up"
-        mean_ctx = statistics.mean(r.table.length for r in eng.running)
-        step = _timed(lambda _: eng._decode_step(), 20)
+    for kernel in kernels:
+        for B in batch_sizes:
+            eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * 60, cuda_graphs=True,
+                                        gqa_attention=kernel == "k5")
+            for p in prompts_all[:B]:
+                eng.submit(p, max_new_tokens=512)   # no row reaches the cap while profiling
+            eng._admit()
+            assert len(eng.running) == B, f"admitted {len(eng.running)} of {B} rows"
+            for _ in range(warm_steps):
+                eng._decode_step()
+            assert not any(r.finished for r in eng.running), "a row finished during warm-up"
+            mean_ctx = statistics.mean(r.table.length for r in eng.running)
+            step = _timed(lambda _: eng._decode_step(), 20)
 
-        def replay(_):
-            for r in eng.running:
-                r.table.append_token()
-            last = torch.cat([r.last_token for r in eng.running], dim=0)
-            return eng.graphs(last, [r.table for r in eng.running])
-        replay_only = _timed(replay, 20)
-        graphed = kernel_breakdown(_trace_events(lambda: eng._decode_step(), steps), steps)
+            def replay(_):
+                for r in eng.running:
+                    r.table.append_token()
+                last = torch.cat([r.last_token for r in eng.running], dim=0)
+                return eng.graphs(last, [r.table for r in eng.running])
+            replay_only = _timed(replay, 20)
+            graphed = kernel_breakdown(_trace_events(lambda: eng._decode_step(), steps), steps)
 
-        def eager():
-            for r in eng.running:
-                r.table.append_token()
-            last = torch.cat([r.last_token for r in eng.running], dim=0)
-            logits = pke.decode_logits(eng.kv, last, [r.table for r in eng.running])
-            pke.sample(logits, eng.running)
-        eager_bd = kernel_breakdown(_trace_events(eager, steps), steps)
-        out[f"B{B}"] = {"rows": B, "mean_context_tokens": round(mean_ctx, 1),
-                        "step_wall": step, "graph_replay_wall": replay_only,
-                        "graphed": graphed, "eager_same_shapes": eager_bd}
-        del eng
-        torch.cuda.empty_cache()
+            def eager():
+                for r in eng.running:
+                    r.table.append_token()
+                last = torch.cat([r.last_token for r in eng.running], dim=0)
+                logits = pke.decode_logits(eng.kv, last, [r.table for r in eng.running], eng.attn)
+                pke.sample(logits, eng.running)
+            eager_bd = kernel_breakdown(_trace_events(eager, steps), steps)
+            out[f"{kernel}_B{B}"] = {"rows": B, "mean_context_tokens": round(mean_ctx, 1),
+                            "step_wall": step, "graph_replay_wall": replay_only,
+                            "graphed": graphed, "eager_same_shapes": eager_bd}
+            del eng
+            torch.cuda.empty_cache()
     pke.EOS_IDS = eos
-    return {"config": {"batch_sizes": list(batch_sizes), "workload": workload, "warm_steps": warm_steps,
+    return {"config": {"batch_sizes": list(batch_sizes), "kernels": list(kernels), "workload": workload, "warm_steps": warm_steps,
                        "profiled_steps": steps, "engine": "PagedKernelEngine defaults (CUDA graphs, packed prefill)"},
             "graph_breakdown": out}
