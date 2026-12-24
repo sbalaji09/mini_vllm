@@ -302,8 +302,9 @@ def paged_decode_batched(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, 
 # K5: the K3 contract, one program per (sequence, KV head) instead of per (sequence, query
 # head). Under GQA the 6 query heads of a group read the same K/V; K3 loads each block once per
 # query head, K5 once per group, and scores the whole group against TILE_BLOCKS blocks at a time
-# with tl.dot. Math stays fp32 (inputs upcast, IEEE dots), as in K3: decode attention is bound by
-# reading K/V, not by arithmetic.
+# with tl.dot. FP32_DOT=True keeps K3's math (inputs upcast to fp32, IEEE dots); False feeds the
+# pool's dtype to the tensor cores with fp32 accumulation and rounds p to it before P @ V, as
+# FlashAttention does.
 @triton.jit
 def paged_decode_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, seqlen_ptr, scale,
                             stride_qr, stride_qh, stride_qd,
@@ -311,7 +312,7 @@ def paged_decode_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, seqlen
                             stride_btr,
                             stride_blk, stride_h, stride_t, stride_d,
                             GROUP: tl.constexpr, BLOCK_G: tl.constexpr, BLOCK_SIZE: tl.constexpr,
-                            TILE_BLOCKS: tl.constexpr, HEAD_DIM: tl.constexpr):
+                            TILE_BLOCKS: tl.constexpr, HEAD_DIM: tl.constexpr, FP32_DOT: tl.constexpr):
     pid_r = tl.program_id(0)
     kv_head = tl.program_id(1)
     offs_g = tl.arange(0, BLOCK_G)
@@ -319,7 +320,9 @@ def paged_decode_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, seqlen
     heads = kv_head * GROUP + offs_g
     offs_d = tl.arange(0, HEAD_DIM)
     q = tl.load(q_ptr + pid_r * stride_qr + heads[:, None] * stride_qh + offs_d[None, :] * stride_qd,
-                mask=mask_g[:, None], other=0.0).to(tl.float32)            # [BLOCK_G, D]
+                mask=mask_g[:, None], other=0.0)                           # [BLOCK_G, D]
+    if FP32_DOT:
+        q = q.to(tl.float32)
     seq_len = tl.load(seqlen_ptr + pid_r)
     bt_row = bt_ptr + pid_r * stride_btr
     TILE: tl.constexpr = TILE_BLOCKS * BLOCK_SIZE
@@ -334,15 +337,21 @@ def paged_decode_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, seqlen
         phys = tl.load(bt_row + tok // BLOCK_SIZE, mask=mask_t, other=0)
         rows = phys[:, None] * stride_blk + kv_head * stride_h + (tok % BLOCK_SIZE)[:, None] * stride_t \
             + offs_d[None, :] * stride_d
-        k = tl.load(k_pool_ptr + rows, mask=mask_t[:, None], other=0.0).to(tl.float32)   # [TILE, D]
-        v = tl.load(v_pool_ptr + rows, mask=mask_t[:, None], other=0.0).to(tl.float32)
-        scores = tl.dot(q, tl.trans(k), input_precision="ieee") * scale                 # [BLOCK_G, TILE]
+        k = tl.load(k_pool_ptr + rows, mask=mask_t[:, None], other=0.0)   # [TILE, D]
+        v = tl.load(v_pool_ptr + rows, mask=mask_t[:, None], other=0.0)
+        if FP32_DOT:
+            scores = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee") * scale   # [BLOCK_G, TILE]
+        else:
+            scores = tl.dot(q, tl.trans(k)) * scale
         scores = tl.where(mask_t[None, :], scores, -float("inf"))
         m_new = tl.maximum(m, tl.max(scores, axis=1))
         p = tl.exp(scores - m_new[:, None])
         corr = tl.exp(m - m_new)
         l = l * corr + tl.sum(p, axis=1)
-        acc = acc * corr[:, None] + tl.dot(p, v, input_precision="ieee")
+        if FP32_DOT:
+            acc = acc * corr[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee")
+        else:
+            acc = acc * corr[:, None] + tl.dot(p.to(v.dtype), v)
         m = m_new
 
     o = acc / l[:, None]
@@ -350,8 +359,9 @@ def paged_decode_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, seqlen
              mask=mask_g[:, None])
 
 
-def paged_decode_gqa(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scale, tile_blocks=4):
-    """Same contract as paged_decode_batched."""
+def paged_decode_gqa(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scale, tile_blocks=4,
+                     fp32_dot=True):
+    """Same contract as paged_decode_batched. fp32 pools always take the fp32 path."""
     R, n_q_heads, head_dim = q.shape
     group = n_q_heads // n_kv_heads
     o = torch.empty_like(q)
@@ -362,7 +372,10 @@ def paged_decode_gqa(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scal
         block_tables.stride(0),
         k_pool.stride(0), k_pool.stride(1), k_pool.stride(2), k_pool.stride(3),
         GROUP=group, BLOCK_G=max(16, triton.next_power_of_2(group)), BLOCK_SIZE=k_pool.shape[2],
-        TILE_BLOCKS=tile_blocks, HEAD_DIM=head_dim,
+        TILE_BLOCKS=tile_blocks, HEAD_DIM=head_dim, FP32_DOT=fp32_dot or q.dtype == torch.float32,
+        # the K/V loads are a data-dependent gather, so software pipelining buys nothing and
+        # multiplies shared memory (the fp32 path at 8 blocks per tile needs 107 KB with it)
+        num_stages=1,
     )
     return o
 

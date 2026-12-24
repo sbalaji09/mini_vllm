@@ -180,12 +180,14 @@ def test_k5_gqa_fp32(tile_blocks, measure):
     assert torch.allclose(got, ref, atol=1e-3)
 
 
+@pytest.mark.parametrize("fp32_dot", [True, False], ids=["fp32_dot", "bf16_dot"])
 @pytest.mark.parametrize("tile_blocks", TILES)
-def test_k5_bf16_vs_fp32_reference(tile_blocks, measure):
+def test_k5_bf16_vs_fp32_reference(tile_blocks, fp32_dot, measure):
     from paged_attention import gather_attend, paged_decode_batched, paged_decode_gqa
     q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len = _bf16_case()
     ref = gather_attend(q.float(), k_pool.float(), v_pool.float(), bt, seq_lens, hkv, scale, max_len)
-    got = paged_decode_gqa(q, k_pool, v_pool, bt, seq_lens, hkv, scale, tile_blocks=tile_blocks)
+    got = paged_decode_gqa(q, k_pool, v_pool, bt, seq_lens, hkv, scale, tile_blocks=tile_blocks,
+                           fp32_dot=fp32_dot)
     k3 = paged_decode_batched(q, k_pool, v_pool, bt, seq_lens, hkv, scale)
     sdpa = _sdpa_bf16(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len)
     kernel_err, sdpa_err = _err(got, ref), _err(sdpa, ref)
