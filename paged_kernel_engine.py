@@ -9,12 +9,13 @@ Verify (T2a here): a single custom decode step must match the model's own decode
 logits. Run on Modal: modal run bench/modal_tier2.py
 """
 import itertools
+import time
 from dataclasses import dataclass, field
 
 import torch
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
-from engine import model, tok, DEVICE, left_padded_batch
+from engine import model, tok, DEVICE, left_padded_batch, packed_batch
 from kv_cache import BLOCK_SIZE, PagedKVCache, last_token_slots
 
 cfg = model.config
@@ -302,20 +303,25 @@ class Req:
 
 # The configuration every result before batched prefill was measured with: eager decode,
 # one prefill forward per request, admit as soon as a slot frees.
-SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1)
+SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1, packed_prefill=False)
 
 
 class PagedKernelEngine:
     def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=DEVICE == "cuda",
-                 max_seq_len=2048, prefill_batch_tokens=8192, min_admit=4):
+                 max_seq_len=2048, prefill_batch_tokens=2048, min_admit=4, packed_prefill=True):
         """Defaults are the fastest measured configuration; SERIAL_EAGER gives the old one.
-        prefill_batch_tokens: padded-token budget for one batched prefill forward; None
-        prefills each request alone. min_admit: while rows are running, wait until this many
+        prefill_batch_tokens: token budget for one batched prefill forward (padding included
+        unless packed); None prefills each request alone. min_admit: while rows are running, wait until this many
         slots are free (or the queue is shorter) before admitting, so admissions share a
-        prefill forward instead of paying one each. 1 admits as soon as any slot frees."""
+        prefill forward instead of paying one each. 1 admits as soon as any slot frees.
+        packed_prefill: a batched prefill forward runs its prompts as one unpadded sequence
+        with a block-diagonal causal mask; prefill_batch_tokens then counts real tokens."""
         self.max_batch_size = max_batch_size
         self.prefill_batch_tokens = prefill_batch_tokens
         self.min_admit = min_admit
+        self.packed_prefill = packed_prefill
+        # one (tokens run, padding included; real prompt tokens; seconds) per prefill forward
+        self.prefill_log = []
         self.kv = _new_pool(num_blocks)
         # The graphs reserve one scratch block from the pool for padding rows.
         self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len) if cuda_graphs else None
@@ -397,36 +403,47 @@ class PagedKernelEngine:
             batch.append(self.waiting.pop(0))
         # Sorting by length keeps left padding small within each prefill forward.
         batch.sort(key=lambda r: len(r.prompt_ids))
-        group = []
+        group, real = [], 0
         for r in batch:
-            padded = (len(group) + 1) * len(r.prompt_ids)
-            if group and (self.prefill_batch_tokens is None or padded > self.prefill_batch_tokens):
+            real += len(r.prompt_ids)
+            tokens = real if self.packed_prefill else (len(group) + 1) * len(r.prompt_ids)
+            if group and (self.prefill_batch_tokens is None or tokens > self.prefill_batch_tokens):
                 self._prefill(group)
-                group = []
+                group, real = [], len(r.prompt_ids)
             group.append(r)
         if group:
             self._prefill(group)
 
     def _prefill(self, group):
-        """One HF forward for the whole group, left-padded, then one batched K/V write."""
+        """One HF forward for the whole group, left-padded or packed, then one batched K/V write."""
+        t0 = time.perf_counter()
         lens = [len(r.prompt_ids) for r in group]
-        ids, mask, positions = left_padded_batch([r.prompt_ids for r in group])
-        kwargs = {}
-        if len(group) > 1:
-            kwargs = {"attention_mask": mask, "position_ids": positions}
-        # logits_to_keep=1: only the last position's logits; a full [B, L, vocab] tensor for a
-        # batch of long prompts would be gigabytes.
-        out = model(input_ids=ids, use_cache=True, logits_to_keep=1, **kwargs)
+        packed = self.packed_prefill and len(group) > 1
+        # Only each prompt's last position gets logits; a full [B, L, vocab] tensor for a batch
+        # of long prompts would be gigabytes.
+        if packed:
+            ids, mask, positions, last = packed_batch([r.prompt_ids for r in group])
+            kwargs = {"attention_mask": mask, "position_ids": positions, "logits_to_keep": last}
+        else:
+            ids, mask, positions = left_padded_batch([r.prompt_ids for r in group])
+            kwargs = {"logits_to_keep": 1}
+            if len(group) > 1:
+                kwargs.update(attention_mask=mask, position_ids=positions)
+        out = model(input_ids=ids, use_cache=True, **kwargs)
+        # [prompts, vocab]: packed logits come back [1, prompts, vocab], padded [prompts, 1, vocab]
+        last_logits = out.logits[0] if packed else out.logits[:, -1]
         tables = [self.kv.new_table() for _ in group]
-        if not self.kv.write_prompts(tables, out.past_key_values, lens):
+        if not self.kv.write_prompts(tables, out.past_key_values, lens, packed=packed):
             raise RuntimeError("KV pool short after the admission check")
         # every sequence draws its first token from its prompt's logits row; a group's samples
         # share the row but not the draw
         seqs = [s for r in group for s in (r, *r.siblings)]
         rows = torch.tensor([i for i, r in enumerate(group) for _ in range(1 + len(r.siblings))],
                             device=out.logits.device)
-        first, first_lp = sample(out.logits[rows, -1, :], seqs)
+        first, first_lp = sample(last_logits[rows], seqs)
         first_ids, first_lps = first.tolist(), first_lp.tolist()
+        # .tolist() synced, and every step before this one ended in a sync: GPU time included
+        self.prefill_log.append((ids.numel(), sum(lens), time.perf_counter() - t0))
         j = 0
         for i, r in enumerate(group):
             r.table = tables[i]

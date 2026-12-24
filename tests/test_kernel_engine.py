@@ -313,6 +313,24 @@ def test_batched_prefill_engine_vs_serial(measure):
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
 
 
+def test_packed_prefill_engine_vs_padded(measure):
+    """a = graphs + left-padded batched prefill (paged_kernel_graphs_bp_min4), b = the same with
+    packed prefill (paged_kernel_graphs_packed). Exactness is proven in fp32 on CPU
+    (tests/test_cpu_equivalence.py); in bf16 every divergence must be a tie."""
+    prompts = _dolly(T2B_PROMPTS)
+    common = dict(max_batch_size=T2B_BATCH, num_blocks=2048, cuda_graphs=True, min_admit=4)
+    padded = _greedy(_engine(**common, prefill_batch_tokens=8192), prompts)
+    p_eng = _engine(**common, prefill_batch_tokens=2048, packed_prefill=True)
+    free0 = p_eng.kv.allocator.num_free()
+    packed = _greedy(p_eng, prompts)
+    assert p_eng.kv.allocator.num_free() == free0, "KV blocks leaked"
+    run, real = (sum(x) for x in list(zip(*p_eng.prefill_log))[:2])
+    assert run == real
+    measure.update(packed_forwards=len(p_eng.prefill_log), prefill_tokens=real)
+    _summarize_divergence(measure, _divergence_report(prompts, padded, packed),
+                          n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
+
+
 def _prompts_with_tail_and_without(n_scan=300):
     """One dolly prompt whose token count is a multiple of 16 (nothing to copy at fork) and
     one that isn't (a partial last block every sample gets its own copy of)."""

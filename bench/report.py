@@ -462,9 +462,15 @@ def _padded(records, budget=8192):
     return padded, forwards
 
 
+def _mine(engines):
+    """The kernel-engine variants of a vLLM-round file: every engine that is not vLLM."""
+    return [e for e in engines if not e.startswith("vllm_")]
+
+
 def _prefill_lines(doc):
-    """Prefill cost per token on both sides: the engine's per padded token (in-run and
-    prefill-only), vLLM's per real token (prefill-only pass, which has no padding)."""
+    """Prefill cost per token on both sides: the engine's per token run (padding included; in-run
+    and prefill-only), vLLM's per real token (prefill-only pass, which has no padding). Files with
+    the engine's prefill log give its counts; older ones replay its admission rule."""
     lines = ["| B | pass | side | admissions | forwards | prefill tokens | × real | prefill s | µs per prefill token |",
              "|---|---|---|---|---|---|---|---|---|"]
     for b in doc["benches"]:
@@ -474,13 +480,45 @@ def _prefill_lines(doc):
             r = rs[0]
             real = sum(x["prompt_tokens"] for x in r["records"])
             if "phases" in r:
-                padded, fw = _padded(r["records"])
-                t = r["phases"]["admit_s"]
-                lines.append(f"| {c['max_batch_size']} | {kind} | {e} (padded) | {r['phases']['admitting_steps']} | {fw} | "
-                             f"{padded:,} | {padded / real:.2f} | {t:.1f} | {1e6 * t / padded:.0f} |")
+                ph = r["phases"]
+                if "prefill_forwards" in ph:
+                    run, fw, how = ph["prefill_tokens_run"], len(ph["prefill_forwards"]), "logged"
+                else:
+                    (run, fw), how = _padded(r["records"]), "replayed"
+                t = ph["admit_s"]
+                lines.append(f"| {c['max_batch_size']} | {kind} | {e} ({how}) | {ph['admitting_steps']} | {fw} | "
+                             f"{run:,} | {run / real:.2f} | {t:.1f} | {1e6 * t / run:.0f} |")
             elif kind == "prefill-only" and e == "vllm_shipped":
                 t = r["summary"]["span_s"]
                 lines.append(f"| {c['max_batch_size']} | {kind} | {e} (unpadded) | – | – | {real:,} | 1.00 | {t:.1f} | {1e6 * t / real:.0f} |")
+    return lines
+
+
+FORWARD_BUCKETS = (256, 512, 1024, 2048, 4096, 8192)
+
+
+def _forward_cost_lines(doc):
+    """The engine's logged prefill forwards (every in-run rep), bucketed by tokens run: the
+    median time per forward where few tokens run is the per-forward floor."""
+    fws = {}
+    for b in doc["benches"]:
+        if b["config"]["max_new_tokens"] == 1:
+            continue
+        for r in b["runs"]:
+            for f in r.get("phases", {}).get("prefill_forwards", []):
+                fws.setdefault((b["config"]["max_batch_size"], r["engine"]), []).append(f)
+    if not fws:
+        return []
+    lines = ["| B | engine | tokens run per forward | forwards | median ms per forward | median µs per token run |",
+             "|---|---|---|---|---|---|"]
+    for (B, e), fs in sorted(fws.items()):
+        lo = 0
+        for hi in FORWARD_BUCKETS:
+            sel = [f for f in fs if lo < f[0] <= hi]
+            if sel:
+                lines.append(f"| {B} | {e} | {lo + 1}–{hi} | {len(sel)} | {1e3 * statistics.median(f[2] for f in sel):.1f} | "
+                             f"{1e6 * statistics.median(f[2] / f[0] for f in sel):.0f} |")
+            lo = hi
     return lines
 
 
@@ -490,16 +528,19 @@ def _gap_split(full, prefill):
     decode, so its in-run prefill cost is unmeasured; this assumes it equals its prefill-only
     pass (it could be lower, riding on decode steps, or higher, off the full CUDA graph)."""
     out = []
+    span = lambda rs: statistics.mean(r["summary"]["span_s"] for r in rs)
     for b in full:
         B, g = b["config"]["max_batch_size"], group(b["runs"])
-        mine, ship = g[(None, b["config"]["engines"][0])], g[(None, "vllm_shipped")]
-        span = lambda rs: statistics.mean(r["summary"]["span_s"] for r in rs)
+        ship = g[(None, "vllm_shipped")]
         vpf = span(prefill[B][(None, "vllm_shipped")])
-        gap = span(mine) - span(ship)
-        pf = statistics.mean(r["phases"]["admit_s"] for r in mine) - vpf
         steps = statistics.mean(r["vllm_stats"]["engine_steps"] for r in ship)
-        out.append(f"B={B}: gap {gap:.1f} s = prefill {pf:.1f} s ({100 * pf / gap:.0f}%) + decode {gap - pf:.1f} s "
-                   f"({100 * (gap - pf) / gap:.0f}%); vLLM decode ≈ {1000 * (span(ship) - vpf) / steps:.1f} ms per step")
+        for e in _mine(b["config"]["engines"]):
+            mine = g[(None, e)]
+            gap = span(mine) - span(ship)
+            pf = statistics.mean(r["phases"]["admit_s"] for r in mine) - vpf
+            out.append(f"B={B}, {e}: gap {gap:.1f} s = prefill {pf:.1f} s ({100 * pf / gap:.0f}%) + decode {gap - pf:.1f} s "
+                       f"({100 * (gap - pf) / gap:.0f}%)")
+        out.append(f"B={B}: vLLM decode ≈ {1000 * (span(ship) - vpf) / steps:.1f} ms per step")
     return ("Gap split, assuming vLLM's in-run prefill costs what its prefill-only pass does (unmeasured; the "
             "error could go either way): " + "; ".join(out) + ".")
 
@@ -510,20 +551,22 @@ def vllm_section(path, doc):
     full = [b for b in doc["benches"] if b["config"]["max_new_tokens"] > 1]
     prefill = {b["config"]["max_batch_size"]: group(b["runs"]) for b in doc["benches"] if b["config"]["max_new_tokens"] == 1}
     mean = lambda rs, f: statistics.mean(f(r) for r in rs)
+    tp = lambda rs: mean(rs, lambda r: r["summary"]["throughput_tok_s"])
     lines = [f"vLLM {v['version']} on {v['env']['gpu']} (torch {v['env']['torch']}), engine-side torch "
              f"{doc['env']['torch']}. GPU-minutes for the whole job, both containers: {doc['container_s'] / 60:.1f}.\n",
-             "| B | kernel engine tok/s | vLLM shipped | vLLM matched | engine ÷ shipped | engine ÷ matched | output tokens: engine / shipped / matched |",
-             "|---|---|---|---|---|---|---|"]
+             "| B | engine | engine tok/s | vLLM shipped | vLLM matched | engine ÷ shipped | engine ÷ matched | output tokens: engine / shipped / matched |",
+             "|---|---|---|---|---|---|---|---|"]
     for b in full:
         g, B = group(b["runs"]), b["config"]["max_batch_size"]
-        mine, ship, match = (g[(None, e)] for e in b["config"]["engines"])
-        tp = lambda rs: mean(rs, lambda r: r["summary"]["throughput_tok_s"])
-        toks = [mean(rs, lambda r: r["summary"]["output_tokens"]) for rs in (mine, ship, match)]
-        off = max(abs(t / toks[0] - 1) for t in toks[1:])
-        lines.append(f"| {B} | {fmt([r['summary']['throughput_tok_s'] for r in mine])} | "
-                     f"{fmt([r['summary']['throughput_tok_s'] for r in ship])} | {fmt([r['summary']['throughput_tok_s'] for r in match])} | "
-                     f"{100 * tp(mine) / tp(ship):.0f}% | {100 * tp(mine) / tp(match):.0f}% | "
-                     + " / ".join(f"{t:,.0f}" for t in toks) + (f" (**differ by {100 * off:.1f}%**)" if off > 0.02 else "") + " |")
+        ship, match = g[(None, "vllm_shipped")], g[(None, "vllm_matched")]
+        for e in _mine(b["config"]["engines"]):
+            mine = g[(None, e)]
+            toks = [mean(rs, lambda r: r["summary"]["output_tokens"]) for rs in (mine, ship, match)]
+            off = max(abs(t / toks[0] - 1) for t in toks[1:])
+            lines.append(f"| {B} | {e} | {fmt([r['summary']['throughput_tok_s'] for r in mine])} | "
+                         f"{fmt([r['summary']['throughput_tok_s'] for r in ship])} | {fmt([r['summary']['throughput_tok_s'] for r in match])} | "
+                         f"{100 * tp(mine) / tp(ship):.0f}% | {100 * tp(mine) / tp(match):.0f}% | "
+                         + " / ".join(f"{t:,.0f}" for t in toks) + (f" (**differ by {100 * off:.1f}%**)" if off > 0.02 else "") + " |")
     lines += ["", "| B | side | run (s) | of which admission + prefill (s) | engine steps | ms per step | TPOT p50 (ms) | prefill-only pass (s) | prompt tokens served from prefix cache |",
               "|---|---|---|---|---|---|---|---|---|"]
     for b in full:
@@ -539,9 +582,14 @@ def vllm_section(path, doc):
             admit = f"{mean(rs, lambda r: r['phases']['admit_s']):.1f}" if "phases" in rs[0] else "mixed into steps"
             lines.append(f"| {B} | {e} | {span:.1f} | {admit} | {steps:,.0f} | {1000 * span / steps:.1f} | "
                          f"{1000 * mean(rs, lambda r: r['summary']['tpot_s']['p50']):.1f} | {pf_s} | {cached:,.0f} |")
-    lines += ["", _gap_split(full, prefill), "", "Prefill cost per token (rep 0; the engine's padding replayed from its "
-              "admission rule over the requests each step admitted):", "", *_prefill_lines(doc), "",
-              "vLLM settings (requested, then as vLLM resolved them):", ""]
+    forwards = _forward_cost_lines(doc)
+    lines += ["", _gap_split(full, prefill), "", "Prefill cost per token (rep 0; tokens run are the engine's logged "
+              "counts, or its admission rule replayed over the requests each step admitted in files without them):", "",
+              *_prefill_lines(doc), ""]
+    if forwards:
+        lines += ["Cost of one prefill forward by tokens run (every in-run rep), from the engine's prefill log:", "",
+                  *forwards, ""]
+    lines += ["vLLM settings (requested, then as vLLM resolved them):", ""]
     for k, s in v["settings"].items():
         sampling = f", sampling `{json.dumps(s['sampling'])}`" if "sampling" in s else ", sampling: greedy, no logprobs"
         lines.append(f"- `{k}`: `{json.dumps(s['args'])}` → `{json.dumps(s['resolved'])}`{sampling}")

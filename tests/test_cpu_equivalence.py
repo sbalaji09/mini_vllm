@@ -73,7 +73,45 @@ def test_left_padded_prefill_matches_single_prompt_prefill():
     assert worst < 1e-4, worst   # measured 8e-6 at layer 27; a wrong position or mask is O(1)
 
 
-@pytest.mark.parametrize("kw", [{"prefill_batch_tokens": None, "min_admit": 1}, {}], ids=["serial", "default"])
+def test_packed_prefill_matches_single_prompt_prefill(measure):
+    """One packed forward (engine.packed_batch: prompts back to back, positions restarting,
+    block-diagonal causal mask, logits_to_keep at each prompt's last token) must give every
+    prompt the K/V and first-token logits of prefilling it alone. fp32 on CPU. Both checks are
+    needed: positions that fail to restart leave the logits right (RoPE is relative inside a
+    prompt) and only the K/V wrong, while a mask that crosses prompts breaks both."""
+    import json, os
+    from engine import model, packed_batch, tok
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "bench", "prompts", "dolly15k.jsonl")) as f:
+        prompts = [json.loads(line)["prompt"] for _, line in zip(range(6), f)]
+    seqs = [tok(tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True,
+                                        tokenize=False))["input_ids"] for p in prompts]
+    ids, mask, positions, last = packed_batch(seqs)
+    with torch.no_grad():
+        packed = model(input_ids=ids, attention_mask=mask, position_ids=positions, use_cache=True,
+                       logits_to_keep=last)
+        assert packed.logits.shape[:2] == (1, len(seqs))
+        kv_worst = logit_worst = 0.0
+        start = 0
+        for i, s in enumerate(seqs):
+            alone = model(input_ids=torch.tensor([s]), use_cache=True)
+            logit_worst = max(logit_worst, (alone.logits[0, -1] - packed.logits[0, i]).abs().max().item())
+            for l in (0, 13, 27):
+                for name in ("keys", "values"):
+                    a = getattr(alone.past_key_values.layers[l], name)[0]
+                    b = getattr(packed.past_key_values.layers[l], name)[0, :, start:start + len(s)]
+                    kv_worst = max(kv_worst, ((a - b).norm() / a.norm()).item())
+            start += len(s)
+    # Measured on these 6 prompts: K/V 8.0e-6 relative, logits 7.5e-5 max abs (logits are O(10)). A
+    # mask that crosses prompts gave 0.99 and 21 on 4 of them; positions that don't restart gave 0.84 on K/V.
+    measure.update(kv_max_rel_norm_err=kv_worst, first_token_logit_max_abs_err=logit_worst, n_prompts=len(seqs))
+    assert kv_worst < 1e-4, kv_worst
+    assert logit_worst < 5e-4, logit_worst
+
+
+@pytest.mark.parametrize("kw", [{"prefill_batch_tokens": None, "min_admit": 1}, {},
+                                {"prefill_batch_tokens": 8192, "packed_prefill": False}],
+                         ids=["serial", "default_packed", "padded"])
 @pytest.mark.parametrize("batch", [1, 4])
 def test_kernel_engine_matches_generate(reference, batch, kw):
     """paged_kernel_engine on CPU runs decode attention through _paged_decode_torch (Triton has
@@ -82,6 +120,13 @@ def test_kernel_engine_matches_generate(reference, batch, kw):
     got, eng = _run(PagedKernelEngine, batch, num_blocks=512, **kw)
     assert got == reference
     assert eng.kv.allocator.num_free() == 512, "KV blocks leaked"
+    run, real = (sum(x) for x in list(zip(*eng.prefill_log))[:2])
+    if batch > 1 and kw.get("prefill_batch_tokens", 2048):
+        assert len(eng.prefill_log) == 1   # all four admitted together share one forward
+    if kw.get("packed_prefill", True):
+        assert run == real
+    elif batch > 1:
+        assert run > real   # mixed lengths, left-padded
 
 
 def test_paged_decode_torch_matches_dense_attention():
@@ -108,7 +153,8 @@ def test_paged_decode_torch_matches_dense_attention():
         assert torch.allclose(got[r], ref, atol=1e-5), (r, (got[r] - ref).abs().max())
 
 
-@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": 8192, "min_admit": 4}], ids=["serial", "batched_min4"])
+@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": 8192, "min_admit": 4, "packed_prefill": False}],
+                         ids=["default_packed", "padded_min4"])
 @pytest.mark.parametrize("p", [47, 48])
 def test_admission_reserves_each_sequences_whole_answer(p, kw):
     """Two groups of 4 samples, cap 16. A 47- or 48-token prompt has 2 or 3 full blocks shared

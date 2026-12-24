@@ -50,6 +50,7 @@ PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
 # Sizes come from the smoke run's measured speeds, to stay inside a ~2 GPU-hour budget.
 # paged_gather is left out of the N=1000 run: at ~85 tok/s one rep alone costs ~16 GPU-min,
 # and its README claim was made on the legacy config, which runs it 3 times.
+VLLM_ROUND_ENGINES = ("paged_kernel_graphs_bp_min4", "paged_kernel_graphs_packed")
 JOBS = {
     "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL, reps=3)],
     "closed": [dict(workload="dolly15k", n=1000, B=32, cap=128,
@@ -103,9 +104,10 @@ JOBS = {
     # Kernel engine vs vLLM (bench/vllm_baseline.py) on the closed-loop Dolly workload at the
     # README's two headline batch sizes. The cap=1 specs are prefill-only passes: both sides
     # prefill all 1000 prompts and emit one token, which times prefill alone.
-    "vllm": [dict(workload="dolly15k", n=1000, B=b, cap=cap, engines=("paged_kernel_graphs_bp_min4",), reps=reps)
+    # Two engine variants: left-padded prefill and packed prefill, interleaved per rep.
+    "vllm": [dict(workload="dolly15k", n=1000, B=b, cap=cap, engines=VLLM_ROUND_ENGINES, reps=reps)
              for b in (32, 128) for cap, reps in ((128, 3), (1, 1))],
-    "smoke_vllm": [dict(workload="dolly15k", n=128, B=b, cap=cap, engines=("paged_kernel_graphs_bp_min4",), reps=1)
+    "smoke_vllm": [dict(workload="dolly15k", n=128, B=b, cap=cap, engines=VLLM_ROUND_ENGINES, reps=1)
                    for b in (32, 128) for cap in (128, 1)],
     # Continuous vs static batching on the same engine (paged_kernel_static: admit only into an
     # empty engine), for the fixed-P99 headline.
