@@ -302,9 +302,10 @@ def paged_decode_batched(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, 
 # K5: the K3 contract, one program per (sequence, KV head) instead of per (sequence, query
 # head). Under GQA the 6 query heads of a group read the same K/V; K3 loads each block once per
 # query head, K5 once per group, and scores the whole group against TILE_BLOCKS blocks at a time
-# with tl.dot. FP32_DOT=True keeps K3's math (inputs upcast to fp32, IEEE dots); False feeds the
-# pool's dtype to the tensor cores with fp32 accumulation and rounds p to it before P @ V, as
-# FlashAttention does.
+# with tl.dot. bf16 pools feed the tensor cores with fp32 accumulation and round p to bf16
+# before P @ V, as FlashAttention does: as accurate as PyTorch's bf16 SDPA, and 1.6-1.9x faster
+# than upcasting to fp32 (bench_microbench_20261224T064303Z.json). fp32 pools keep fp32 math
+# (IEEE dots), where the GPU tests prove the indexing exact.
 @triton.jit
 def paged_decode_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, seqlen_ptr, scale,
                             stride_qr, stride_qh, stride_qd,
@@ -359,9 +360,9 @@ def paged_decode_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, seqlen
              mask=mask_g[:, None])
 
 
-def paged_decode_gqa(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scale, tile_blocks=4,
-                     fp32_dot=True):
-    """Same contract as paged_decode_batched. fp32 pools always take the fp32 path."""
+def paged_decode_gqa(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scale, tile_blocks=2):
+    """Same contract as paged_decode_batched. tile_blocks: KV blocks scored per iteration; bf16 runs
+    the same from 1 to 8, fp32 tiles of 8 do not fit in shared memory."""
     R, n_q_heads, head_dim = q.shape
     group = n_q_heads // n_kv_heads
     o = torch.empty_like(q)
@@ -372,7 +373,7 @@ def paged_decode_gqa(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scal
         block_tables.stride(0),
         k_pool.stride(0), k_pool.stride(1), k_pool.stride(2), k_pool.stride(3),
         GROUP=group, BLOCK_G=max(16, triton.next_power_of_2(group)), BLOCK_SIZE=k_pool.shape[2],
-        TILE_BLOCKS=tile_blocks, HEAD_DIM=head_dim, FP32_DOT=fp32_dot or q.dtype == torch.float32,
+        TILE_BLOCKS=tile_blocks, HEAD_DIM=head_dim, FP32_DOT=q.dtype == torch.float32,
         # the K/V loads are a data-dependent gather, so software pipelining buys nothing and
         # multiplies shared memory (the fp32 path at 8 blocks per tile needs 107 KB with it)
         num_stages=1,

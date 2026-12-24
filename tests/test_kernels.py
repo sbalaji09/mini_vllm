@@ -161,9 +161,9 @@ def test_k3_bf16_tolerance_catches_a_wrong_block(measure):
     assert rel > BF16_MAX_ELEMENTWISE_REL
 
 
-# K5: K3's contract, one program per (sequence, KV head). Same inputs and tolerances as K3; tile
-# sizes of 1, 4 and 8 blocks (16, 64, 128 tokens) put BF16_SEQ_LENS on both sides of tile edges.
-TILES = [1, 4, 8]
+# K5: K3's contract, one program per (sequence, KV head). Same inputs as K3; tiles of 1, 2 and 4
+# blocks (16, 32, 64 tokens) put BF16_SEQ_LENS on both sides of tile edges.
+TILES = [1, 2, 4]
 
 
 @pytest.mark.parametrize("tile_blocks", TILES)
@@ -180,38 +180,42 @@ def test_k5_gqa_fp32(tile_blocks, measure):
     assert torch.allclose(got, ref, atol=1e-3)
 
 
-@pytest.mark.parametrize("fp32_dot", [True, False], ids=["fp32_dot", "bf16_dot"])
+# K5 in bf16 rounds p to bf16 before P @ V (tensor-core dots), so K3's one-ulp elementwise bound,
+# set for a kernel that keeps every product in fp32, does not apply. Its reference is PyTorch's
+# own bf16 SDPA on the same inputs: bench_tests_20261224T064438Z.json measured max abs 0.00826 vs
+# SDPA's 0.00826, mean abs 2.80e-4 vs 2.82e-4, max elementwise rel 1.31 (where outputs sit near
+# 0). Each must stay within K3's BF16_VS_SDPA_FACTOR of SDPA's; a wrong block is off by O(1).
 @pytest.mark.parametrize("tile_blocks", TILES)
-def test_k5_bf16_vs_fp32_reference(tile_blocks, fp32_dot, measure):
+def test_k5_bf16_vs_fp32_reference(tile_blocks, measure):
     from paged_attention import gather_attend, paged_decode_batched, paged_decode_gqa
     q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len = _bf16_case()
     ref = gather_attend(q.float(), k_pool.float(), v_pool.float(), bt, seq_lens, hkv, scale, max_len)
-    got = paged_decode_gqa(q, k_pool, v_pool, bt, seq_lens, hkv, scale, tile_blocks=tile_blocks,
-                           fp32_dot=fp32_dot)
+    got = paged_decode_gqa(q, k_pool, v_pool, bt, seq_lens, hkv, scale, tile_blocks=tile_blocks)
     k3 = paged_decode_batched(q, k_pool, v_pool, bt, seq_lens, hkv, scale)
     sdpa = _sdpa_bf16(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len)
     kernel_err, sdpa_err = _err(got, ref), _err(sdpa, ref)
-    rel = ((got.float() - ref).abs() / ref.abs().clamp_min(1e-3)).max().item()
-    measure.update(kernel=kernel_err, sdpa_bf16=sdpa_err, kernel_max_elementwise_rel=rel,
-                   vs_k3=_err(got, k3), output_dtype=str(got.dtype))
+    rel = lambda x: ((x.float() - ref).abs() / ref.abs().clamp_min(1e-3)).max().item()
+    measure.update(kernel=kernel_err, sdpa_bf16=sdpa_err, kernel_max_elementwise_rel=rel(got),
+                   sdpa_max_elementwise_rel=rel(sdpa), vs_k3=_err(got, k3), output_dtype=str(got.dtype))
     assert got.dtype == torch.bfloat16
     assert torch.isfinite(got.float()).all()
-    assert rel <= BF16_MAX_ELEMENTWISE_REL
-    assert kernel_err["max_abs"] <= BF16_VS_SDPA_FACTOR * sdpa_err["max_abs"]
+    for key in ("max_abs", "mean_abs"):
+        assert kernel_err[key] <= BF16_VS_SDPA_FACTOR * sdpa_err[key], key
+    assert rel(got) <= BF16_VS_SDPA_FACTOR * rel(sdpa)
 
 
 def test_k5_bf16_tolerance_catches_a_wrong_block(measure):
-    """K3's negative control, through K5."""
+    """K3's negative control, through K5 and K5's bound."""
     from paged_attention import gather_attend, paged_decode_gqa
     q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len = _bf16_case()
     ref = gather_attend(q.float(), k_pool.float(), v_pool.float(), bt, seq_lens, hkv, scale, max_len)
+    sdpa_err = _err(_sdpa_bf16(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len), ref)
     bad = bt.clone()
     r = BF16_SEQ_LENS.index(100)
     bad[r, 0] = bt[r + 1, 0]
-    got = paged_decode_gqa(q, k_pool, v_pool, bad, seq_lens, hkv, scale)
-    rel = ((got.float() - ref).abs() / ref.abs().clamp_min(1e-3)).max().item()
-    measure.update(max_elementwise_rel_with_wrong_block=rel)
-    assert rel > BF16_MAX_ELEMENTWISE_REL
+    err = _err(paged_decode_gqa(q, k_pool, v_pool, bad, seq_lens, hkv, scale), ref)
+    measure.update(max_abs_with_wrong_block=err["max_abs"], sdpa_max_abs=sdpa_err["max_abs"])
+    assert err["max_abs"] > BF16_VS_SDPA_FACTOR * sdpa_err["max_abs"]
 
 
 # K4: argmax + logprob per row. Against fp32 log_softmax over bf16 logits (151,936 columns, std

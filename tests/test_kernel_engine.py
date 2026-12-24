@@ -43,10 +43,17 @@ def test_t2a_single_decode_step():
 LOGIT_PROMPTS, LOGIT_STEPS = 6, 32
 
 
-@pytest.fixture(scope="module")
-def logit_errors():
+def _attn(name):
+    """The decode attention kernel by name: K3 (one program per query head) or K5 (per KV head)."""
+    import paged_kernel_engine as pke
+    return {"k3": None, "k5": pke.paged_decode_gqa}[name]
+
+
+@pytest.fixture(scope="module", params=["k3", "k5"])
+def logit_errors(request):
     """Per (prompt, step) logit comparisons along one fp32-greedy token stream."""
     import paged_kernel_engine as pke
+    attn = _attn(request.param)
     from engine import MODEL, model
     from transformers import AutoModelForCausalLM
     m32 = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).cuda().eval()
@@ -67,7 +74,7 @@ def logit_errors():
         for step in range(LOGIT_STEPS):
             for t in tables:
                 assert t.append_token()
-            k = pke.decode_logits(kv, torch.cat(toks), tables).float()
+            k = pke.decode_logits(kv, torch.cat(toks), tables, attn).float()
             nxt = []
             for i in range(len(prompts)):
                 h16 = model(input_ids=toks[i], past_key_values=caches16[i], use_cache=True).logits[0, -1].float()
@@ -191,15 +198,17 @@ def test_cuda_graph_engine_vs_eager(measure):
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
 
 
+@pytest.mark.parametrize("kernel", ["k3", "k5"])
 @pytest.mark.parametrize("rows", [8, 6])   # 8 fills the 8-row bucket exactly; 6 is padded to it
-def test_cuda_graph_logits_vs_eager(rows, measure):
+def test_cuda_graph_logits_vs_eager(rows, kernel, measure):
     """Teacher-forced decode on two identically filled pools, one eager, one through the
     graphs. Same kernels at the same shapes must give identical logits; a padded batch runs
     its GEMMs at a different row count, so it is held to bf16 noise instead."""
     import paged_kernel_engine as pke
     prompts = _dolly(rows)
     pools = [pke._new_pool(num_blocks=512) for _ in range(2)]
-    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048)
+    attn = _attn(kernel)
+    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048, attn=attn)
     pools[0].allocator.allocate()          # mirror the scratch block so block ids line up
     tables, toks = [[], []], []
     with torch.no_grad():
@@ -214,7 +223,7 @@ def test_cuda_graph_logits_vs_eager(rows, measure):
             for side in (0, 1):
                 for t in tables[side]:
                     assert t.append_token()
-            e = pke.decode_logits(pools[0], last, tables[0]).float()
+            e = pke.decode_logits(pools[0], last, tables[0], attn).float()
             g = graphs(last, tables[1]).float()
             max_abs = max(max_abs, (e - g).abs().max().item())
             top1_same += int((e.argmax(-1) == g.argmax(-1)).all())
@@ -395,7 +404,22 @@ def test_prompt_sharing_matches_separate_requests(measure):
                           n_prompts=len(prompts), samples_per_prompt=G, cap=T2B_CAP)
 
 
-def test_seeded_sampling_reproduces_under_cuda_graphs(measure):
+def test_gqa_attention_engine_vs_k3(measure):
+    """a = the default engine (graphs, packed prefill) on K3, b = the same on K5. In bf16 every
+    divergence must be a tie; K5 rounds attention probabilities to bf16 as SDPA does."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts = _dolly(T2B_PROMPTS)
+    k3 = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048), prompts)
+    eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, gqa_attention=True)
+    free0 = eng.kv.allocator.num_free()
+    k5 = _greedy(eng, prompts)
+    assert eng.kv.allocator.num_free() == free0, "KV blocks leaked"
+    _summarize_divergence(measure, _divergence_report(prompts, k3, k5),
+                          n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
+
+
+@pytest.mark.parametrize("gqa_attention", [False, True], ids=["k3", "k5"])
+def test_seeded_sampling_reproduces_under_cuda_graphs(gqa_attention, measure):
     """Same prompts, same seeds, same configuration (graphs, batched prefill): identical tokens
     and logprobs. Then the same requests at a different batch size, to measure (not assert)
     how often bf16 batch-shape noise changes a sample."""
@@ -403,7 +427,7 @@ def test_seeded_sampling_reproduces_under_cuda_graphs(measure):
     prompts = _dolly(8)
 
     def run(B):
-        eng = PagedKernelEngine(max_batch_size=B, num_blocks=2048)
+        eng = PagedKernelEngine(max_batch_size=B, num_blocks=2048, gqa_attention=gqa_attention)
         reqs = [r for i, p in enumerate(prompts)
                 for r in eng.submit_group(p, 4, max_new_tokens=48, temperature=1.0, seed=i)]
         eng.run()

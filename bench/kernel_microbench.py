@@ -108,8 +108,6 @@ def k3_vs_k5():
                     "floor_ms_per_layer_at_300GBps": round(kv_bytes / 300e9 * 1e3, 4),
                     "k3": _time_ms(lambda: paged_decode_batched(q, kp, vp, bt, sl, 2, 128 ** -0.5))}
             for t in (1, 2, 4, 8):
-                for f32 in (True, False):
-                    case[f"k5_tile{t}_{'fp32' if f32 else 'bf16'}_dot"] = _time_ms(
-                        lambda t=t, f32=f32: paged_decode_gqa(q, kp, vp, bt, sl, 2, 128 ** -0.5, tile_blocks=t, fp32_dot=f32))
+                case[f"k5_tile{t}"] = _time_ms(lambda t=t: paged_decode_gqa(q, kp, vp, bt, sl, 2, 128 ** -0.5, tile_blocks=t))
             out[f"R{R}_{label}"] = case
     return out
