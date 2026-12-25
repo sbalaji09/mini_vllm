@@ -203,11 +203,13 @@ The graph matches an eager forward with the graph's exact padding at all 16 step
 kernels; the difference is between running 6 rows and 8. It starts at step 2, in layer 26's
 `post_attention_layernorm`: with identical inputs for the 6 real rows, the RMSNorm's output for
 them differs by up to 0.0078 between a 6-row and an 8-row batch, whether the 2 extra rows hold
-the padding, zeros or random values. PyTorch's reduction for the norm's mean sums in a different
-order for a different row count, which now and then flips a bf16 rounding; the K/V written that
-step carries it forward. K3 hit no such flip in this test's 16 steps, K5 did, because the values
-differ. It is the batch-shape noise every bf16 path has. The kernel's real rows are also
-bit-identical with and without padding rows and at block-table widths 63 and 128. In greedy generation over 24 prompts, 23 match the eager engine exactly and the
+the padding, zeros or random values. The norm's only operation across a row is its mean, so
+presumably that reduction sums in a different order for a different row count (inferred, not
+measured on its own), and now and then the result rounds differently to bf16; the K/V written
+that step carries it forward. K3 saw no such flip in these 16 steps, presumably because its
+slightly different values never landed on a rounding boundary. Separately, in one call on
+synthetic data, the kernel's output for real rows is bit-identical with and without padding rows
+and at block-table widths 63 and 128 ([tests](bench/results/bench_tests_20261225T061425Z.json)). In greedy generation over 24 prompts, 23 match the eager engine exactly and the
 one divergence is a bf16 tie ([tests](bench/results/bench_tests_20261218T054417Z.json)).
 
 End to end the gain is 1.5×, not the 2× of the decode step, because prefill is untouched:
