@@ -1,0 +1,31 @@
+{
+ "name": "bench_k5_seeded_bugs",
+ "written_utc": "20261225T060740Z",
+ "git": {
+  "sha": "fd6827ac241f3a1a1b386193b06113861825b23d",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "runs": {
+  "none (clean)": {
+   "pytest_exit": 0,
+   "summary": "7 passed, 8 deselected in 11.51s"
+  },
+  "reads KV head 0 for every group": {
+   "pytest_exit": 1,
+   "summary": "6 failed, 1 passed, 8 deselected in 9.07s"
+  },
+  "drops the softmax rescale of acc": {
+   "pytest_exit": 1,
+   "summary": "6 failed, 1 passed, 8 deselected in 9.28s"
+  },
+  "every token of a tile reads the tile's first block": {
+   "pytest_exit": 1,
+   "summary": "7 failed, 8 deselected in 6.57s"
+  },
+  "attends one token past the end": {
+   "pytest_exit": 1,
+   "summary": "6 failed, 1 passed, 8 deselected in 9.15s"
+  }
+ }
+}

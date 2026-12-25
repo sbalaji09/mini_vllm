@@ -1,0 +1,162 @@
+{
+ "name": "bench_k5_seeded_bugs",
+ "written_utc": "20261225T062830Z",
+ "git": {
+  "sha": "436955fd10952cf3b0d8569e47248fad675e7683",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "runs": {
+  "none (clean)": {
+   "pytest_exit": 0,
+   "summary": "8 passed, 9 deselected in 12.30s",
+   "failed": []
+  },
+  "reads KV head 0 for every group": {
+   "pytest_exit": 1,
+   "summary": "6 failed, 2 passed, 9 deselected in 9.70s",
+   "failed": [
+    [
+     "test_k5_gqa_fp32[1]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_gqa_fp32[2]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_gqa_fp32[4]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[1]",
+     "AssertionError: max_abs"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[2]",
+     "AssertionError: max_abs"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[4]",
+     "AssertionError: max_abs"
+    ]
+   ]
+  },
+  "drops the softmax rescale of acc": {
+   "pytest_exit": 1,
+   "summary": "6 failed, 2 passed, 9 deselected in 9.63s",
+   "failed": [
+    [
+     "test_k5_gqa_fp32[1]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_gqa_fp32[2]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_gqa_fp32[4]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[1]",
+     "AssertionError: max_abs"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[2]",
+     "AssertionError: max_abs"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[4]",
+     "AssertionError: max_abs"
+    ]
+   ]
+  },
+  "every token of a tile reads the tile's first block": {
+   "pytest_exit": 1,
+   "summary": "4 failed, 4 passed, 9 deselected in 9.39s",
+   "failed": [
+    [
+     "test_k5_gqa_fp32[2]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_gqa_fp32[4]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[2]",
+     "AssertionError: max_abs"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[4]",
+     "AssertionError: max_abs"
+    ]
+   ]
+  },
+  "every row reads the last row's length": {
+   "pytest_exit": 1,
+   "summary": "7 failed, 1 passed, 9 deselected in 9.87s",
+   "failed": [
+    [
+     "test_k5_gqa_fp32[1]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_gqa_fp32[2]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_gqa_fp32[4]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[1]",
+     "AssertionError: max_abs"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[2]",
+     "AssertionError: max_abs"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[4]",
+     "AssertionError: max_abs"
+    ],
+    [
+     "test_real_rows_ignore_table_width_and_padding_rows[k5]",
+     "AssertionError: a real row's output depends on padding rows"
+    ]
+   ]
+  },
+  "attends one token past the end": {
+   "pytest_exit": 1,
+   "summary": "6 failed, 2 passed, 9 deselected in 9.44s",
+   "failed": [
+    [
+     "test_k5_gqa_fp32[1]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_gqa_fp32[2]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_gqa_fp32[4]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[1]",
+     "AssertionError: max_abs"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[2]",
+     "AssertionError: max_abs"
+    ],
+    [
+     "test_k5_bf16_vs_fp32_reference[4]",
+     "AssertionError: max_abs"
+    ]
+   ]
+  }
+ }
+}

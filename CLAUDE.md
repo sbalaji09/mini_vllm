@@ -105,7 +105,7 @@ Flat modules at the repo root (no package, no HTTP API yet):
   kv_cache.py            # BlockAllocator, BlockTable, PagedKVCache (16-token blocks)
   paged_engine.py        # continuous batching through the paged cache (gather + HF forward)
   paged_attention.py     # Triton kernels K0-K3 (softmax -> flash-decode -> paged -> batched+GQA)
-  paged_kernel_engine.py # continuous batching with decode attention through the K3 kernel
+  paged_kernel_engine.py # continuous batching with decode attention through a Triton kernel (K5 default, K3)
   bench/                 # harness (ab_benchmark.py), Modal runner (modal_run.py), profiler,
                          # microbench, prompt sets, report.py, results/ (raw JSON per run)
   tests/                 # pytest: CPU tests locally, GPU tests via `modal run bench/modal_run.py --job tests`
@@ -138,6 +138,14 @@ Flat modules at the repo root (no package, no HTTP API yet):
   of vLLM at both. Each eager prefill forward has a ~50 ms host floor, now most of prefill.
   `SERIAL_EAGER` is the old configuration (padded, serial), which the benchmark variants and
   older GPU tests start from.
+- Decode attention runs through K5 by default (`gqa_attention=True`): one Triton program per
+  (sequence, KV head) loads each K/V tile once for its 6 query heads and scores them with
+  tensor-core dots (bf16 probabilities, as FlashAttention; error equals bf16 SDPA's). +9.6%
+  (B=32) / +15.6% (B=128) tok/s over K3 in the same round; the engine is at 75% / 79% of vLLM.
+  K3 (`gqa_attention=False`, in SERIAL_EAGER) stays for comparison. torch.compile was measured
+  out: the elementwise kernels it would fuse are 8-11% of the graphed step.
+  Batch row count changes bf16 results (an RMSNorm differs for 6 vs 8 rows, presumably its mean), so a
+  padded CUDA-graph bucket can differ from eager by a logit ulp; that is not the attention kernel.
 - Batch size: the kernel engine scales to 2,018 tok/s at B=128 (1.88x its B=32 rate);
   scheduler.py gets slower as B grows. At B=128 prefill is half the run again.
 - Headline (bench_p99, B=32, Poisson, same kernel engine; `paged_kernel_static` = admit only into

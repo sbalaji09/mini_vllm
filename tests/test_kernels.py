@@ -161,6 +161,95 @@ def test_k3_bf16_tolerance_catches_a_wrong_block(measure):
     assert rel > BF16_MAX_ELEMENTWISE_REL
 
 
+# K5: K3's contract, one program per (sequence, KV head). Same inputs as K3; tiles of 1, 2 and 4
+# blocks (16, 32, 64 tokens) put BF16_SEQ_LENS on both sides of tile edges.
+TILES = [1, 2, 4]
+
+
+@pytest.mark.parametrize("tile_blocks", TILES)
+def test_k5_gqa_fp32(tile_blocks, measure):
+    from paged_attention import _build_batch, gather_attend, paged_decode_gqa
+    torch.manual_seed(0)
+    R, hq, hkv, d, max_len = 8, 12, 2, 128, 300
+    scale = d ** -0.5
+    k_pool, v_pool, bt, seq_lens = _build_batch(R, hkv, d, max_len=max_len)
+    q = torch.randn(R, hq, d, device="cuda")
+    ref = gather_attend(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len)
+    got = paged_decode_gqa(q, k_pool, v_pool, bt, seq_lens, hkv, scale, tile_blocks=tile_blocks)
+    measure.update(_err(got, ref), dtype="float32", atol=1e-3)
+    assert torch.allclose(got, ref, atol=1e-3)
+
+
+# K5 in bf16 rounds p to bf16 before P @ V (tensor-core dots), so K3's one-ulp elementwise bound,
+# set for a kernel that keeps every product in fp32, does not apply. Its reference is PyTorch's
+# own bf16 SDPA on the same inputs: bench_tests_20261224T064438Z.json measured max abs 0.00826 vs
+# SDPA's 0.00826, mean abs 2.80e-4 vs 2.82e-4, max elementwise rel 1.31 (where outputs sit near
+# 0). Each must stay within K3's BF16_VS_SDPA_FACTOR of SDPA's; a wrong block is off by O(1).
+@pytest.mark.parametrize("tile_blocks", TILES)
+def test_k5_bf16_vs_fp32_reference(tile_blocks, measure):
+    from paged_attention import gather_attend, paged_decode_batched, paged_decode_gqa
+    q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len = _bf16_case()
+    ref = gather_attend(q.float(), k_pool.float(), v_pool.float(), bt, seq_lens, hkv, scale, max_len)
+    got = paged_decode_gqa(q, k_pool, v_pool, bt, seq_lens, hkv, scale, tile_blocks=tile_blocks)
+    k3 = paged_decode_batched(q, k_pool, v_pool, bt, seq_lens, hkv, scale)
+    sdpa = _sdpa_bf16(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len)
+    kernel_err, sdpa_err = _err(got, ref), _err(sdpa, ref)
+    rel = lambda x: ((x.float() - ref).abs() / ref.abs().clamp_min(1e-3)).max().item()
+    measure.update(kernel=kernel_err, sdpa_bf16=sdpa_err, kernel_max_elementwise_rel=rel(got),
+                   sdpa_max_elementwise_rel=rel(sdpa), vs_k3=_err(got, k3), output_dtype=str(got.dtype))
+    assert got.dtype == torch.bfloat16
+    assert torch.isfinite(got.float()).all()
+    for key in ("max_abs", "mean_abs"):
+        assert kernel_err[key] <= BF16_VS_SDPA_FACTOR * sdpa_err[key], key
+    assert rel(got) <= BF16_VS_SDPA_FACTOR * rel(sdpa)
+
+
+@pytest.mark.parametrize("kernel", ["k3", "k5"])
+def test_real_rows_ignore_table_width_and_padding_rows(kernel, measure):
+    """What the CUDA graphs rely on: a padded batch (wider block table, extra rows reading only a
+    scratch block) must leave the real rows' outputs alone. Same 6 rows three ways: (a) the eager
+    layout, block table as wide as the longest row; (b) the table widened to the graphs' 128
+    columns; (c) b plus 2 padding rows of length 1 on a scratch block. a == b == c bit for bit, or
+    a row's output depends on something outside it. b != a alone would mean a different compiled
+    specialization for the stride (fp32 ordering), not cross-row leakage."""
+    from paged_attention import paged_decode_batched, paged_decode_gqa
+    attn = {"k3": paged_decode_batched, "k5": paged_decode_gqa}[kernel]
+    q, k_pool, v_pool, bt, seq_lens, hkv, scale, _ = _bf16_case()
+    rows = [BF16_SEQ_LENS.index(n) for n in (17, 64, 100, 255, 257, 1000)]
+    q6, sl6 = q[rows], seq_lens[rows]
+    width = int((sl6.max() + 15) // 16)
+    bt6 = bt[rows, :width].contiguous()
+    wide = torch.zeros(6, 128, dtype=torch.int32, device="cuda")
+    wide[:, :width] = bt6
+    used = {int(b) for r, n in enumerate(BF16_SEQ_LENS) for b in bt[r, :(n + 15) // 16]}
+    scratch = min(set(range(k_pool.shape[0])) - used)   # _bf16_case leaves 32 blocks unused
+    pad_bt = torch.cat([wide, torch.full((2, 128), scratch, dtype=torch.int32, device="cuda")])
+    pad_q = torch.cat([q6, torch.randn(2, *q6.shape[1:], device="cuda").to(q6.dtype)])
+    pad_sl = torch.cat([sl6, torch.ones(2, dtype=torch.int32, device="cuda")])
+    a = attn(q6, k_pool, v_pool, bt6, sl6, hkv, scale)
+    b = attn(q6, k_pool, v_pool, wide, sl6, hkv, scale)
+    c = attn(pad_q, k_pool, v_pool, pad_bt, pad_sl, hkv, scale)[:6]
+    measure.update(eager_width=width, a_eq_b=bool(torch.equal(a, b)), b_eq_c=bool(torch.equal(b, c)),
+                   max_abs_a_b=(a.float() - b.float()).abs().max().item(),
+                   max_abs_b_c=(b.float() - c.float()).abs().max().item())
+    assert torch.equal(b, c), "a real row's output depends on padding rows"
+    assert torch.equal(a, b), "a real row's output depends on the block table's width"
+
+
+def test_k5_bf16_tolerance_catches_a_wrong_block(measure):
+    """K3's negative control, through K5 and K5's bound."""
+    from paged_attention import gather_attend, paged_decode_gqa
+    q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len = _bf16_case()
+    ref = gather_attend(q.float(), k_pool.float(), v_pool.float(), bt, seq_lens, hkv, scale, max_len)
+    sdpa_err = _err(_sdpa_bf16(q, k_pool, v_pool, bt, seq_lens, hkv, scale, max_len), ref)
+    bad = bt.clone()
+    r = BF16_SEQ_LENS.index(100)
+    bad[r, 0] = bt[r + 1, 0]
+    err = _err(paged_decode_gqa(q, k_pool, v_pool, bad, seq_lens, hkv, scale), ref)
+    measure.update(max_abs_with_wrong_block=err["max_abs"], sdpa_max_abs=sdpa_err["max_abs"])
+    assert err["max_abs"] > BF16_VS_SDPA_FACTOR * sdpa_err["max_abs"]
+
+
 # K4: argmax + logprob per row. Against fp32 log_softmax over bf16 logits (151,936 columns, std
 # 4) the max |logprob error| measured 4.8e-7 (bench_sampler_microbench_20261222T185143Z.json)
 # and 5.7e-7 on this test's rows (bench_tests_20261222T080836Z.json): a few fp32 ulps from

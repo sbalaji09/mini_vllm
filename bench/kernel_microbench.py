@@ -70,4 +70,44 @@ def run():
         }
     return {"config": {"R": R, "n_q_heads": hq, "n_kv_heads": hkv, "head_dim": d,
                        "max_len": max_len, "seq_len_seed": 1, "block_size": 16},
-            "results": results}
+            "results": results, "k3_vs_k5": k3_vs_k5()}
+
+
+def _decode_batch(R, lens, hkv=2, d=128, blk=16, seed=0):
+    """bf16 pool with each row's blocks shuffled across it, as the engine's pool is after a run."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    nb = [math.ceil(n / blk) for n in lens]
+    num_blocks = sum(nb) + 8
+    perm = torch.randperm(num_blocks, device="cuda", generator=g).to(torch.int32)
+    bt = torch.zeros(R, max(nb), dtype=torch.int32, device="cuda")
+    cur = 0
+    for r, n in enumerate(nb):
+        bt[r, :n] = perm[cur:cur + n]
+        cur += n
+    k_pool = torch.randn(num_blocks, hkv, blk, d, device="cuda", generator=g).bfloat16()
+    v_pool = torch.randn(num_blocks, hkv, blk, d, device="cuda", generator=g).bfloat16()
+    q = torch.randn(R, 12, d, device="cuda", generator=g).bfloat16()
+    return q, k_pool, v_pool, bt, seq_lens
+
+
+def k3_vs_k5():
+    """K3 and K5 at the engine's decode shapes, bf16. "profile" lengths are uniform in 100-200
+    tokens, around the mean context of the graphed-step profile (143 at B=32, 157 at B=128).
+    Each case also reports the K/V bytes it must read and the time that takes at the L4's
+    300 GB/s, the floor any kernel is measured against."""
+    from paged_attention import paged_decode_batched, paged_decode_gqa
+    out = {}
+    for R in (32, 128):
+        g = torch.Generator().manual_seed(R)
+        for label, lens in (("profile", torch.randint(100, 201, (R,), generator=g).tolist()),
+                            ("512", [512] * R), ("2048", [2048] * R)):
+            q, kp, vp, bt, sl = _decode_batch(R, lens)
+            kv_bytes = sum(lens) * 2 * 2 * 128 * 2   # K and V, 2 KV heads, head_dim 128, bf16
+            case = {"kv_mb_per_layer": round(kv_bytes / 1e6, 3),
+                    "floor_ms_per_layer_at_300GBps": round(kv_bytes / 300e9 * 1e3, 4),
+                    "k3": _time_ms(lambda: paged_decode_batched(q, kp, vp, bt, sl, 2, 128 ** -0.5))}
+            for t in (1, 2, 4, 8):
+                case[f"k5_tile{t}"] = _time_ms(lambda t=t: paged_decode_gqa(q, kp, vp, bt, sl, 2, 128 ** -0.5, tile_blocks=t))
+            out[f"R{R}_{label}"] = case
+    return out

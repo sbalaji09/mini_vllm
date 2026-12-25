@@ -2,8 +2,9 @@
 Phase 4 TIER 2 (Route 2) — generate through the Triton PagedAttention kernel.
 
 We OWN the decode forward: reuse the model's submodules (projections, RoPE, norms,
-MLP) but replace attention with paged_decode_batched (the K3 kernel) reading our
-PagedKVCache pool. Prefill stays model(...) + scatter (Phase 2B).
+MLP) but replace attention with a Triton paged kernel reading our PagedKVCache pool: K5
+(paged_decode_gqa, the default) or K3 (paged_decode_batched). decode_logits and DecodeGraphs
+take the kernel as attn; None means K3. Prefill stays model(...) + scatter (Phase 2B).
 
 Verify (T2a here): a single custom decode step must match the model's own decode
 logits. Run on Modal: modal run bench/modal_tier2.py
@@ -56,9 +57,9 @@ def _argmax_logprob_torch(logits):
 
 
 if DEVICE == "cuda":
-    from paged_attention import argmax_logprob, paged_decode_batched  # noqa: E402
+    from paged_attention import argmax_logprob, paged_decode_batched, paged_decode_gqa  # noqa: E402
 else:
-    paged_decode_batched = _paged_decode_torch
+    paged_decode_batched = paged_decode_gqa = _paged_decode_torch
 
 
 def _block_tables_tensor(tables):
@@ -71,17 +72,20 @@ def _block_tables_tensor(tables):
 
 
 @torch.no_grad()
-def decode_logits(kv: PagedKVCache, last_tokens, tables):
+def decode_logits(kv: PagedKVCache, last_tokens, tables, attn=None):
     # last_tokens: [R, 1]. tables: R BlockTables, EACH ALREADY extended with the
     # new token's slot (t.length includes the token we're generating; its block is
     # allocated, so t.physical(t.length-1) is valid).
     seq_lens = torch.tensor([t.length for t in tables], dtype=torch.int32, device=DEVICE)
-    return _decode_forward(kv, last_tokens, seq_lens, _block_tables_tensor(tables))
+    return _decode_forward(kv, last_tokens, seq_lens, _block_tables_tensor(tables), attn)
 
 
 @torch.no_grad()
-def _decode_forward(kv: PagedKVCache, last_tokens, seq_lens, bt):
+def _decode_forward(kv: PagedKVCache, last_tokens, seq_lens, bt, attn=None):
     # Device tensors in, logits out, no host syncs: this is the body the CUDA graphs capture.
+    # attn: the paged attention kernel; None is K3, looked up at call time so a profiler can
+    # rebind the module global.
+    attn = attn or paged_decode_batched
     R = last_tokens.shape[0]
     positions = (seq_lens.long() - 1)[:, None]                                  # [R,1]
     # where each row's new K/V goes: one index pair per row, reused by every layer
@@ -102,11 +106,9 @@ def _decode_forward(kv: PagedKVCache, last_tokens, seq_lens, bt):
         kv.k_pool[i][blk, :, off, :] = k[:, :, 0, :]   # [R, H_kv, D] into R slots
         kv.v_pool[i][blk, :, off, :] = v[:, :, 0, :]
 
-        attn = paged_decode_batched(q[:, :, 0, :].contiguous(),
-                                    kv.k_pool[i], kv.v_pool[i], bt, seq_lens, N_KV, SCALE)
-        attn = attn.reshape(R, 1, -1).to(h.dtype)
-        attn = layer.self_attn.o_proj(attn)
-        h = residual + attn
+        o = attn(q[:, :, 0, :].contiguous(), kv.k_pool[i], kv.v_pool[i], bt, seq_lens, N_KV, SCALE)
+        o = layer.self_attn.o_proj(o.reshape(R, 1, -1).to(h.dtype))
+        h = residual + o
         h = h + layer.mlp(layer.post_attention_layernorm(h))
 
     h = final_norm(h)
@@ -122,7 +124,7 @@ class DecodeGraphs:
     read and write only a reserved scratch block, so padding never touches real K/V.
     """
 
-    def __init__(self, kv: PagedKVCache, max_batch: int, max_seq_len: int):
+    def __init__(self, kv: PagedKVCache, max_batch: int, max_seq_len: int, attn=None):
         self.kv = kv
         self.max_blocks = -(-max_seq_len // BLOCK_SIZE)
         self.scratch = kv.allocator.allocate()
@@ -138,11 +140,11 @@ class DecodeGraphs:
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
                 for _ in range(3):
-                    _decode_forward(kv, tokens, seq_lens, bt)
+                    _decode_forward(kv, tokens, seq_lens, bt, attn)
             torch.cuda.current_stream().wait_stream(side)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
-                out = _decode_forward(kv, tokens, seq_lens, bt)
+                out = _decode_forward(kv, tokens, seq_lens, bt, attn)
             self.graphs[R] = (graph, tokens, seq_lens, bt, out)
 
     def fits(self, tables) -> bool:
@@ -303,28 +305,33 @@ class Req:
 
 # The configuration every result before batched prefill was measured with: eager decode,
 # one prefill forward per request, admit as soon as a slot frees.
-SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1, packed_prefill=False)
+SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1, packed_prefill=False,
+                    gqa_attention=False)
 
 
 class PagedKernelEngine:
     def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=DEVICE == "cuda",
-                 max_seq_len=2048, prefill_batch_tokens=2048, min_admit=4, packed_prefill=True):
+                 max_seq_len=2048, prefill_batch_tokens=2048, min_admit=4, packed_prefill=True,
+                 gqa_attention=True):
         """Defaults are the fastest measured configuration; SERIAL_EAGER gives the old one.
         prefill_batch_tokens: token budget for one batched prefill forward (padding included
         unless packed); None prefills each request alone. min_admit: while rows are running, wait until this many
         slots are free (or the queue is shorter) before admitting, so admissions share a
         prefill forward instead of paying one each. 1 admits as soon as any slot frees.
         packed_prefill: a batched prefill forward runs its prompts as one unpadded sequence
-        with a block-diagonal causal mask; prefill_batch_tokens then counts real tokens."""
+        with a block-diagonal causal mask; prefill_batch_tokens then counts real tokens.
+        gqa_attention: decode attention through K5 (one program per sequence and KV head)
+        instead of K3 (one per query head)."""
         self.max_batch_size = max_batch_size
         self.prefill_batch_tokens = prefill_batch_tokens
         self.min_admit = min_admit
         self.packed_prefill = packed_prefill
         # one (tokens run, padding included; real prompt tokens; seconds) per prefill forward
         self.prefill_log = []
+        self.attn = paged_decode_gqa if gqa_attention else None
         self.kv = _new_pool(num_blocks)
         # The graphs reserve one scratch block from the pool for padding rows.
-        self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len) if cuda_graphs else None
+        self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len, self.attn) if cuda_graphs else None
         self.waiting, self.running, self.completed = [], [], []
         self._ids = itertools.count()
 
@@ -478,7 +485,7 @@ class PagedKernelEngine:
         if self.graphs is not None and self.graphs.fits(tables):
             logits = self.graphs(last, tables)
         else:
-            logits = decode_logits(self.kv, last, tables)
+            logits = decode_logits(self.kv, last, tables, self.attn)
         # logits may be the graph's static output: sample() consumes it before the next replay
         nxt, lp = sample(logits, live)
         for i, (r, tid, lpi) in enumerate(zip(live, nxt.tolist(), lp.tolist())):

@@ -299,6 +299,89 @@ def paged_decode_batched(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, 
     return o
 
 
+# K5: the K3 contract, one program per (sequence, KV head) instead of per (sequence, query
+# head). Under GQA the 6 query heads of a group read the same K/V; K3 loads each block once per
+# query head, K5 once per group, and scores the whole group against TILE_BLOCKS blocks at a time
+# with tl.dot. bf16 pools feed the tensor cores with fp32 accumulation and round p to bf16
+# before P @ V, as FlashAttention does: as accurate as PyTorch's bf16 SDPA, and 1.5-3.7x faster
+# at 2-block tiles than upcasting to fp32 (bench_microbench_20261224T064303Z.json, measured
+# while both paths were selectable). fp32 pools keep fp32 math (IEEE dots), where the GPU tests
+# prove the indexing exact. head_dim must be a power of 2 (K3 pads it; Qwen's is 128).
+@triton.jit
+def paged_decode_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, seqlen_ptr, scale,
+                            stride_qr, stride_qh, stride_qd,
+                            stride_or, stride_oh, stride_od,
+                            stride_btr,
+                            stride_blk, stride_h, stride_t, stride_d,
+                            GROUP: tl.constexpr, BLOCK_G: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+                            TILE_BLOCKS: tl.constexpr, HEAD_DIM: tl.constexpr, FP32_DOT: tl.constexpr):
+    pid_r = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    offs_g = tl.arange(0, BLOCK_G)
+    mask_g = offs_g < GROUP
+    heads = kv_head * GROUP + offs_g
+    offs_d = tl.arange(0, HEAD_DIM)
+    q = tl.load(q_ptr + pid_r * stride_qr + heads[:, None] * stride_qh + offs_d[None, :] * stride_qd,
+                mask=mask_g[:, None], other=0.0)                           # [BLOCK_G, D]
+    if FP32_DOT:
+        q = q.to(tl.float32)
+    seq_len = tl.load(seqlen_ptr + pid_r)
+    bt_row = bt_ptr + pid_r * stride_btr
+    TILE: tl.constexpr = TILE_BLOCKS * BLOCK_SIZE
+    offs_t = tl.arange(0, TILE)
+
+    m = tl.full([BLOCK_G], -float("inf"), tl.float32)
+    l = tl.zeros([BLOCK_G], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
+    for start in range(0, seq_len, TILE):
+        tok = start + offs_t
+        mask_t = tok < seq_len
+        phys = tl.load(bt_row + tok // BLOCK_SIZE, mask=mask_t, other=0)
+        rows = phys[:, None] * stride_blk + kv_head * stride_h + (tok % BLOCK_SIZE)[:, None] * stride_t \
+            + offs_d[None, :] * stride_d
+        k = tl.load(k_pool_ptr + rows, mask=mask_t[:, None], other=0.0)   # [TILE, D]
+        v = tl.load(v_pool_ptr + rows, mask=mask_t[:, None], other=0.0)
+        if FP32_DOT:
+            scores = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee") * scale   # [BLOCK_G, TILE]
+        else:
+            scores = tl.dot(q, tl.trans(k)) * scale
+        scores = tl.where(mask_t[None, :], scores, -float("inf"))
+        m_new = tl.maximum(m, tl.max(scores, axis=1))
+        p = tl.exp(scores - m_new[:, None])
+        corr = tl.exp(m - m_new)
+        l = l * corr + tl.sum(p, axis=1)
+        if FP32_DOT:
+            acc = acc * corr[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee")
+        else:
+            acc = acc * corr[:, None] + tl.dot(p.to(v.dtype), v)
+        m = m_new
+
+    o = acc / l[:, None]
+    tl.store(o_ptr + pid_r * stride_or + heads[:, None] * stride_oh + offs_d[None, :] * stride_od, o,
+             mask=mask_g[:, None])
+
+
+def paged_decode_gqa(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scale, tile_blocks=2):
+    """Same contract as paged_decode_batched. tile_blocks: KV blocks scored per iteration; bf16 runs
+    the same from 1 to 8, fp32 tiles of 8 do not fit in shared memory."""
+    R, n_q_heads, head_dim = q.shape
+    group = n_q_heads // n_kv_heads
+    o = torch.empty_like(q)
+    paged_decode_gqa_kernel[(R, n_kv_heads)](
+        q, k_pool, v_pool, o, block_tables, seq_lens, scale,
+        q.stride(0), q.stride(1), q.stride(2),
+        o.stride(0), o.stride(1), o.stride(2),
+        block_tables.stride(0),
+        k_pool.stride(0), k_pool.stride(1), k_pool.stride(2), k_pool.stride(3),
+        GROUP=group, BLOCK_G=max(16, triton.next_power_of_2(group)), BLOCK_SIZE=k_pool.shape[2],
+        TILE_BLOCKS=tile_blocks, HEAD_DIM=head_dim, FP32_DOT=q.dtype == torch.float32,
+        # the K/V loads are a data-dependent gather, so software pipelining buys nothing and
+        # multiplies shared memory (the fp32 path at 8 blocks per tile needs 107 KB with it)
+        num_stages=1,
+    )
+    return o
+
+
 # K4: per row of logits, the argmax and its log-softmax value, in one pass over the row. The
 # sampler needs both every step for every greedy row; doing it in torch materializes an fp32 copy
 # of [rows, vocab] and a log_softmax of it. Here each program streams one row in BLOCK-wide
