@@ -38,12 +38,22 @@ def seeded():
         open(path, "w").write(src)
         p = subprocess.run(["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_kernels.py", "-k", "k5"],
                            cwd="/root/mini_vllm", capture_output=True, text=True)
-        out[name] = p.stdout.strip().splitlines()[-1]
+        out[name] = {"pytest_exit": p.returncode, "summary": p.stdout.strip().splitlines()[-1]}
     open(path, "w").write(clean)
     return out
 
 
 @app.local_entrypoint()
 def seeds_main():
-    for k, v in seeded.remote().items():
-        print(f"{k:55s} {v}")
+    import sys
+    sys.path.insert(0, os.path.join(ROOT, "bench"))
+    from results_io import write_result
+    out = seeded.remote()
+    for k, v in out.items():
+        print(f"{k:55s} {v['summary']}")
+    path = write_result("bench_k5_seeded_bugs", {"runs": out})
+    print(f"wrote {path}")
+    # pytest exits 0 only when every selected test passed
+    assert out["none (clean)"]["pytest_exit"] == 0, "the clean kernel fails its own tests"
+    survived = [k for k, v in out.items() if k != "none (clean)" and v["pytest_exit"] == 0]
+    assert not survived, f"seeded bugs the tests did not catch: {survived}"

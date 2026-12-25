@@ -110,8 +110,8 @@ def test_packed_prefill_matches_single_prompt_prefill(measure):
 
 
 @pytest.mark.parametrize("kw", [{"prefill_batch_tokens": None, "min_admit": 1}, {},
-                                {"prefill_batch_tokens": 8192, "packed_prefill": False}, {"gqa_attention": True}],
-                         ids=["serial", "default_packed", "padded", "gqa_attention"])
+                                {"prefill_batch_tokens": 8192, "packed_prefill": False}],
+                         ids=["serial", "default_packed", "padded"])
 @pytest.mark.parametrize("batch", [1, 4])
 def test_kernel_engine_matches_generate(reference, batch, kw):
     """paged_kernel_engine on CPU runs decode attention through _paged_decode_torch (Triton has

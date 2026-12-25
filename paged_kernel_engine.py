@@ -2,8 +2,9 @@
 Phase 4 TIER 2 (Route 2) — generate through the Triton PagedAttention kernel.
 
 We OWN the decode forward: reuse the model's submodules (projections, RoPE, norms,
-MLP) but replace attention with paged_decode_batched (the K3 kernel) reading our
-PagedKVCache pool. Prefill stays model(...) + scatter (Phase 2B).
+MLP) but replace attention with a Triton paged kernel reading our PagedKVCache pool: K5
+(paged_decode_gqa, the default) or K3 (paged_decode_batched). decode_logits and DecodeGraphs
+take the kernel as attn; None means K3. Prefill stays model(...) + scatter (Phase 2B).
 
 Verify (T2a here): a single custom decode step must match the model's own decode
 logits. Run on Modal: modal run bench/modal_tier2.py

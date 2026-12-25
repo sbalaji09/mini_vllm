@@ -303,9 +303,10 @@ def paged_decode_batched(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, 
 # head). Under GQA the 6 query heads of a group read the same K/V; K3 loads each block once per
 # query head, K5 once per group, and scores the whole group against TILE_BLOCKS blocks at a time
 # with tl.dot. bf16 pools feed the tensor cores with fp32 accumulation and round p to bf16
-# before P @ V, as FlashAttention does: as accurate as PyTorch's bf16 SDPA, and 1.6-1.9x faster
-# than upcasting to fp32 (bench_microbench_20261224T064303Z.json). fp32 pools keep fp32 math
-# (IEEE dots), where the GPU tests prove the indexing exact.
+# before P @ V, as FlashAttention does: as accurate as PyTorch's bf16 SDPA, and 1.5-3.7x faster
+# at 2-block tiles than upcasting to fp32 (bench_microbench_20261224T064303Z.json, measured
+# while both paths were selectable). fp32 pools keep fp32 math (IEEE dots), where the GPU tests
+# prove the indexing exact. head_dim must be a power of 2 (K3 pads it; Qwen's is 128).
 @triton.jit
 def paged_decode_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, seqlen_ptr, scale,
                             stride_qr, stride_qh, stride_qd,

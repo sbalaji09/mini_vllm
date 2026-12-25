@@ -105,7 +105,7 @@ Flat modules at the repo root (no package, no HTTP API yet):
   kv_cache.py            # BlockAllocator, BlockTable, PagedKVCache (16-token blocks)
   paged_engine.py        # continuous batching through the paged cache (gather + HF forward)
   paged_attention.py     # Triton kernels K0-K3 (softmax -> flash-decode -> paged -> batched+GQA)
-  paged_kernel_engine.py # continuous batching with decode attention through the K3 kernel
+  paged_kernel_engine.py # continuous batching with decode attention through a Triton kernel (K5 default, K3)
   bench/                 # harness (ab_benchmark.py), Modal runner (modal_run.py), profiler,
                          # microbench, prompt sets, report.py, results/ (raw JSON per run)
   tests/                 # pytest: CPU tests locally, GPU tests via `modal run bench/modal_run.py --job tests`
