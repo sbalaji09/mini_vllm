@@ -396,8 +396,8 @@ on a paired test. Lenient accuracy went 0.742, 0.746, 0.758 at steps 40, 50, 60:
 eval's noise (about 2 points), on one seed, so 60 steps neither show a plateau nor rule one out.
 
 **Throughput of the engine as RL used it** (K3 and left-padded prefill, before packed prefill and
-K5; `rl_rollout` still measures that configuration). The throughput rows of the first table that
-predate this section were measured greedy, before sampling existed. Sampling 64 GSM8K prompts × 8 at T=1 and B=128 runs at 2,900.3 tok/s,
+K5; `rl_rollout` still measures that configuration). The other throughput numbers in this
+README are greedy. Sampling 64 GSM8K prompts × 8 at T=1 and B=128 runs at 2,900.3 tok/s,
 against 3,472.9 for the same groups decoded greedily in the same file ([rollout](bench/results/bench_rl_rollout_20261220T210309Z.json)). Both
 runs take 1,020 decode steps; a sampled step costs 36.1 ms against 31.6 ms (mean of 3 reps).
 That 4.5 ms is what a

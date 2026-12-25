@@ -44,8 +44,10 @@ def seeded():
                             "tests/test_kernels.py", "-k", "k5"], cwd="/root/mini_vllm", capture_output=True, text=True)
         # each failure's test name and the first line of its message, from the JUnit report (the
         # terminal summary truncates messages)
+        # <error> is a setup or teardown exception, which proves no more than a raise in the test
         failed = [(case.get("name"), f.get("message", "").splitlines()[0] if f.get("message") else "")
-                  for case in ET.parse("/tmp/k5.xml").iter("testcase") for f in case.findall("failure")]
+                  for case in ET.parse("/tmp/k5.xml").iter("testcase")
+                  for tag in ("failure", "error") for f in case.findall(tag)]
         out[name] = {"pytest_exit": p.returncode, "summary": p.stdout.strip().splitlines()[-1], "failed": failed}
     open(path, "w").write(clean)
     return out
@@ -64,7 +66,7 @@ def seeds_main():
     # pytest exits 0 when every selected test passed and 1 when some failed; anything else (2 for
     # an import error, 5 for no tests selected) means no assertion ran
     assert out["none (clean)"]["pytest_exit"] == 0, "the clean kernel fails its own tests"
-    survived = [k for k, v in out.items() if k != "none (clean)" and v["pytest_exit"] != 1]
+    survived = [k for k, v in out.items() if k != "none (clean)" and (v["pytest_exit"] != 1 or not v["failed"])]
     assert not survived, f"seeded bugs the tests did not catch: {survived}"
     # a mutation that doesn't compile fails every test by exception: that proves nothing, so every
     # failure must be an assertion
