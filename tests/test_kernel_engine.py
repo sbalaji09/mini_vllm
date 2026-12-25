@@ -240,8 +240,9 @@ def test_cuda_graph_logits_vs_eager(rows, kernel, measure):
 
 
 # bench/results/bench_tests_20261218T054115Z.json measured 0.0 (bit-identical) for 6 rows padded
-# to 8. That isn't guaranteed: cuBLAS may pick a different GEMM kernel at another row count or
-# GPU. A padded batch may differ from eager by no more than the kernel engine's own measured
+# to 8 on K3. That isn't guaranteed: cuBLAS may pick a different GEMM kernel at another row count or
+# GPU, and on K5 bench_tests_20261225T061425Z.json measured 0.125 (cause not found; K5's real rows
+# are bit-identical with and without padding rows, test_real_rows_ignore_table_width_and_padding_rows). A padded batch may differ from eager by no more than the kernel engine's own measured
 # max logit error against HF bf16 (0.875), i.e. padding must cost no more than bf16 already does.
 GRAPH_PADDED_MAX_ABS = 0.875
 
