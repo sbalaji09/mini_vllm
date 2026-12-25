@@ -32,6 +32,7 @@ MUTATIONS = {
 @app.function(gpu="L4", image=image, timeout=1800, retries=0)
 def seeded():
     import subprocess
+    import xml.etree.ElementTree as ET
     path = "/root/mini_vllm/paged_attention.py"
     clean = open(path).read()
     out = {}
@@ -39,9 +40,12 @@ def seeded():
         src = clean if not old else clean.replace(old, new)
         assert not old or src != clean, name
         open(path, "w").write(src)
-        p = subprocess.run(["python", "-m", "pytest", "-q", "-rf", "-p", "no:cacheprovider", "tests/test_kernels.py", "-k", "k5"],
-                           cwd="/root/mini_vllm", capture_output=True, text=True)
-        failed = [line for line in p.stdout.splitlines() if line.startswith("FAILED ")]
+        p = subprocess.run(["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml=/tmp/k5.xml",
+                            "tests/test_kernels.py", "-k", "k5"], cwd="/root/mini_vllm", capture_output=True, text=True)
+        # each failure's test name and the first line of its message, from the JUnit report (the
+        # terminal summary truncates messages)
+        failed = [(case.get("name"), f.get("message", "").splitlines()[0] if f.get("message") else "")
+                  for case in ET.parse("/tmp/k5.xml").iter("testcase") for f in case.findall("failure")]
         out[name] = {"pytest_exit": p.returncode, "summary": p.stdout.strip().splitlines()[-1], "failed": failed}
     open(path, "w").write(clean)
     return out
@@ -64,8 +68,8 @@ def seeds_main():
     assert not survived, f"seeded bugs the tests did not catch: {survived}"
     # a mutation that doesn't compile fails every test by exception: that proves nothing, so every
     # failure must be an assertion
-    raised = {k: [f for f in v["failed"] if " - assert" not in f and "AssertionError" not in f]
+    raised = {k: [f for f in v["failed"] if not f[1].startswith(("AssertionError", "assert "))]
               for k, v in out.items() if k != "none (clean)"}
     assert not any(raised.values()), f"failures that are not assertions (mutation broke the kernel): {raised}"
-    assert any("real_rows" in f for f in out["every row reads the last row's length"]["failed"]), \
+    assert any("real_rows" in f[0] for f in out["every row reads the last row's length"]["failed"]), \
         "the padding/width test did not catch a row reading another row's length"
