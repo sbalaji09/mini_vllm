@@ -221,8 +221,8 @@ def test_real_rows_ignore_table_width_and_padding_rows(kernel, measure):
     bt6 = bt[rows, :width].contiguous()
     wide = torch.zeros(6, 128, dtype=torch.int32, device="cuda")
     wide[:, :width] = bt6
-    scratch = int(bt.max()) + 1          # _bf16_case leaves 32 spare blocks past the used ones
-    assert scratch < k_pool.shape[0]
+    used = {int(b) for r, n in enumerate(BF16_SEQ_LENS) for b in bt[r, :(n + 15) // 16]}
+    scratch = min(set(range(k_pool.shape[0])) - used)   # _bf16_case leaves 32 blocks unused
     pad_bt = torch.cat([wide, torch.full((2, 128), scratch, dtype=torch.int32, device="cuda")])
     pad_q = torch.cat([q6, torch.randn(2, *q6.shape[1:], device="cuda").to(q6.dtype)])
     pad_sl = torch.cat([sl6, torch.ones(2, dtype=torch.int32, device="cuda")])
