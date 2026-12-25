@@ -284,13 +284,32 @@ def measurements_section(path, doc):
                  f"{b['kernel_max_elementwise_rel']:.5f} | rel ≤ 2⁻⁷; abs ≤ 1.25× SDPA's |")
     c = m["test_k3_bf16_tolerance_catches_a_wrong_block"]
     lines.append(f"| negative control: one wrong block-table entry | rel {c['max_elementwise_rel_with_wrong_block']:.1f} | must exceed 2⁻⁷ |")
-    lg = m["test_decode_logits_vs_hf"]
-    e, mn, t1 = lg["max_abs_logit_err"], lg["mean_abs_logit_err"], lg["top1_agreement"]
-    lines.append(f"| decode logits, {lg['n_prompts']} prompts × {lg['n_steps']} steps: kernel vs HF bf16 | "
-                 f"max {e['kernel_vs_hf16']:.3f}, mean {mn['kernel_vs_hf16']:.4f}, top-1 {100 * t1['top1_kernel_eq_hf16']:.1f}% | (reported) |")
-    lines.append(f"| … kernel vs fp32 / HF bf16 vs fp32 | max {e['kernel_vs_fp32']:.3f} / {e['hf16_vs_fp32']:.3f}; "
-                 f"mean {mn['kernel_vs_fp32']:.4f} / {mn['hf16_vs_fp32']:.4f}; top-1 {100 * t1['top1_kernel_eq_fp32']:.2f}% / "
-                 f"{100 * t1['top1_hf16_eq_fp32']:.2f}% | kernel ≤ 1.25× HF bf16's error; top-1 ≥ HF bf16's − 2 pts |")
+    if "test_k5_bf16_vs_fp32_reference[2]" in m:
+        k5 = m["test_k5_bf16_vs_fp32_reference[2]"]
+        lines.append(f"| K5 bf16 vs fp32 math on the same inputs (2-block tiles) | max abs {k5['kernel']['max_abs']:.4f}, mean "
+                     f"{k5['kernel']['mean_abs']:.2e} (bf16 SDPA: {k5['sdpa_bf16']['max_abs']:.4f}, {k5['sdpa_bf16']['mean_abs']:.2e}); "
+                     f"max elementwise rel {k5['kernel_max_elementwise_rel']:.3f} (SDPA {k5['sdpa_max_elementwise_rel']:.3f}) | "
+                     f"each ≤ 1.25× SDPA's |")
+        c5 = m["test_k5_bf16_tolerance_catches_a_wrong_block"]
+        lines.append(f"| K5 negative control: one wrong block-table entry | max abs {c5['max_abs_with_wrong_block']:.2f} | "
+                     f"must exceed 1.25× SDPA's {c5['sdpa_max_abs']:.4f} |")
+    # files before K5 hold one unparametrized logits test (K3)
+    for kernel, key in (("K3", "test_decode_logits_vs_hf"), ("K3", "test_decode_logits_vs_hf[k3]"),
+                        ("K5", "test_decode_logits_vs_hf[k5]")):
+        if key not in m:
+            continue
+        lg = m[key]
+        e, mn, t1 = lg["max_abs_logit_err"], lg["mean_abs_logit_err"], lg["top1_agreement"]
+        lines.append(f"| decode logits through {kernel}, {lg['n_prompts']} prompts × {lg['n_steps']} steps: kernel vs HF bf16 | "
+                     f"max {e['kernel_vs_hf16']:.3f}, mean {mn['kernel_vs_hf16']:.4f}, top-1 {100 * t1['top1_kernel_eq_hf16']:.1f}% | (reported) |")
+        lines.append(f"| … kernel vs fp32 / HF bf16 vs fp32 | max {e['kernel_vs_fp32']:.3f} / {e['hf16_vs_fp32']:.3f}; "
+                     f"mean {mn['kernel_vs_fp32']:.4f} / {mn['hf16_vs_fp32']:.4f}; top-1 {100 * t1['top1_kernel_eq_fp32']:.2f}% / "
+                     f"{100 * t1['top1_hf16_eq_fp32']:.2f}% | kernel ≤ 1.25× HF bf16's error; top-1 ≥ HF bf16's − 2 pts |")
+    if "test_gqa_attention_engine_vs_k3" in m:
+        g = m["test_gqa_attention_engine_vs_k3"]
+        gaps = sorted({r.get("ref_logit_gap") for r in g["per_prompt"] if r["first_divergence"] is not None})
+        lines.append(f"| greedy, K5 engine vs K3 engine, {g['n_prompts']} prompts, B={g['batch']}, cap {g['cap']} | "
+                     f"{g['identical']}/{g['n_prompts']} identical; divergences at reference logit gaps {gaps} | gap ≤ 2 bf16 ulps of the logit |")
     t = m["test_t2b_kernel_engine_vs_scheduler"]
     div = [r for r in t["per_prompt"] if r["first_divergence"] is not None]
     lines.append(f"| T2b greedy, kernel engine vs scheduler.py, {t['n_prompts']} prompts, B={t['batch']}, cap {t['cap']} | "

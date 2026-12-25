@@ -311,7 +311,7 @@ SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1, p
 class PagedKernelEngine:
     def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=DEVICE == "cuda",
                  max_seq_len=2048, prefill_batch_tokens=2048, min_admit=4, packed_prefill=True,
-                 gqa_attention=False):
+                 gqa_attention=True):
         """Defaults are the fastest measured configuration; SERIAL_EAGER gives the old one.
         prefill_batch_tokens: token budget for one batched prefill forward (padding included
         unless packed); None prefills each request alone. min_admit: while rows are running, wait until this many

@@ -409,7 +409,7 @@ def test_gqa_attention_engine_vs_k3(measure):
     divergence must be a tie; K5 rounds attention probabilities to bf16 as SDPA does."""
     from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(T2B_PROMPTS)
-    k3 = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048), prompts)
+    k3 = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, gqa_attention=False), prompts)
     eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, gqa_attention=True)
     free0 = eng.kv.allocator.num_free()
     k5 = _greedy(eng, prompts)
