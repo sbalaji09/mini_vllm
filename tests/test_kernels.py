@@ -204,6 +204,38 @@ def test_k5_bf16_vs_fp32_reference(tile_blocks, measure):
     assert rel(got) <= BF16_VS_SDPA_FACTOR * rel(sdpa)
 
 
+@pytest.mark.parametrize("kernel", ["k3", "k5"])
+def test_real_rows_ignore_table_width_and_padding_rows(kernel, measure):
+    """What the CUDA graphs rely on: a padded batch (wider block table, extra rows reading only a
+    scratch block) must leave the real rows' outputs alone. Same 6 rows three ways: (a) the eager
+    layout, block table as wide as the longest row; (b) the table widened to the graphs' 128
+    columns; (c) b plus 2 padding rows of length 1 on a scratch block. a == b == c bit for bit, or
+    a row's output depends on something outside it. b != a alone would mean a different compiled
+    specialization for the stride (fp32 ordering), not cross-row leakage."""
+    from paged_attention import paged_decode_batched, paged_decode_gqa
+    attn = {"k3": paged_decode_batched, "k5": paged_decode_gqa}[kernel]
+    q, k_pool, v_pool, bt, seq_lens, hkv, scale, _ = _bf16_case()
+    rows = [BF16_SEQ_LENS.index(n) for n in (17, 64, 100, 255, 257, 1000)]
+    q6, sl6 = q[rows], seq_lens[rows]
+    width = int((sl6.max() + 15) // 16)
+    bt6 = bt[rows, :width].contiguous()
+    wide = torch.zeros(6, 128, dtype=torch.int32, device="cuda")
+    wide[:, :width] = bt6
+    scratch = int(bt.max()) + 1          # _bf16_case leaves 32 spare blocks past the used ones
+    assert scratch < k_pool.shape[0]
+    pad_bt = torch.cat([wide, torch.full((2, 128), scratch, dtype=torch.int32, device="cuda")])
+    pad_q = torch.cat([q6, torch.randn(2, *q6.shape[1:], device="cuda").to(q6.dtype)])
+    pad_sl = torch.cat([sl6, torch.ones(2, dtype=torch.int32, device="cuda")])
+    a = attn(q6, k_pool, v_pool, bt6, sl6, hkv, scale)
+    b = attn(q6, k_pool, v_pool, wide, sl6, hkv, scale)
+    c = attn(pad_q, k_pool, v_pool, pad_bt, pad_sl, hkv, scale)[:6]
+    measure.update(eager_width=width, a_eq_b=bool(torch.equal(a, b)), b_eq_c=bool(torch.equal(b, c)),
+                   max_abs_a_b=(a.float() - b.float()).abs().max().item(),
+                   max_abs_b_c=(b.float() - c.float()).abs().max().item())
+    assert torch.equal(b, c), "a real row's output depends on padding rows"
+    assert torch.equal(a, b), "a real row's output depends on the block table's width"
+
+
 def test_k5_bf16_tolerance_catches_a_wrong_block(measure):
     """K3's negative control, through K5 and K5's bound."""
     from paged_attention import gather_attend, paged_decode_gqa

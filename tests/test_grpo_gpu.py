@@ -32,7 +32,8 @@ def lora():
     lo.sync()
 
 
-def test_sync_reaches_cuda_graphs(lora, measure):
+@pytest.mark.parametrize("kernel", ["k3", "k5"])
+def test_sync_reaches_cuda_graphs(lora, kernel, measure):
     """Graphs captured before a weight change must replay with the new weights: graphed logits
     after sync() equal eager logits (same bucket size, so bit-identical) and differ from the
     logits before it."""
@@ -40,7 +41,8 @@ def test_sync_reaches_cuda_graphs(lora, measure):
     from engine import tok
     prompts = _gsm8k(8)
     pools = [pke._new_pool(num_blocks=512) for _ in range(2)]
-    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048)
+    attn = {"k3": None, "k5": pke.paged_decode_gqa}[kernel]
+    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048, attn=attn)
     pools[0].allocator.allocate()
     tables, toks = [[], []], []
     with torch.no_grad():
@@ -58,7 +60,7 @@ def test_sync_reaches_cuda_graphs(lora, measure):
         before = graphs(last, tables[1]).float().clone()
         lora.sync()
         # rewrite this step's K/V with the new weights on both sides, then compare
-        eager = pke.decode_logits(pools[0], last, tables[0]).float()
+        eager = pke.decode_logits(pools[0], last, tables[0], attn).float()
         graphed = graphs(last, tables[1]).float()
     changed = (graphed - before).abs().max().item()
     measure.update(max_abs_change_from_sync=changed, graphed_vs_eager_max_abs=(graphed - eager).abs().max().item())
