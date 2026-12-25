@@ -31,9 +31,9 @@ triton 3.7.0, transformers 5.10.2.
 | Packed prefill: each forward runs its prompts back to back without padding, under a block-diagonal causal mask, vs left-padded batches, same round | Prefill tokens per real token 2.56 → **1.00** (B=32) and 2.44 → **1.00** (B=128). In-run prefill 24.0 → 13.7 s and 22.0 → 12.4 s. **Throughput +14.4% at B=32 (996.1 → 1,139.3 tok/s) and +28.3% at B=128 (1,850.9 → 2,374.9)**, P99 latency 83.6 → 73.0 s and 45.3 → 35.1 s. The throughput gain landed inside its pre-registered range, at the slow end; prefill time and absolute tok/s came in outside theirs, because each forward has a 50 ms floor the model put at 31 ms and this round's host ran slower | [vllm](bench/results/bench_vllm_20261223T194204Z.json), [prediction](bench/prefill_prediction.md) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1), measured with K3 attention, before K5 became the default | Mean \|Δ\| 0.0128 nats vs a bf16 trainer, 0.0117 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.29% of tokens. The sampled token's rank differs for 1.71% of tokens and the top-1 token for 0.58% (vs the bf16 trainer) | [mismatch](bench/results/bench_mismatch_20261221T051652Z.json) |
-| GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1); not yet shown to plateau after 60 steps. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
+| GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine (K3, left-padded prefill) | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1); not yet shown to plateau after 60 steps. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
 | The engine as the GRPO loop ran it before packed prefill and K5 (`rl_rollout` still measures that configuration): 64 GSM8K prompts × 8 samples sampled at T=1, B=128 | **2,900.3 ± 3.5 tok/s**, vs 3,472.9 ± 37.1 for greedy groups in the same file. A sampled decode step costs 36.1 ms vs 31.6 ms (mean of 3 reps); sampled answers are also 4.8% shorter | [rollout](bench/results/bench_rl_rollout_20261220T210309Z.json) |
-| Kernel numerics | fp32 max error ≤ 3.6e-7. bf16 within one bf16 ulp of fp32 math. Over 192 decode steps, the kernel engine's logit error vs fp32 equals HF bf16's own (max 1.09, top-1 99.48% for both) | [tests](bench/results/bench_tests_20261218T054417Z.json) |
+| Kernel numerics | fp32 max error ≤ 3.6e-7 (K3), 6.6e-7 (K5). In bf16, K3 is within one bf16 ulp of fp32 math, and K5, which rounds attention probabilities to bf16, has bf16 SDPA's error (max abs 0.0083 both). Over 192 decode steps the engine's logit error vs fp32 is max 1.09 on K3 and 1.15 on K5 against HF bf16's own 1.09 (bound 1.36), top-1 99.48% for all three | [tests](bench/results/bench_tests_20261225T061425Z.json) |
 
 What changed from the previous version of this README: the 1.50× throughput claim holds on
 its original workload (1.59×) and shrinks to 1.29× on 1000 real prompts. The absolute
@@ -195,11 +195,11 @@ from 570.1 to 866.9 tok/s ([closed](bench/results/bench_closed_20261218T065144Z.
 ([legacy](bench/results/bench_legacy_20261218T055025Z.json)). Capture takes about 1.1 s at engine setup and adds about 0.1 GB of peak
 memory. Graph logits are bit-identical to eager ones in a test, including a batch padded from
 6 to 8 rows, on K3. On K5, the later default attention kernel, a full bucket is bit-identical too,
-but the padded batch drifts by up to 0.125 (one bf16 step of a logit) after a few replayed steps,
-with the same top-1 at every step ([tests](bench/results/bench_tests_20261225T061425Z.json)).
-Padding rows don't cause it: the kernel's real rows are bit-identical with and without them and
-at any block-table width, and an eager step run with the graph's padding matches the 6-row step
-bit for bit. The cause is not found. In greedy generation over 24 prompts, 23 match the eager engine exactly and the
+but the padded batch differs from eager by up to 0.125 (one bf16 step of a logit; 2 of 16 steps
+bit-identical), with the same top-1 at every step ([tests](bench/results/bench_tests_20261225T061425Z.json)).
+In one call of the kernel on synthetic data, its output for the real rows is bit-identical with
+and without 2 padding rows and at block-table widths 63 and 128, so the kernel does not leak
+between rows. The cause of the drift is not found. In greedy generation over 24 prompts, 23 match the eager engine exactly and the
 one divergence is a bf16 tie ([tests](bench/results/bench_tests_20261218T054417Z.json)).
 
 End to end the gain is 1.5×, not the 2× of the decode step, because prefill is untouched:
@@ -341,8 +341,9 @@ often; that wasn't measured. Same seeds in the same
 configuration reproduce tokens and logprobs exactly under CUDA graphs. Across batch shapes the
 samples diverge, so they are reproducible per configuration, not across configurations.
 
-**Engine vs trainer logprobs.** The trainer recomputes every sampled token's logprob with a
-teacher-forced HF forward, and the policy-gradient ratio is exp(trainer − engine). On 512
+**Engine vs trainer logprobs.** Measured with K3 attention, before K5 became the default. The
+trainer recomputes every sampled token's logprob with a teacher-forced HF forward, and the
+policy-gradient ratio is exp(trainer − engine). On 512
 sampled GSM8K answers (80k tokens) the two differ by a mean |Δ| of 0.0128 nats against the bf16
 trainer and 0.0117 against an fp32 one; 0.29% of tokens have a ratio outside PPO's [0.8, 1.2]
 clip range ([mismatch](bench/results/bench_mismatch_20261221T051652Z.json)). They rarely order tokens differently: the sampled token's rank (how many
@@ -394,8 +395,9 @@ The defensible claim is strict 32% → 75%, with answer correctness up 6 points 
 on a paired test. Lenient accuracy went 0.742, 0.746, 0.758 at steps 40, 50, 60: within one
 eval's noise (about 2 points), on one seed, so 60 steps neither show a plateau nor rule one out.
 
-**Throughput of the engine as RL uses it.** The throughput numbers above were measured greedy,
-before sampling existed. Sampling 64 GSM8K prompts × 8 at T=1 and B=128 runs at 2,900.3 tok/s,
+**Throughput of the engine as RL used it** (K3 and left-padded prefill, before packed prefill and
+K5; `rl_rollout` still measures that configuration). The throughput rows of the first table that
+predate this section were measured greedy, before sampling existed. Sampling 64 GSM8K prompts × 8 at T=1 and B=128 runs at 2,900.3 tok/s,
 against 3,472.9 for the same groups decoded greedily in the same file ([rollout](bench/results/bench_rl_rollout_20261220T210309Z.json)). Both
 runs take 1,020 decode steps; a sampled step costs 36.1 ms against 31.6 ms (mean of 3 reps).
 That 4.5 ms is what a

@@ -21,7 +21,10 @@ image = (
 MUTATIONS = {
     "reads KV head 0 for every group": ("rows = phys[:, None] * stride_blk + kv_head * stride_h", "rows = phys[:, None] * stride_blk + 0 * stride_h"),
     "drops the softmax rescale of acc": ("acc = acc * corr[:, None] + tl.dot(", "acc = acc + tl.dot("),
-    "every token of a tile reads the tile's first block": ("phys = tl.load(bt_row + tok // BLOCK_SIZE", "phys = tl.load(bt_row + start // BLOCK_SIZE"),
+    "every token of a tile reads the tile's first block": ("phys = tl.load(bt_row + tok // BLOCK_SIZE", "phys = tl.load(bt_row + (tok - offs_t) // BLOCK_SIZE"),
+    # depends on another row, so padding rows change a real row's output
+    "every row reads the last row's length": ("    seq_len = tl.load(seqlen_ptr + pid_r)\n    bt_row = bt_ptr + pid_r * stride_btr\n    TILE",
+                                              "    seq_len = tl.load(seqlen_ptr + tl.num_programs(0) - 1)\n    bt_row = bt_ptr + pid_r * stride_btr\n    TILE"),
     "attends one token past the end": ("        mask_t = tok < seq_len\n        phys = tl.load(bt_row + tok", "        mask_t = tok <= seq_len\n        phys = tl.load(bt_row + tok"),
 }
 
@@ -36,9 +39,10 @@ def seeded():
         src = clean if not old else clean.replace(old, new)
         assert not old or src != clean, name
         open(path, "w").write(src)
-        p = subprocess.run(["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_kernels.py", "-k", "k5"],
+        p = subprocess.run(["python", "-m", "pytest", "-q", "-rf", "-p", "no:cacheprovider", "tests/test_kernels.py", "-k", "k5"],
                            cwd="/root/mini_vllm", capture_output=True, text=True)
-        out[name] = {"pytest_exit": p.returncode, "summary": p.stdout.strip().splitlines()[-1]}
+        failed = [line for line in p.stdout.splitlines() if line.startswith("FAILED ")]
+        out[name] = {"pytest_exit": p.returncode, "summary": p.stdout.strip().splitlines()[-1], "failed": failed}
     open(path, "w").write(clean)
     return out
 
@@ -53,7 +57,15 @@ def seeds_main():
         print(f"{k:55s} {v['summary']}")
     path = write_result("bench_k5_seeded_bugs", {"runs": out})
     print(f"wrote {path}")
-    # pytest exits 0 only when every selected test passed
+    # pytest exits 0 when every selected test passed and 1 when some failed; anything else (2 for
+    # an import error, 5 for no tests selected) means no assertion ran
     assert out["none (clean)"]["pytest_exit"] == 0, "the clean kernel fails its own tests"
-    survived = [k for k, v in out.items() if k != "none (clean)" and v["pytest_exit"] == 0]
+    survived = [k for k, v in out.items() if k != "none (clean)" and v["pytest_exit"] != 1]
     assert not survived, f"seeded bugs the tests did not catch: {survived}"
+    # a mutation that doesn't compile fails every test by exception: that proves nothing, so every
+    # failure must be an assertion
+    raised = {k: [f for f in v["failed"] if " - assert" not in f and "AssertionError" not in f]
+              for k, v in out.items() if k != "none (clean)"}
+    assert not any(raised.values()), f"failures that are not assertions (mutation broke the kernel): {raised}"
+    assert any("real_rows" in f for f in out["every row reads the last row's length"]["failed"]), \
+        "the padding/width test did not catch a row reading another row's length"
