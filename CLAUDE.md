@@ -144,6 +144,8 @@ Flat modules at the repo root (no package, no HTTP API yet):
   (B=32) / +15.6% (B=128) tok/s over K3 in the same round; the engine is at 75% / 79% of vLLM.
   K3 (`gqa_attention=False`, in SERIAL_EAGER) stays for comparison. torch.compile was measured
   out: the elementwise kernels it would fuse are 8-11% of the graphed step.
+  Batch row count changes bf16 results (RMSNorm's reduction order differs for 6 vs 8 rows), so a
+  padded CUDA-graph bucket can differ from eager by a logit ulp; that is not the attention kernel.
 - Batch size: the kernel engine scales to 2,018 tok/s at B=128 (1.88x its B=32 rate);
   scheduler.py gets slower as B grows. At B=128 prefill is half the run again.
 - Headline (bench_p99, B=32, Poisson, same kernel engine; `paged_kernel_static` = admit only into

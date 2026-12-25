@@ -197,9 +197,17 @@ memory. Graph logits are bit-identical to eager ones in a test, including a batc
 6 to 8 rows, on K3. On K5, the later default attention kernel, a full bucket is bit-identical too,
 but the padded batch differs from eager by up to 0.125 (one bf16 step of a logit; 2 of 16 steps
 bit-identical), with the same top-1 at every step ([tests](bench/results/bench_tests_20261225T061425Z.json)).
-In one call of the kernel on synthetic data, its output for the real rows is bit-identical with
-and without 2 padding rows and at block-table widths 63 and 128, so the kernel does not leak
-between rows. The cause of the drift is not found. In greedy generation over 24 prompts, 23 match the eager engine exactly and the
+The kernel isn't the cause, and neither is graph capture
+([diagnostic](bench/results/bench_padding_drift_20261225T181818Z.json), [`bench/padding_drift_diag.py`](bench/padding_drift_diag.py)).
+The graph matches an eager forward with the graph's exact padding at all 16 steps, on both
+kernels; the difference is between running 6 rows and 8. It starts at step 2, in layer 26's
+`post_attention_layernorm`: with identical inputs for the 6 real rows, the RMSNorm's output for
+them differs by up to 0.0078 between a 6-row and an 8-row batch, whether the 2 extra rows hold
+the padding, zeros or random values. PyTorch's reduction for the norm's mean sums in a different
+order for a different row count, which now and then flips a bf16 rounding; the K/V written that
+step carries it forward. K3 hit no such flip in this test's 16 steps, K5 did, because the values
+differ. It is the batch-shape noise every bf16 path has. The kernel's real rows are also
+bit-identical with and without padding rows and at block-table widths 63 and 128. In greedy generation over 24 prompts, 23 match the eager engine exactly and the
 one divergence is a bf16 tie ([tests](bench/results/bench_tests_20261218T054417Z.json)).
 
 End to end the gain is 1.5×, not the 2× of the decode step, because prefill is untouched:

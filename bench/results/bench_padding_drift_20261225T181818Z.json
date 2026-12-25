@@ -1,0 +1,628 @@
+{
+ "name": "bench_padding_drift",
+ "written_utc": "20261225T181818Z",
+ "git": {
+  "sha": "525fefdf5f5b8b76f58fdc8958dd58b4876e933a",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "steps": {
+  "k5": {
+   "kernel": "k5",
+   "steps": [
+    {
+     "step": 0,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      40,
+      66,
+      43,
+      61,
+      45,
+      45
+     ]
+    },
+    {
+     "step": 1,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      41,
+      67,
+      44,
+      62,
+      46,
+      46
+     ]
+    },
+    {
+     "step": 2,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.125,
+     "lengths": [
+      42,
+      68,
+      45,
+      63,
+      47,
+      47
+     ]
+    },
+    {
+     "step": 3,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.0625,
+     "lengths": [
+      43,
+      69,
+      46,
+      64,
+      48,
+      48
+     ]
+    },
+    {
+     "step": 4,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.125,
+     "lengths": [
+      44,
+      70,
+      47,
+      65,
+      49,
+      49
+     ]
+    },
+    {
+     "step": 5,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.125,
+     "lengths": [
+      45,
+      71,
+      48,
+      66,
+      50,
+      50
+     ]
+    },
+    {
+     "step": 6,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.125,
+     "lengths": [
+      46,
+      72,
+      49,
+      67,
+      51,
+      51
+     ]
+    },
+    {
+     "step": 7,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.125,
+     "lengths": [
+      47,
+      73,
+      50,
+      68,
+      52,
+      52
+     ]
+    },
+    {
+     "step": 8,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.125,
+     "lengths": [
+      48,
+      74,
+      51,
+      69,
+      53,
+      53
+     ]
+    },
+    {
+     "step": 9,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.0625,
+     "lengths": [
+      49,
+      75,
+      52,
+      70,
+      54,
+      54
+     ]
+    },
+    {
+     "step": 10,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.125,
+     "lengths": [
+      50,
+      76,
+      53,
+      71,
+      55,
+      55
+     ]
+    },
+    {
+     "step": 11,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.125,
+     "lengths": [
+      51,
+      77,
+      54,
+      72,
+      56,
+      56
+     ]
+    },
+    {
+     "step": 12,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.0625,
+     "lengths": [
+      52,
+      78,
+      55,
+      73,
+      57,
+      57
+     ]
+    },
+    {
+     "step": 13,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.125,
+     "lengths": [
+      53,
+      79,
+      56,
+      74,
+      58,
+      58
+     ]
+    },
+    {
+     "step": 14,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.125,
+     "lengths": [
+      54,
+      80,
+      57,
+      75,
+      59,
+      59
+     ]
+    },
+    {
+     "step": 15,
+     "kv_real_blocks_equal_before_step": false,
+     "eager6_eq_graph": false,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": false,
+     "max_abs_eager6_graph": 0.0625,
+     "lengths": [
+      55,
+      81,
+      58,
+      76,
+      60,
+      60
+     ]
+    }
+   ],
+   "first_eager6_pad_difference": {
+    "step": 2,
+    "first_layer_q_differs": 27,
+    "first_layer_attn_out_differs": 27
+   }
+  },
+  "k3": {
+   "kernel": "k3",
+   "steps": [
+    {
+     "step": 0,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      40,
+      66,
+      43,
+      61,
+      45,
+      45
+     ]
+    },
+    {
+     "step": 1,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      41,
+      67,
+      44,
+      62,
+      46,
+      46
+     ]
+    },
+    {
+     "step": 2,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      42,
+      68,
+      45,
+      63,
+      47,
+      47
+     ]
+    },
+    {
+     "step": 3,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      43,
+      69,
+      46,
+      64,
+      48,
+      48
+     ]
+    },
+    {
+     "step": 4,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      44,
+      70,
+      47,
+      65,
+      49,
+      49
+     ]
+    },
+    {
+     "step": 5,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      45,
+      71,
+      48,
+      66,
+      50,
+      50
+     ]
+    },
+    {
+     "step": 6,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      46,
+      72,
+      49,
+      67,
+      51,
+      51
+     ]
+    },
+    {
+     "step": 7,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      47,
+      73,
+      50,
+      68,
+      52,
+      52
+     ]
+    },
+    {
+     "step": 8,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      48,
+      74,
+      51,
+      69,
+      53,
+      53
+     ]
+    },
+    {
+     "step": 9,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      49,
+      75,
+      52,
+      70,
+      54,
+      54
+     ]
+    },
+    {
+     "step": 10,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      50,
+      76,
+      53,
+      71,
+      55,
+      55
+     ]
+    },
+    {
+     "step": 11,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      51,
+      77,
+      54,
+      72,
+      56,
+      56
+     ]
+    },
+    {
+     "step": 12,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      52,
+      78,
+      55,
+      73,
+      57,
+      57
+     ]
+    },
+    {
+     "step": 13,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      53,
+      79,
+      56,
+      74,
+      58,
+      58
+     ]
+    },
+    {
+     "step": 14,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      54,
+      80,
+      57,
+      75,
+      59,
+      59
+     ]
+    },
+    {
+     "step": 15,
+     "kv_real_blocks_equal_before_step": true,
+     "eager6_eq_graph": true,
+     "pad_eq_graph": true,
+     "eager6_eq_pad": true,
+     "max_abs_eager6_graph": 0.0,
+     "lengths": [
+      55,
+      81,
+      58,
+      76,
+      60,
+      60
+     ]
+    }
+   ],
+   "first_eager6_pad_difference": null
+  }
+ },
+ "layer26_modules_k5": {
+  "o_proj": {
+   "input_real_rows_equal": true,
+   "output_real_rows_equal": true,
+   "max_abs_out": 0.0,
+   "shape6": [
+    6,
+    1,
+    1536
+   ],
+   "shape8": [
+    8,
+    1,
+    1536
+   ],
+   "pad_rows_finite": true
+  },
+  "post_attention_layernorm": {
+   "input_real_rows_equal": true,
+   "output_real_rows_equal": false,
+   "max_abs_out": 0.0078125,
+   "shape6": [
+    6,
+    1,
+    1536
+   ],
+   "shape8": [
+    8,
+    1,
+    1536
+   ],
+   "pad_rows_finite": true,
+   "rerun_6_vs_8_differs": true,
+   "8_rows_zero_padding_vs_6_differs": true,
+   "8_rows_this_padding_vs_zero_padding_differs": false,
+   "8_rows_random_padding_vs_this_padding_differs": false,
+   "pad_row_absmax": 6720.0,
+   "real_row_absmax": 162.0,
+   "same_call_twice_differs": false
+  },
+  "gate_proj": {
+   "input_real_rows_equal": false,
+   "output_real_rows_equal": false,
+   "max_abs_out": 0.015625,
+   "shape6": [
+    6,
+    1,
+    1536
+   ],
+   "shape8": [
+    8,
+    1,
+    1536
+   ],
+   "pad_rows_finite": true
+  },
+  "up_proj": {
+   "input_real_rows_equal": false,
+   "output_real_rows_equal": false,
+   "max_abs_out": 0.015625,
+   "shape6": [
+    6,
+    1,
+    1536
+   ],
+   "shape8": [
+    8,
+    1,
+    1536
+   ],
+   "pad_rows_finite": true
+  },
+  "down_proj": {
+   "input_real_rows_equal": false,
+   "output_real_rows_equal": false,
+   "max_abs_out": 0.015625,
+   "shape6": [
+    6,
+    1,
+    8960
+   ],
+   "shape8": [
+    8,
+    1,
+    8960
+   ],
+   "pad_rows_finite": true
+  }
+ }
+}
