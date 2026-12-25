@@ -121,6 +121,17 @@ JOBS = {
                        engines=("paged_kernel_static", "paged_kernel_graphs_bp_min4"), reps=1),
                   dict(workload="dolly15k", n=100, B=32, cap=128,
                        engines=("paged_kernel_static", "paged_kernel_graphs_bp_min4"), reps=1, rates=(6.0,))],
+    # min_admit sweep on the default engine (bench/min_admit_prediction.md), closed loop, 1000 Dolly
+    "admit": [dict(workload="dolly15k", n=1000, B=128, cap=128, reps=3,
+                   engines=("paged_kernel_graphs_packed_gqa", "paged_kernel_graphs_packed_gqa_min8",
+                            "paged_kernel_graphs_packed_gqa_min16")),
+              dict(workload="dolly15k", n=1000, B=32, cap=128, reps=3,
+                   engines=("paged_kernel_graphs_packed_gqa", "paged_kernel_graphs_packed_gqa_min8"))],
+    "smoke_admit": [dict(workload="dolly15k", n=200, B=128, cap=128, reps=1,
+                         engines=("paged_kernel_graphs_packed_gqa", "paged_kernel_graphs_packed_gqa_min8",
+                                  "paged_kernel_graphs_packed_gqa_min16")),
+                    dict(workload="dolly15k", n=200, B=32, cap=128, reps=1,
+                         engines=("paged_kernel_graphs_packed_gqa", "paged_kernel_graphs_packed_gqa_min8"))],
     "smoke_prefill": [dict(workload="dolly15k", n=200, B=32, cap=128, engines=PREFILL_VARIANTS, reps=1)],
     "smoke": [
         dict(workload="gsm8k_test", n=64, B=32, cap=256, engines=("continuous",), reps=1),
