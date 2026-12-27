@@ -743,8 +743,7 @@ Past that, padding to the next bucket makes it slower.
 [`bench/prefill_graph_estimate.py`](bench/prefill_graph_estimate.py) scales every forward logged
 in a run by the faster of the two owned paths at its size:
 - **B=32:** +2.4% tok/s ([vllm](bench/results/bench_vllm_20261225T055049Z.json)).
-- **B=128 with `min_admit=8`:** +0.2% (from `bench_admit_20261227T043716Z.json`, the admission
-  sweep, which is on the `min-admit-sweep` branch until it merges). `min_admit` had already removed
+- **B=128 with `min_admit=8`:** +0.2% ([admit](bench/results/bench_admit_20261227T043716Z.json)). `min_admit` had already removed
   most of the small forwards, which are the only ones graphs help.
 
 ## Honest limitations
