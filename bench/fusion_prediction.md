@@ -1,6 +1,9 @@
 # Pre-registered prediction: fused q/k/v and gate/up GEMMs
 
 Written 2026-12-27, before any fused-GEMM code exists. Stage 3 reports against this file.
+(Corrected 2026-12-27, after the measuring round; no number below changed. The eager and graphed
+GEMM totals agree within 1.1-1.7%, not 1%. A second profile that counts only GEMM kernels under each
+projection's label, bench_profile_default_20261227T064621Z.json, gives the same per-projection times.)
 
 Source: [`bench_profile_default_20261227T053152Z.json`](results/bench_profile_default_20261227T053152Z.json),
 the default engine at B=32 and B=128. That is K5, packed prefill, min_admit = max(4, B // 16) and

@@ -1,0 +1,43 @@
+{
+ "name": "tests_cpu_fused_gemms",
+ "written_utc": "20261227T064441Z",
+ "git": {
+  "sha": "63cfc8a267715bc82fc9b5104c00cf185bca024a",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "env": {
+  "python": "3.13.7",
+  "platform": "macOS-26.2-arm64-arm-64bit-Mach-O",
+  "torch": "2.12.0",
+  "cuda": null,
+  "gpu": null,
+  "cpu": "arm",
+  "cpu_count": 10,
+  "triton": null,
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6",
+  "vllm": null
+ },
+ "exit_status": 0,
+ "outcomes": {
+  "tests/test_cpu_equivalence.py::test_fused_weights_are_views_of_one_tensor_per_layer": {
+   "outcome": "passed",
+   "duration_s": 4.989
+  },
+  "tests/test_cpu_equivalence.py::test_fused_decode_logits_match_unfused": {
+   "outcome": "passed",
+   "duration_s": 3.143
+  },
+  "tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-fused_gemms]": {
+   "outcome": "passed",
+   "duration_s": 3.028
+  },
+  "tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-fused_gemms]": {
+   "outcome": "passed",
+   "duration_s": 5.776
+  }
+ },
+ "measurements": {}
+}

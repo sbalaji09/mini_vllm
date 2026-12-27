@@ -1,0 +1,54 @@
+{
+ "name": "tests_cpu_prefill_graphs",
+ "written_utc": "20261227T064413Z",
+ "git": {
+  "sha": "299e59b32ef46ffb418b709f5a1548bef8ff0980",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "env": {
+  "python": "3.13.7",
+  "platform": "macOS-26.2-arm64-arm-64bit-Mach-O",
+  "torch": "2.12.0",
+  "cuda": null,
+  "gpu": null,
+  "cpu": "arm",
+  "cpu_count": 10,
+  "triton": null,
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6",
+  "vllm": null
+ },
+ "exit_status": 0,
+ "outcomes": {
+  "tests/test_cpu_equivalence.py::test_owned_prefill_matches_single_prompt_prefill[exact]": {
+   "outcome": "passed",
+   "duration_s": 6.298
+  },
+  "tests/test_cpu_equivalence.py::test_owned_prefill_matches_single_prompt_prefill[padded]": {
+   "outcome": "passed",
+   "duration_s": 2.605
+  },
+  "tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[1-owned_prefill]": {
+   "outcome": "passed",
+   "duration_s": 3.056
+  },
+  "tests/test_cpu_equivalence.py::test_kernel_engine_matches_generate[4-owned_prefill]": {
+   "outcome": "passed",
+   "duration_s": 5.763
+  }
+ },
+ "measurements": {
+  "test_owned_prefill_matches_single_prompt_prefill[exact]": {
+   "kv_max_rel_norm_err": 8.025484021345619e-06,
+   "first_token_logit_max_abs_err": 7.462501525878906e-05,
+   "pad_tokens": 0
+  },
+  "test_owned_prefill_matches_single_prompt_prefill[padded]": {
+   "kv_max_rel_norm_err": 8.025484021345619e-06,
+   "first_token_logit_max_abs_err": 7.104873657226562e-05,
+   "pad_tokens": 37
+  }
+ }
+}

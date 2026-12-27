@@ -26,7 +26,7 @@ triton 3.7.0, transformers 5.10.2.
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× the old static baseline** (most of that is implementation, not scheduling: on the same engine the capacity gap is about 1.25×), P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | Greedy sampler in one Triton pass (K4: argmax and its logprob per row, no [rows, vocab] fp32 copy) | 2.279 → 0.066 ms at 128 rows, 0.177 → 0.061 ms at 32; argmax identical, logprob within 4.8e-7. In the vLLM comparison the B=128 decode step drops 1.8 to 2.2 ms (33.3 and 33.7 ms in the two old-sampler rounds, 31.4 ms with K4), against the 2.2 ms the microbenchmark predicts; at B=32 the gain is inside host drift | [sampler](bench/results/bench_sampler_microbench_20261222T203632Z.json), [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
-| vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **75.5% of vLLM's throughput at B=32 and 85.3% at B=128**, as the engine ships by default. 1,302.1 ± 8.8 vs 1,724.9 ± 7.1 tok/s (vLLM as shipped) and 1,666.4 ± 39.8 (vLLM with my KV budget, no prefix caching) at B=32. 3,012.0 ± 8.7 vs 3,532.0 ± 16.8 and 3,634.6 ± 14.4 at B=128. See [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261227T062955Z.json) |
+| vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **75.5% of vLLM's throughput at B=32 and 85.3% at B=128**, as the engine ships by default (78% and 83% of vLLM with my KV budget, which ran 3.5% slower and 2.9% faster than shipped this round). 1,302.1 ± 8.8 vs 1,724.9 ± 7.1 tok/s (vLLM as shipped) and 1,666.4 ± 39.8 (vLLM with my KV budget, no prefix caching) at B=32. 3,012.0 ± 8.7 vs 3,532.0 ± 16.8 and 3,634.6 ± 14.4 at B=128. See [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261227T062955Z.json) |
 | Decode attention, K5 vs K3: one program per (sequence, KV head) loads each K/V tile once for its 6 query heads, instead of once per query head; same round | **Throughput +9.6% at B=32 (1,187.6 → 1,302.1 tok/s) and +15.6% at B=128 (2,470.0 → 2,855.1)**, decode step 21.1 → 18.8 ms and 31.0 → 24.6 ms, P99 latency 70.0 → 63.9 s and 33.8 → 29.3 s. Attention per step 4.2 → 1.4 ms (B=32) and 11.4 → 4.1 ms (B=128). Error equal to PyTorch's bf16 SDPA. B=32 landed inside its pre-registered ranges; B=128 missed (attention at 2.1× its bandwidth floor, not the predicted 1.2×) | [vllm](bench/results/bench_vllm_20261225T055049Z.json), [profile](bench/results/bench_profile_graph_20261225T051536Z.json), [prediction](bench/attention_prediction.md) |
 | Admission threshold, `min_admit` 4 vs 8 vs 16 at B=128 and 4 vs 8 at B=32, same round, closed loop | **8 is 6.6% faster at B=128** (2,842.9 → 3,029.3 tok/s, P99 TTFT 26.4 → 24.6 s); 8 at B=32 changes nothing (−0.25%). B=128 at 16 landed inside its pre-registered range; B=128 at 8 and B=32 at 8 came in under theirs by less than 0.1 points. The default is now `max(4, B // 16)`, fitted to pick the best measured setting at both batch sizes (others untested) | [admit](bench/results/bench_admit_20261227T043716Z.json), [prediction](bench/min_admit_prediction.md) |
 | Packed prefill: each forward runs its prompts back to back without padding, under a block-diagonal causal mask, vs left-padded batches, same round | Prefill tokens per real token 2.56 → **1.00** (B=32) and 2.44 → **1.00** (B=128). In-run prefill 24.0 → 13.7 s and 22.0 → 12.4 s. **Throughput +14.4% at B=32 (996.1 → 1,139.3 tok/s) and +28.3% at B=128 (1,850.9 → 2,374.9)**, P99 latency 83.6 → 73.0 s and 45.3 → 35.1 s. The throughput gain landed inside its pre-registered range, at the slow end; prefill time and absolute tok/s came in outside theirs, because each forward has a 50 ms floor the model put at 31 ms and this round's host ran slower | [vllm](bench/results/bench_vllm_20261223T194204Z.json), [prediction](bench/prefill_prediction.md) |
@@ -520,14 +520,19 @@ My engine reaches **75.5% of vLLM's throughput at B=32 and 85.3% at B=128**, as 
 default: K5 decode attention, packed prefill and `min_admit = max(4, B // 16)`. Both sides ran in
 one round on Modal L4s doing the same per-token work (26.3 GPU-minutes,
 [file](bench/results/bench_vllm_20261227T062955Z.json)): 1,302.1 and 3,012.0 tok/s against vLLM
-shipped's 1,724.9 and 3,532.0. The B=128 gain over the round before is the admission threshold
-(8 there, 4 before). Most of the breakdown below comes from the Dec 25 round, which ran the
-engine on K5 and on K3, the previous attention kernel, at 75% and 79% (K3: 68% and 68%). In that
-round my engine measured 1,302 and 2,855 tok/s on K5, 1,188 and 2,470 on K3.
-The K3 engine is unchanged from the Dec 23 round and came in 4.2% and 4.0% faster, and vLLM
-1.5% and 0.5% faster, so this round's host was faster. Every ratio here is within one round
-for that reason. The two sides run in separate containers (different images), possibly on
-different hosts, and the host CPU is not reported. Read the ratio as good to a few percent.
+shipped's 1,724.9 and 3,532.0. Against vLLM with my KV budget (matched), it is 78% and 83%; this
+round the two vLLM configurations came out 3.5% apart at B=32 (shipped faster) and 2.9% at B=128
+(matched faster). The move from 79% at B=128 in the Dec 25 round is partly the admission threshold
+(8 now, 4 then; +6.6% tok/s in its own same-round sweep) and partly vLLM shipped running 2.7%
+slower than in that round.
+
+Most of the breakdown below comes from the Dec 25 round, which ran the engine on K5 and on K3,
+the previous attention kernel, both at `min_admit=4`: 75% and 79% on K5, 68% and 68% on K3. In that
+round my engine measured 1,302 and 2,855 tok/s on K5, 1,188 and 2,470 on K3. Its K3 engine was
+unchanged from the Dec 23 round and came in 4.2% and 4.0% faster, and vLLM 1.5% and 0.5% faster,
+so the Dec 25 host was faster. Every ratio here is within one round for that reason. The two
+sides run in separate containers (different images), possibly on different hosts, and the host
+CPU is not reported. Read each ratio as good to a few percent.
 
 Six rounds, each with its file:
 
@@ -557,8 +562,9 @@ kernel time.
 **Method.** vLLM is a baseline only. It lives in
 [`bench/vllm_baseline.py`](bench/vllm_baseline.py), in its own Modal image with vLLM pinned
 to 0.35.0 (which pins torch 2.14; the engine stays on 2.12), and no engine module imports it.
-The `vllm` job runs my engine (`paged_kernel_graphs_packed` and `paged_kernel_graphs_packed_gqa`,
-interleaved, 3 reps per B) and then vLLM on the same workload:
+The `vllm` job runs my engine (3 reps per B; the Dec 25 and Dec 27 rounds interleaved two
+variants, now it runs the default `paged_kernel_graphs_packed_gqa_rule` alone) and then vLLM on
+the same workload:
 
 - the 1000 Dolly prompts as the exact token ids the harness builds (vLLM's own prompt-token
   counter reads 110,213 on every run, as the harness does), bf16, greedy, max_new_tokens=128,
@@ -567,9 +573,10 @@ interleaved, 3 reps per B) and then vLLM on the same workload:
   load, torch.compile and CUDA-graph capture are not timed. vLLM runs through `AsyncLLM` with
   every request streamed, so its first-token and finish times are stamped on arrival, as the
   harness stamps mine. The prefix cache is reset before each rep.
-- output tokens agree to within 1% (B=32: 83,994 on K5 and 83,815 on K3 vs 83,855 shipped and
-  83,968 matched; B=128: 83,994 and 84,050 vs 83,563 and 83,795), under the 2% at which I'd
-  force both to 128 tokens.
+- output tokens agree to within 1%, under the 2% at which I'd force both to 128 tokens. Dec 27:
+  83,994 (B=32) and 83,765 (B=128) for the default engine against 83,793 and 84,083 shipped and
+  83,776 and 83,919 matched. Dec 25: 83,994 on K5 and 83,815 on K3 against 83,855 shipped and
+  83,968 matched at B=32; 83,994 and 84,050 against 83,563 and 83,795 at B=128.
 - the same per-token work. My engine returns the sampled token's fp32 logprob every step
   (the GRPO loop needs it) and never detokenizes. vLLM is asked for `logprobs=0` (the sampled
   token's logprob, no top-k) and `detokenize=False`, and the baseline asserts every token came
@@ -584,7 +591,8 @@ use on the device after each pass.
 **Matched** turns prefix caching off, uses 16-token blocks, caps the pool to my engine's block
 count with `num_gpu_blocks_override` (2,248 blocks at B=32, 8,968 at B=128; the prefill-only
 passes reuse that pool) and sets max_model_len to my engine's 2,048. vLLM refuses to start a
-pool that small with its default 32,768. The two come out within 1% of each other. Qwen's
+pool that small with its default 32,768. Through Dec 25 the two came out within 1% of each other;
+on Dec 27 they were 3.5% apart at B=32 (shipped faster) and 2.9% at B=128 (matched faster). Qwen's
 chat-template prefix is shorter than one 64-token block, so the prefix cache served 0
 tokens, and at these batch sizes neither pool fills. The gap is engine efficiency, not
 memory. The tables' memory column is not comparable across sides: mine is PyTorch's peak
@@ -594,7 +602,8 @@ startup log says "Using Transformers modeling backend"; the log is not in the JS
 HF module code my engine calls, with attention swapped for FlashAttention over its paged
 cache and q/k/v fused into one projection, all compiled.
 
-**Where the time goes.** Measured on both sides: the run, the step count, and a
+**Where the time goes**, from the Dec 25 round (K5 and K3, both at `min_admit=4`; the Dec 27
+split for the shipped default follows below). Measured on both sides: the run, the step count, and a
 prefill-only pass (every prompt, one output token). Measured on mine only: the time inside
 the run spent admitting and prefilling, and each prefill forward's time and token count.
 vLLM's chunked prefill shares steps with decode, so its in-run prefill cost is unknown. I
@@ -611,8 +620,8 @@ decode figure and the split below are estimates.
 | engine steps | 2,760 | 2,755 | 2,718 | 722 | 723 | 733 |
 | TPOT p50 | 22.8 ms | 25.1 ms | 17.4 ms | 41.0 ms | 47.6 ms | 31.9 ms |
 
-Splitting the gap with K5 (16.5 s at B=32, 6.4 s at B=128) under that assumption; the split and
-the per-forward costs are computed in the full results below.
+Splitting that round's gap with K5 (16.5 s at B=32, 6.4 s at B=128) under that assumption; the
+split and the per-forward costs are computed from its file.
 
 - **Prefill, about 33% of the gap at B=32 and 71% at B=128**, now the larger share at B=128.
   Packed prefill runs exactly the 110,213 real prompt tokens, so what is left is a floor per
@@ -642,6 +651,12 @@ the per-forward costs are computed in the full results below.
   elementwise kernels torch.compile would fuse are 8 to 11% of the step. The step also spends 2
   to 4 ms outside the graph's GPU work: block-table copies, the sampler's sync and the Python
   loop over rows.
+
+**The shipped default, Dec 27.** With `min_admit = max(4, B // 16)`, the gap to vLLM shipped is
+15.9 s at B=32 (prefill 5.5 s, 35%; decode 10.4 s, 65%) and 4.0 s at B=128 (prefill 2.0 s and
+decode 2.0 s, 50% each), under the same assumption about vLLM's in-run prefill (full results
+below). Admitting 8 at a time halved the B=128 prefill forwards, which is why prefill is no
+longer most of the B=128 gap.
 
 It is not the scheduler. Both sides take about the same number of steps (2,755 vs 2,716 at
 B=32, 723 vs 733 at B=128), so batching decisions match.
@@ -703,17 +718,22 @@ and K5 measured 2.1× the floor. The microbenchmark's small cases fit in the 48 
 that. The vLLM ratios came in at or above their ranges, because the K3 baseline on this host
 ran 4% faster than in the round the prediction used.
 
-**What's left.** At B=128 the gap is mostly prefill. CUDA graphs for prefill were tried and
-gained little (below): most of that time is GPU work, not host overhead. What remains is to fold
-prefill into the decode step, as vLLM's chunked prefill does, which needs a paged-attention
-kernel for multi-token queries. At B=32 the gap is mostly the decode GEMMs and the work outside
-the graph.
+**What's left.** On the Dec 27 split, two thirds of the B=32 gap is decode, and the B=128 gap is
+half prefill, half decode. In prefill, CUDA graphs were tried and gained little (below): most of
+that time is GPU work, not host overhead. Folding prefill into the decode step, as vLLM's chunked
+prefill does, would need a paged-attention kernel for multi-token queries. In decode, fusing
+q/k/v and gate/up did not move the step (below). The step's larger GEMMs still read their weights
+at 61 to 81% of the L4's bandwidth (the small k and v projections at about a third), and each
+step spends 1.3 to 4.8 ms outside the graph's GPU work (both profiles); how much of either is recoverable is not
+measured.
 
 **Tried, not shipped: fused q/k/v and gate/up GEMMs.** A profile of the default engine's graphed
 decode step, with each projection timed on its own
 ([profile](bench/results/bench_profile_default_20261227T053152Z.json)), put the layer GEMMs at
 69% of the step's GPU time at B=32 and 61% at B=128, with lm_head another 10-12%. k_proj and
-v_proj ran at 84 to 100 GB/s of the L4's 300, and gate/up at 187 to 216 GB/s. vLLM fuses q/k/v
+v_proj ran at 82 to 100 GB/s of the L4's 300, and gate/up at 187 to 216 GB/s. A second profile,
+counting only GEMM kernels under each projection's label, gives the same figures
+([profile](bench/results/bench_profile_default_20261227T064621Z.json)). vLLM fuses q/k/v
 into one projection, so I built that and the gate/up fusion. The code is on the unmerged
 [`fused-gemms-tried`](https://github.com/sbalaji09/mini_vllm/tree/fused-gemms-tried) branch:
 - each layer's q/k/v weights and biases, and its gate/up weights, are concatenated once, before
@@ -723,10 +743,14 @@ into one projection, so I built that and the gate/up fusion. The code is on the 
 - decode runs one GEMM for each pair.
 
 It passed its tests:
-- In fp32 on CPU, fused decode logits are bit-identical to unfused ones.
-- On the GPU, fused logits are within HF bf16's error against fp32 (max 1.12 vs 1.09), graph
-  replay matches eager bit for bit, greedy output diverges from unfused only at bf16 ties, and
-  GRPO's sync reaches the fused graphs.
+- In fp32 on CPU, the HF parameters share storage with the fused tensors at the right offsets,
+  fused decode logits match unfused ones within the test's 1e-4 bound, and the fused engine matches
+  `generate()` token for token ([cpu tests](bench/results/tests_cpu_fused_gemms_20261227T064441Z.json),
+  run on that branch).
+- On the GPU, the fused engine's logit error against fp32 is within 1.25× of HF bf16's own, the
+  test's bound (max 1.12 against HF's 1.09; unfused K5 measured 1.15). Graph replay matches eager
+  bit for bit, greedy output diverges from unfused only at bf16 ties, and GRPO's sync reaches the
+  fused graphs.
 - Three seeded bugs each fail: the HF weights as copies instead of views, k and v swapped, and
   fusing after graph capture
   ([tests](bench/results/bench_tests_20261227T054349Z.json),
@@ -739,14 +763,13 @@ It gains nothing ([vllm](bench/results/bench_vllm_20261227T062955Z.json),
 |---|---|---|
 | tok/s, B=32 | +2.8% (+1.1 to +4.8%) | +0.23% (per rep 0.00, +0.32, +0.38%) |
 | tok/s, B=128 | +2.1% (+0.7 to +3.7%) | −0.18% (per rep −0.12, −0.29, −0.12%) |
-| decode step, B=32 | 18.0 ms (17.6 to 18.4) | 18.70 → 18.59 ms |
-| decode step, B=128 | 24.1 ms (23.4 to 24.6) | 24.92 → 24.92 ms |
+| decode step, B=32 (pre-registered saving applied to this round's unfused step) | 18.0 ms (17.6 to 18.4) | 18.70 → 18.59 ms |
+| decode step, B=128 (same) | 24.1 ms (23.4 to 24.6) | 24.92 → 24.92 ms |
 
-The prediction assumed a larger GEMM would read its weights at the bandwidth of the step's best
-one (down_proj, 221 to 243 GB/s). It doesn't: the fused GEMMs run at about the speed of their
-parts. The gain left in the GEMMs is a better kernel than cuBLAS picks at these shapes, not
-fewer launches. At B=128, the 3.6 ms per step spent outside the graph's GPU work (block-table
-copies, the sampler's sync, the Python loop over rows) is the larger lever.
+The decode step did not move, so the fused GEMMs bought no time. The prediction assumed a larger
+GEMM would read its weights at the bandwidth of the step's best one (down_proj, 221 to 243 GB/s),
+and the step time says it did not. Why was not measured: the fused step was never profiled, so the
+prediction file's second falsifier (the fused GEMMs' own time) is unevaluated.
 
 **Tried, not shipped: CUDA graphs for prefill.** Each eager prefill forward seemed to pay a fixed
 ~47 ms host floor, so I built a prefill path to capture in CUDA graphs. It is on the unmerged
@@ -761,9 +784,11 @@ copies, the sampler's sync, the Python loop over rows) is the larger lever.
 It passed its tests ([tests](bench/results/bench_tests_20261227T052048Z.json), produced on that
 branch):
 - In fp32 on CPU, every prompt's K/V and first-token logits match prefilling it alone (8.0e-6,
-  7.5e-5), padded or not, and nothing outside the prompts' blocks and the scratch slot is written.
-  A mask crossing prompts, positions that don't restart, padding writing a real slot and an
-  off-by-one last index each fail.
+  7.5e-5), padded or not, and nothing outside the prompts' blocks and the scratch slot is written
+  ([cpu tests](bench/results/tests_cpu_prefill_graphs_20261227T064413Z.json), run on that
+  branch). A mask crossing prompts, positions that don't restart, padding writing a real slot and
+  an off-by-one last index each failed those tests when seeded by hand during development; those
+  runs are not recorded in a result file.
 - On the GPU, graph replay is bit-identical to eager on the same inputs, GRPO's in-place weight
   sync reaches the graphs, and greedy output matches the HF path on 20 of 24 prompts, with the
   other 4 diverging at bf16 ties.
@@ -1284,59 +1309,52 @@ Source: [`bench/results/bench_sampler_microbench_20261222T203632Z.json`](bench/r
 
 ### GPU tests
 
-Source: [`bench/results/bench_tests_20261227T054349Z.json`](bench/results/bench_tests_20261227T054349Z.json)
+Source: [`bench/results/bench_tests_20261227T064648Z.json`](bench/results/bench_tests_20261227T064648Z.json)
 
 | test | outcome | seconds |
 |---|---|---|
-| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs[k3]` | passed | 6.113 |
-| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs[k5]` | passed | 1.889 |
-| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs[k5_fused]` | passed | 1.426 |
-| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.402 |
-| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.283 |
+| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs[k3]` | passed | 4.981 |
+| `tests/test_grpo_gpu.py::test_sync_reaches_cuda_graphs[k5]` | passed | 1.826 |
+| `tests/test_grpo_gpu.py::test_trainer_logprobs_track_the_engine_after_sync` | passed | 5.344 |
+| `tests/test_kernel_engine.py::test_t2a_single_decode_step` | passed | 0.286 |
 | `tests/test_kernel_engine.py::test_decode_logits_vs_hf[k3]` | passed | 0.002 |
-| `tests/test_kernel_engine.py::test_decode_logits_vs_hf[k5]` | passed | 0.001 |
-| `tests/test_kernel_engine.py::test_decode_logits_vs_hf[k5_fused]` | passed | 0.002 |
-| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.217 |
-| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.301 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8-k3]` | passed | 1.769 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8-k5]` | passed | 1.762 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8-k5_fused]` | passed | 1.598 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6-k3]` | passed | 1.633 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6-k5]` | passed | 1.612 |
-| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6-k5_fused]` | passed | 1.532 |
-| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.027 |
-| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.411 |
-| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.051 |
-| `tests/test_kernel_engine.py::test_packed_prefill_engine_vs_padded` | passed | 8.911 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.589 |
-| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 4.827 |
-| `tests/test_kernel_engine.py::test_gqa_attention_engine_vs_k3` | passed | 8.134 |
-| `tests/test_kernel_engine.py::test_fused_gemms_engine_vs_unfused` | passed | 8.309 |
-| `tests/test_kernel_engine.py::test_fusing_after_graph_capture_is_refused` | passed | 17.647 |
-| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs[k3]` | passed | 11.099 |
-| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs[k5]` | passed | 10.731 |
-| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs[k5_fused]` | passed | 10.359 |
-| `tests/test_kernels.py::test_k0_softmax` | passed | 0.117 |
-| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.343 |
-| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.237 |
-| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.253 |
-| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.019 |
+| `tests/test_kernel_engine.py::test_decode_logits_vs_hf[k5]` | passed | 0.002 |
+| `tests/test_kernel_engine.py::test_t2b_kernel_engine_vs_scheduler` | passed | 17.996 |
+| `tests/test_kernel_engine.py::test_cuda_graph_engine_vs_eager` | passed | 12.654 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8-k3]` | passed | 1.771 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[8-k5]` | passed | 1.715 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6-k3]` | passed | 1.618 |
+| `tests/test_kernel_engine.py::test_cuda_graph_logits_vs_eager[6-k5]` | passed | 1.714 |
+| `tests/test_kernel_engine.py::test_small_pool_defers_admission_and_never_leaks` | passed | 10.028 |
+| `tests/test_kernel_engine.py::test_batched_prefill_matches_serial` | passed | 0.422 |
+| `tests/test_kernel_engine.py::test_batched_prefill_engine_vs_serial` | passed | 9.32 |
+| `tests/test_kernel_engine.py::test_packed_prefill_engine_vs_padded` | passed | 8.574 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_layout_and_block_count` | passed | 0.562 |
+| `tests/test_kernel_engine.py::test_prompt_sharing_matches_separate_requests` | passed | 3.988 |
+| `tests/test_kernel_engine.py::test_gqa_attention_engine_vs_k3` | passed | 8.272 |
+| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs[k3]` | passed | 10.902 |
+| `tests/test_kernel_engine.py::test_seeded_sampling_reproduces_under_cuda_graphs[k5]` | passed | 10.665 |
+| `tests/test_kernels.py::test_k0_softmax` | passed | 0.149 |
+| `tests/test_kernels.py::test_k1_flash_decode` | passed | 0.36 |
+| `tests/test_kernels.py::test_k2_paged_decode` | passed | 0.247 |
+| `tests/test_kernels.py::test_k3_batched_gqa_fp32` | passed | 0.26 |
+| `tests/test_kernels.py::test_k3_bf16_vs_fp32_reference` | passed | 0.017 |
 | `tests/test_kernels.py::test_k3_bf16_tolerance_catches_a_wrong_block` | passed | 0.008 |
-| `tests/test_kernels.py::test_k5_gqa_fp32[1]` | passed | 0.59 |
-| `tests/test_kernels.py::test_k5_gqa_fp32[2]` | passed | 0.879 |
-| `tests/test_kernels.py::test_k5_gqa_fp32[4]` | passed | 1.503 |
-| `tests/test_kernels.py::test_k5_bf16_vs_fp32_reference[1]` | passed | 0.312 |
+| `tests/test_kernels.py::test_k5_gqa_fp32[1]` | passed | 0.583 |
+| `tests/test_kernels.py::test_k5_gqa_fp32[2]` | passed | 0.87 |
+| `tests/test_kernels.py::test_k5_gqa_fp32[4]` | passed | 1.499 |
+| `tests/test_kernels.py::test_k5_bf16_vs_fp32_reference[1]` | passed | 0.313 |
 | `tests/test_kernels.py::test_k5_bf16_vs_fp32_reference[2]` | passed | 0.015 |
-| `tests/test_kernels.py::test_k5_bf16_vs_fp32_reference[4]` | passed | 0.428 |
+| `tests/test_kernels.py::test_k5_bf16_vs_fp32_reference[4]` | passed | 0.417 |
 | `tests/test_kernels.py::test_real_rows_ignore_table_width_and_padding_rows[k3]` | passed | 0.009 |
 | `tests/test_kernels.py::test_real_rows_ignore_table_width_and_padding_rows[k5]` | passed | 0.008 |
-| `tests/test_kernels.py::test_k5_bf16_tolerance_catches_a_wrong_block` | passed | 0.014 |
+| `tests/test_kernels.py::test_k5_bf16_tolerance_catches_a_wrong_block` | passed | 0.013 |
 | `tests/test_kernels.py::test_k4_argmax_logprob` | passed | 0.004 |
-| `tests/test_kernels.py::test_sampler_mixed_batch_matches_its_parts` | passed | 0.025 |
+| `tests/test_kernels.py::test_sampler_mixed_batch_matches_its_parts` | passed | 0.023 |
 
 ### Numerical checks (GPU)
 
-Source: [`bench/results/bench_tests_20261227T054349Z.json`](bench/results/bench_tests_20261227T054349Z.json)
+Source: [`bench/results/bench_tests_20261227T064648Z.json`](bench/results/bench_tests_20261227T064648Z.json)
 
 | check | measured | tolerance |
 |---|---|---|
