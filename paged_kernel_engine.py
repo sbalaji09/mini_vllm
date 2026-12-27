@@ -309,22 +309,33 @@ SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1, p
                     gqa_attention=False)
 
 
+def default_min_admit(max_batch_size):
+    """Wait for about 1/16 of the batch (6%) to be free before admitting, and at least 4. Each prefill
+    forward pays a fixed host floor (~47 ms), so larger admissions save forwards, while slots idle as
+    they wait; holding the idle share constant is what the measurements reward. It reproduces the
+    best measured setting at the two batch sizes measured (bench_admit_20261227T043716Z.json): 8 at
+    B=128 (+6.6% tok/s over 4, 16 gave +5.6%) and 4 at B=32 (8 gave -0.25%). Other batch sizes are
+    an untested interpolation."""
+    return max(4, max_batch_size // 16)
+
+
 class PagedKernelEngine:
     def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=DEVICE == "cuda",
-                 max_seq_len=2048, prefill_batch_tokens=2048, min_admit=4, packed_prefill=True,
+                 max_seq_len=2048, prefill_batch_tokens=2048, min_admit=None, packed_prefill=True,
                  gqa_attention=True):
         """Defaults are the fastest measured configuration; SERIAL_EAGER gives the old one.
         prefill_batch_tokens: token budget for one batched prefill forward (padding included
         unless packed); None prefills each request alone. min_admit: while rows are running, wait until this many
         slots are free (or the queue is shorter) before admitting, so admissions share a
-        prefill forward instead of paying one each. 1 admits as soon as any slot frees.
+        prefill forward instead of paying one each. 1 admits as soon as any slot frees; None
+        takes default_min_admit(max_batch_size).
         packed_prefill: a batched prefill forward runs its prompts as one unpadded sequence
         with a block-diagonal causal mask; prefill_batch_tokens then counts real tokens.
         gqa_attention: decode attention through K5 (one program per sequence and KV head)
         instead of K3 (one per query head)."""
         self.max_batch_size = max_batch_size
         self.prefill_batch_tokens = prefill_batch_tokens
-        self.min_admit = min_admit
+        self.min_admit = default_min_admit(max_batch_size) if min_admit is None else min_admit
         self.packed_prefill = packed_prefill
         # one (tokens run, padding included; real prompt tokens; seconds) per prefill forward
         self.prefill_log = []
@@ -380,6 +391,7 @@ class PagedKernelEngine:
         free_slots = self.max_batch_size - len(self.running)
         if not self.waiting or free_slots == 0:
             return
+        # a queue shorter than min_admit is admitted as soon as it fits, so low load waits for nothing
         if self.running and free_slots < min(self.min_admit, len(self.waiting)):
             return
         # Take requests FIFO while slots and KV blocks last. Admission reserves every block a
