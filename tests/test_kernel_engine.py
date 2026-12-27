@@ -49,11 +49,14 @@ def _attn(name):
     return {"k3": None, "k5": pke.paged_decode_gqa}[name]
 
 
-@pytest.fixture(scope="module", params=["k3", "k5"])
+@pytest.fixture(scope="module", params=["k3", "k5", "k5_fused"])
 def logit_errors(request):
     """Per (prompt, step) logit comparisons along one fp32-greedy token stream."""
     import paged_kernel_engine as pke
-    attn = _attn(request.param)
+    attn = _attn(request.param.removesuffix("_fused"))
+    fused = request.param.endswith("_fused")
+    if fused:
+        pke.fuse_weights()
     from engine import MODEL, model
     from transformers import AutoModelForCausalLM
     m32 = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).cuda().eval()
@@ -74,7 +77,7 @@ def logit_errors(request):
         for step in range(LOGIT_STEPS):
             for t in tables:
                 assert t.append_token()
-            k = pke.decode_logits(kv, torch.cat(toks), tables, attn).float()
+            k = pke.decode_logits(kv, torch.cat(toks), tables, attn, fused).float()
             nxt = []
             for i in range(len(prompts)):
                 h16 = model(input_ids=toks[i], past_key_values=caches16[i], use_cache=True).logits[0, -1].float()
@@ -198,7 +201,7 @@ def test_cuda_graph_engine_vs_eager(measure):
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
 
 
-@pytest.mark.parametrize("kernel", ["k3", "k5"])
+@pytest.mark.parametrize("kernel", ["k3", "k5", "k5_fused"])
 @pytest.mark.parametrize("rows", [8, 6])   # 8 fills the 8-row bucket exactly; 6 is padded to it
 def test_cuda_graph_logits_vs_eager(rows, kernel, measure):
     """Teacher-forced decode on two identically filled pools, one eager, one through the
@@ -207,8 +210,10 @@ def test_cuda_graph_logits_vs_eager(rows, kernel, measure):
     import paged_kernel_engine as pke
     prompts = _dolly(rows)
     pools = [pke._new_pool(num_blocks=512) for _ in range(2)]
-    attn = _attn(kernel)
-    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048, attn=attn)
+    attn, fused = _attn(kernel.removesuffix("_fused")), kernel.endswith("_fused")
+    if fused:
+        pke.fuse_weights()
+    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048, attn=attn, fused=fused)
     pools[0].allocator.allocate()          # mirror the scratch block so block ids line up
     tables, toks = [[], []], []
     with torch.no_grad():
@@ -223,7 +228,7 @@ def test_cuda_graph_logits_vs_eager(rows, kernel, measure):
             for side in (0, 1):
                 for t in tables[side]:
                     assert t.append_token()
-            e = pke.decode_logits(pools[0], last, tables[0], attn).float()
+            e = pke.decode_logits(pools[0], last, tables[0], attn, fused).float()
             g = graphs(last, tables[1]).float()
             max_abs = max(max_abs, (e - g).abs().max().item())
             top1_same += int((e.argmax(-1) == g.argmax(-1)).all())
@@ -420,8 +425,39 @@ def test_gqa_attention_engine_vs_k3(measure):
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
 
 
-@pytest.mark.parametrize("gqa_attention", [False, True], ids=["k3", "k5"])
-def test_seeded_sampling_reproduces_under_cuda_graphs(gqa_attention, measure):
+def test_fused_gemms_engine_vs_unfused(measure):
+    """a = the default engine, b = the same with q/k/v and gate/up fused. Same values in different GEMM
+    shapes: in bf16 every divergence must be a tie; correctness is proven in fp32 on CPU."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts = _dolly(T2B_PROMPTS)
+    unfused = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048), prompts)
+    eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, fused_gemms=True)
+    free0 = eng.kv.allocator.num_free()
+    fused = _greedy(eng, prompts)
+    assert eng.kv.allocator.num_free() == free0, "KV blocks leaked"
+    _summarize_divergence(measure, _divergence_report(prompts, unfused, fused),
+                          n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
+
+
+def test_fusing_after_graph_capture_is_refused():
+    """Graphs captured over the unfused weights would replay against storage fusing frees, so
+    fuse_weights() must refuse while any are alive. In a fresh process: earlier tests may already
+    have fused this one's weights."""
+    import subprocess, sys
+    script = (
+        "import paged_kernel_engine as pke\n"
+        "eng = pke.PagedKernelEngine(max_batch_size=2, num_blocks=64, cuda_graphs=True)\n"
+        "try:\n"
+        "    pke.fuse_weights()\n"
+        "except RuntimeError as e:\n"
+        "    print('REFUSED', e)\n")
+    p = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-2000:]
+    assert "REFUSED" in p.stdout, p.stdout[-2000:]
+
+
+@pytest.mark.parametrize("variant", ["k3", "k5", "k5_fused"])
+def test_seeded_sampling_reproduces_under_cuda_graphs(variant, measure):
     """Same prompts, same seeds, same configuration (graphs, batched prefill): identical tokens
     and logprobs. Then the same requests at a different batch size, to measure (not assert)
     how often bf16 batch-shape noise changes a sample."""
@@ -429,7 +465,8 @@ def test_seeded_sampling_reproduces_under_cuda_graphs(gqa_attention, measure):
     prompts = _dolly(8)
 
     def run(B):
-        eng = PagedKernelEngine(max_batch_size=B, num_blocks=2048, gqa_attention=gqa_attention)
+        eng = PagedKernelEngine(max_batch_size=B, num_blocks=2048, gqa_attention=variant != "k3",
+                                fused_gemms=variant == "k5_fused")
         reqs = [r for i, p in enumerate(prompts)
                 for r in eng.submit_group(p, 4, max_new_tokens=48, temperature=1.0, seed=i)]
         eng.run()

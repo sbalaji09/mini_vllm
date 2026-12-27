@@ -62,6 +62,9 @@ KERNEL_VARIANTS = {
     # B=128); paged_kernel_graphs_packed_gqa above pins 4, as the results measured with it did
     "paged_kernel_graphs_packed_gqa_rule": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": None,
                                             "packed_prefill": True, "gqa_attention": True},
+    # the default with q/k/v and gate/up fused into one GEMM each in decode
+    "paged_kernel_graphs_packed_gqa_rule_fused": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": None,
+                                                  "packed_prefill": True, "gqa_attention": True, "fused_gemms": True},
     # waiting for 8 / 16 free slots before admitting: fewer, larger prefill forwards (each pays a
     # fixed host floor), at the cost of slots idling meanwhile
     "paged_kernel_graphs_packed_gqa_min8": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 8,
