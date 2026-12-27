@@ -342,14 +342,19 @@ def test_packed_prefill_engine_vs_padded(measure):
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
 
 
-def _prefill_case(n_prompts, total=None):
-    """Dolly prompts as token ids, the last one cut so they sum to `total` tokens if given."""
+def _prefill_case(total):
+    """Dolly prompts as token ids, taken in order until they reach `total` tokens, the last one cut
+    so they sum to exactly `total`."""
     from engine import tok
-    seqs = [tok(tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True,
-                                        tokenize=False))["input_ids"] for p in _dolly(n_prompts)]
-    if total is not None:
-        seqs[-1] = seqs[-1][:total - sum(map(len, seqs[:-1]))]
-        assert sum(map(len, seqs)) == total and len(seqs[-1]) > 0
+    seqs, n = [], 0
+    for p in _dolly(64):
+        if n >= total:
+            break
+        ids = tok(tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True,
+                                          tokenize=False))["input_ids"][:total - n]
+        seqs.append(ids)
+        n += len(ids)
+    assert n == total and len(seqs) > 1
     return seqs
 
 
@@ -376,7 +381,7 @@ def test_prefill_graph_matches_eager(total, measure):
     forward on the unpadded group, padding is held to bf16 noise: same first-token argmax and the
     graph padding bound."""
     import paged_kernel_engine as pke
-    seqs = _prefill_case(8, total)
+    seqs = _prefill_case(total)
     pools = [pke._new_pool(num_blocks=512) for _ in range(3)]
     graphs = pke.PrefillGraphs(pools[1], max_rows=8)
     for p in (pools[0], pools[2]):

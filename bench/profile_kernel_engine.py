@@ -394,10 +394,11 @@ def prefill_microbench(targets=(64, 128, 256, 430, 512, 768, 1024, 1536, 2048), 
     import ab_benchmark as ab
     import paged_kernel_engine as pke
     ids = ab.prompt_ids(ab.load_prompts(workload, 200))
-    engines = {"hf": pke.PagedKernelEngine(max_batch_size=128, num_blocks=8192, cuda_graphs=False),
-               "owned_eager": pke.PagedKernelEngine(max_batch_size=128, num_blocks=8192, cuda_graphs=False,
+    # 512 blocks hold any group of up to 2048 tokens; three larger pools ran the L4 out of memory
+    engines = {"hf": pke.PagedKernelEngine(max_batch_size=64, num_blocks=512, cuda_graphs=False),
+               "owned_eager": pke.PagedKernelEngine(max_batch_size=64, num_blocks=512, cuda_graphs=False,
                                                     prefill_graphs=True),
-               "owned_graph": pke.PagedKernelEngine(max_batch_size=128, num_blocks=8192, prefill_graphs=True)}
+               "owned_graph": pke.PagedKernelEngine(max_batch_size=64, num_blocks=512, prefill_graphs=True)}
     out = {}
     for target in targets:
         group, n = [], 0
