@@ -26,7 +26,7 @@ triton 3.7.0, transformers 5.10.2.
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× the old static baseline** (most of that is implementation, not scheduling: on the same engine the capacity gap is about 1.25×), P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | Greedy sampler in one Triton pass (K4: argmax and its logprob per row, no [rows, vocab] fp32 copy) | 2.279 → 0.066 ms at 128 rows, 0.177 → 0.061 ms at 32; argmax identical, logprob within 4.8e-7. In the vLLM comparison the B=128 decode step drops 1.8 to 2.2 ms (33.3 and 33.7 ms in the two old-sampler rounds, 31.4 ms with K4), against the 2.2 ms the microbenchmark predicts; at B=32 the gain is inside host drift | [sampler](bench/results/bench_sampler_microbench_20261222T203632Z.json), [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
-| vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **75.5% of vLLM's throughput at B=32 and 85.3% at B=128**, as the engine ships by default (78% and 83% of vLLM with my KV budget, which ran 3.5% slower and 2.9% faster than shipped this round). 1,302.1 ± 8.8 vs 1,724.9 ± 7.1 tok/s (vLLM as shipped) and 1,666.4 ± 39.8 (vLLM with my KV budget, no prefix caching) at B=32. 3,012.0 ± 8.7 vs 3,532.0 ± 16.8 and 3,634.6 ± 14.4 at B=128. See [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261227T062955Z.json) |
+| vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **75.5% of vLLM's throughput at B=32 and 85.3% at B=128**, as the engine ships by default (78% and 83% of vLLM with my KV budget, which ran 3.4% slower and 2.9% faster than shipped this round). 1,302.1 ± 8.8 vs 1,724.9 ± 7.1 tok/s (vLLM as shipped) and 1,666.4 ± 39.8 (vLLM with my KV budget, no prefix caching) at B=32. 3,012.0 ± 8.7 vs 3,532.0 ± 16.8 and 3,634.6 ± 14.4 at B=128. See [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261227T062955Z.json) |
 | Decode attention, K5 vs K3: one program per (sequence, KV head) loads each K/V tile once for its 6 query heads, instead of once per query head; same round | **Throughput +9.6% at B=32 (1,187.6 → 1,302.1 tok/s) and +15.6% at B=128 (2,470.0 → 2,855.1)**, decode step 21.1 → 18.8 ms and 31.0 → 24.6 ms, P99 latency 70.0 → 63.9 s and 33.8 → 29.3 s. Attention per step 4.2 → 1.4 ms (B=32) and 11.4 → 4.1 ms (B=128). Error equal to PyTorch's bf16 SDPA. B=32 landed inside its pre-registered ranges; B=128 missed (attention at 2.1× its bandwidth floor, not the predicted 1.2×) | [vllm](bench/results/bench_vllm_20261225T055049Z.json), [profile](bench/results/bench_profile_graph_20261225T051536Z.json), [prediction](bench/attention_prediction.md) |
 | Admission threshold, `min_admit` 4 vs 8 vs 16 at B=128 and 4 vs 8 at B=32, same round, closed loop | **8 is 6.6% faster at B=128** (2,842.9 → 3,029.3 tok/s, P99 TTFT 26.4 → 24.6 s); 8 at B=32 changes nothing (−0.25%). B=128 at 16 landed inside its pre-registered range; B=128 at 8 and B=32 at 8 came in under theirs by less than 0.1 points. The default is now `max(4, B // 16)`, fitted to pick the best measured setting at both batch sizes (others untested) | [admit](bench/results/bench_admit_20261227T043716Z.json), [prediction](bench/min_admit_prediction.md) |
 | Packed prefill: each forward runs its prompts back to back without padding, under a block-diagonal causal mask, vs left-padded batches, same round | Prefill tokens per real token 2.56 → **1.00** (B=32) and 2.44 → **1.00** (B=128). In-run prefill 24.0 → 13.7 s and 22.0 → 12.4 s. **Throughput +14.4% at B=32 (996.1 → 1,139.3 tok/s) and +28.3% at B=128 (1,850.9 → 2,374.9)**, P99 latency 83.6 → 73.0 s and 45.3 → 35.1 s. The throughput gain landed inside its pre-registered range, at the slow end; prefill time and absolute tok/s came in outside theirs, because each forward has a 50 ms floor the model put at 31 ms and this round's host ran slower | [vllm](bench/results/bench_vllm_20261223T194204Z.json), [prediction](bench/prefill_prediction.md) |
@@ -97,8 +97,9 @@ section) made it the fastest engine here.
   memory-bound. The KV cache makes decode tractable: cache K and V, which every future query
   reuses, not Q, which is used once.
 - **Why batching helps.** Decode pays a fixed cost per step, so batching spreads it across B
-  sequences. On a GPU that fixed cost is the weight reload. In this codebase it is also the
-  Python work per step, because the engines are host-bound (see the profile below).
+  sequences. On a GPU that fixed cost is the weight reload. In this codebase it was also the
+  Python work per step, until CUDA graphs made the kernel engine's decode step mostly GPU time
+  (see the profile below).
 - **Static batching wastes the GPU in two places.** Short prompts get padded to the longest
   one, and short sequences wait until the longest sequence in their batch finishes.
 - **Continuous batching** schedules at the token level: it admits and retires sequences every
@@ -276,9 +277,10 @@ bf16, greedy generation over 24 prompts matches the padded engine exactly for 16
 divergence in the other 8 is a bf16 tie ([tests](bench/results/bench_tests_20261223T190622Z.json)).
 End to end it gains 14.4% at B=32 and 28.3% at B=128 ([Against real vLLM](#against-real-vllm)).
 
-**Admission threshold scaled with the batch.** With prefill packed, each forward still pays a
-fixed host floor: about 47 ms however few tokens it runs. Mid-run at B=128 an admission brings
-about 430 real tokens, so most forwards sit on that floor. Waiting for more free slots
+**Admission threshold scaled with the batch.** With prefill packed, each forward still costs at
+least about 47 ms however few tokens it runs (host time under ~256 tokens, mostly GPU work at a
+typical ~500-token admission; see "Tried, not shipped" below). Mid-run at B=128 an admission
+brings about 430 real tokens, so most forwards sit near that minimum. Waiting for more free slots
 (`min_admit`) means fewer, larger forwards, but slots idle while the engine waits. I predicted
 the trade from a replay of the recorded schedule before measuring it
 ([prediction](bench/min_admit_prediction.md), [`bench/min_admit_sim.py`](bench/min_admit_sim.py)).
@@ -591,7 +593,7 @@ use on the device after each pass.
 **Matched** turns prefix caching off, uses 16-token blocks, caps the pool to my engine's block
 count with `num_gpu_blocks_override` (2,248 blocks at B=32, 8,968 at B=128; the prefill-only
 passes reuse that pool) and sets max_model_len to my engine's 2,048. vLLM refuses to start a
-pool that small with its default 32,768. Through Dec 25 the two came out within 1% of each other;
+pool that small with its default 32,768. Through Dec 25 the two came out within 1.4% of each other (within 0.7% at B=32);
 on Dec 27 they were 3.5% apart at B=32 (shipped faster) and 2.9% at B=128 (matched faster). Qwen's
 chat-template prefix is shorter than one 64-token block, so the prefix cache served 0
 tokens, and at these batch sizes neither pool fills. The gap is engine efficiency, not
@@ -623,14 +625,15 @@ decode figure and the split below are estimates.
 Splitting that round's gap with K5 (16.5 s at B=32, 6.4 s at B=128) under that assumption; the
 split and the per-forward costs are computed from its file.
 
-- **Prefill, about 33% of the gap at B=32 and 71% at B=128**, now the larger share at B=128.
+- **Prefill, about 33% of the gap at B=32 and 71% at B=128**, the larger share at B=128 in that round.
   Packed prefill runs exactly the 110,213 real prompt tokens, so what is left is a floor per
   forward. Every forward that runs 512 tokens or fewer takes a median 46 ms whatever its size
   (50 ms on the Dec 23 host), and above 1,024 tokens each token costs a steady 81 to 83 µs.
   A step mid-run admits about 5 prompts, a median of about 430 real tokens, so most packed
   forwards sit on the floor: 218 forwards took 11.9 s at B=32. The Dec 18 profile puts most of
   a lone prompt's admit in the eager HuggingFace forward's host time (about 1,300 kernel
-  launches issued from Python), the cost CUDA graphs removed from decode; the logged time also
+  launches issued from Python), the cost CUDA graphs removed from decode, though a typical
+  ~500-token admission is mostly GPU work (see "Tried, not shipped" below); the logged time also
   covers the K/V write and the first-token sample. My prefill also still stalls decode, which
   is why TPOT p50 sits above the decode step.
 - **Decode, about 67% at B=32 and 29% at B=128.** My decode step costs about 1.25× vLLM's at
@@ -655,11 +658,12 @@ split and the per-forward costs are computed from its file.
 **The shipped default, Dec 27.** With `min_admit = max(4, B // 16)`, the gap to vLLM shipped is
 15.9 s at B=32 (prefill 5.5 s, 35%; decode 10.4 s, 65%) and 4.0 s at B=128 (prefill 2.0 s and
 decode 2.0 s, 50% each), under the same assumption about vLLM's in-run prefill (full results
-below). Admitting 8 at a time halved the B=128 prefill forwards, which is why prefill is no
-longer most of the B=128 gap.
+below). Admitting 8 at a time cut the B=128 prefill forwards from 172 to 99 and in-run prefill
+from 11.6 to 9.6 s. vLLM's prefill-only pass was also 0.6 s slower this round (7.6 against 7.0 s),
+and without both changes prefill would still be most of the B=128 gap.
 
-It is not the scheduler. Both sides take about the same number of steps (2,755 vs 2,716 at
-B=32, 723 vs 733 at B=128), so batching decisions match.
+It is not the scheduler. Both sides take about the same number of steps (Dec 27: 2,760 against
+2,714 at B=32, 729 against 735 at B=128), so batching decisions match.
 
 **Packed prefill against its prediction.** Before the GPU run I committed a prediction from
 replaying the recorded admissions ([prediction](bench/prefill_prediction.md),
@@ -731,8 +735,9 @@ measured.
 decode step, with each projection timed on its own
 ([profile](bench/results/bench_profile_default_20261227T053152Z.json)), put the layer GEMMs at
 69% of the step's GPU time at B=32 and 61% at B=128, with lm_head another 10-12%. k_proj and
-v_proj ran at 82 to 100 GB/s of the L4's 300, and gate/up at 187 to 216 GB/s. A second profile,
-counting only GEMM kernels under each projection's label, gives the same figures
+v_proj ran at 84 to 100 GB/s of the L4's 300, and gate/up at 187 to 216 GB/s. A second profile,
+counting only GEMM kernels under each projection's label, gives the same per-projection times
+(k and v at 82 to 100 GB/s)
 ([profile](bench/results/bench_profile_default_20261227T064621Z.json)). vLLM fuses q/k/v
 into one projection, so I built that and the gate/up fusion. The code is on the unmerged
 [`fused-gemms-tried`](https://github.com/sbalaji09/mini_vllm/tree/fused-gemms-tried) branch:
@@ -766,10 +771,9 @@ It gains nothing ([vllm](bench/results/bench_vllm_20261227T062955Z.json),
 | decode step, B=32 (pre-registered saving applied to this round's unfused step) | 18.0 ms (17.6 to 18.4) | 18.70 → 18.59 ms |
 | decode step, B=128 (same) | 24.1 ms (23.4 to 24.6) | 24.92 → 24.92 ms |
 
-The decode step did not move, so the fused GEMMs bought no time. The prediction assumed a larger
-GEMM would read its weights at the bandwidth of the step's best one (down_proj, 221 to 243 GB/s),
-and the step time says it did not. Why was not measured: the fused step was never profiled, so the
-prediction file's second falsifier (the fused GEMMs' own time) is unevaluated.
+The decode step saved 0.11 ms at B=32 and nothing at B=128, below even the prediction's low end
+(0.25 and 0.29 ms). Why was not measured: the fused step was never profiled, so the prediction
+file's second falsifier (the fused GEMMs' own time) is unevaluated.
 
 **Tried, not shipped: CUDA graphs for prefill.** Each eager prefill forward seemed to pay a fixed
 ~47 ms host floor, so I built a prefill path to capture in CUDA graphs. It is on the unmerged
@@ -822,7 +826,9 @@ in a run by the faster of the two owned paths at its size:
   nats, against 0.013 overall), which are the tokens where sampling explores. The clipped ratio
   absorbs it; nothing here reduces it.
 - No HTTP API. Callers use the Python engine directly.
-- The engines are host-bound. Python work per step, not GPU time, limits throughput.
+- The older engines (`scheduler.py`, `paged_engine.py`) are host-bound: Python work per step, not
+  GPU time, limits their throughput. The kernel engine's graphed decode step is 86 to 93% GPU time
+  ([profile](bench/results/bench_profile_default_20261227T053152Z.json)).
 - No preemption. When the paged pool runs out, `paged_kernel_engine.py` delays admission
   until blocks free up. Admission reserves every block a sequence can reach (prompt +
   max_new_tokens), so a row never runs out mid-decode; the cost is lower concurrency when most
@@ -837,8 +843,9 @@ in a run by the faster of the two owned paths at its size:
   logits differed by 0 or 0.125.
 - Static batching cannot run above B=32 on the Dolly prompts (full prefill logits). The
   batch-size sweep compares only the continuous engines.
-- Prefill runs eager, so every prefill forward pays a ~50 ms host floor however few tokens
-  it runs; mid-run, most forwards are that small. One GPU.
+- Prefill runs eager: every prefill forward costs at least ~47 ms however few tokens it runs,
+  host time only under ~256 tokens. CUDA graphs for it were tried and gained little (see above).
+  One GPU.
 - CUDA graphs cover decode only, up to 2048 tokens per sequence (the graphs' fixed block-table
   width). Longer sequences fall back to eager decode.
 
