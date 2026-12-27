@@ -412,6 +412,9 @@ def prefill_microbench(targets=(64, 128, 256, 430, 512, 768, 1024, 1536, 2048), 
     for name, kw in builds.items():
         eng = pke.PagedKernelEngine(max_batch_size=64, num_blocks=512, **kw)
         for target, group in groups.items():
+            # the engine reaches _prefill from _admit, under no_grad; called directly with autograd
+            # on, the K/V copied into the pool keeps every iteration's graph alive
+            @torch.no_grad()
             def call(_):
                 reqs = [pke.Req(next(eng._ids), p, max_new_tokens=2, prompt_ids=p, generator=pke._generator(0))
                         for p in group]
