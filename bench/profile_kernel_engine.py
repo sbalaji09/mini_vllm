@@ -390,16 +390,14 @@ def prefill_microbench(targets=(64, 128, 256, 430, 512, 768, 1024, 1536, 2048), 
     """Wall time of PagedKernelEngine._prefill on one packed group of Dolly prompts cut to `target`
     real tokens, through three engines: HF forward + write_prompts (today), _prefill_forward eager,
     and _prefill_forward replayed from PrefillGraphs. Each call admits fresh tables, samples the
-    first tokens (greedy) and ends in a host sync, as in a run; the tables are freed after it."""
+    first tokens (greedy) and ends in a host sync, as in a run; the tables are freed after it.
+    Engines are built one at a time and freed after their sweep; allocated and peak CUDA memory are
+    recorded per size."""
+    import gc
     import ab_benchmark as ab
     import paged_kernel_engine as pke
     ids = ab.prompt_ids(ab.load_prompts(workload, 200))
-    # 512 blocks hold any group of up to 2048 tokens; three larger pools ran the L4 out of memory
-    engines = {"hf": pke.PagedKernelEngine(max_batch_size=64, num_blocks=512, cuda_graphs=False),
-               "owned_eager": pke.PagedKernelEngine(max_batch_size=64, num_blocks=512, cuda_graphs=False,
-                                                    prefill_graphs=True),
-               "owned_graph": pke.PagedKernelEngine(max_batch_size=64, num_blocks=512, prefill_graphs=True)}
-    out = {}
+    groups = {}
     for target in targets:
         group, n = [], 0
         for p in ids:
@@ -407,19 +405,32 @@ def prefill_microbench(targets=(64, 128, 256, 430, 512, 768, 1024, 1536, 2048), 
                 break
             group.append(p[:target - n])
             n += len(group[-1])
-        row = {"real_tokens": n, "prompts": len(group),
-               "bucket": engines["owned_graph"].pgraphs.bucket(n, len(group))}
-        for name, eng in engines.items():
+        groups[target] = group
+    builds = {"hf": dict(cuda_graphs=False), "owned_eager": dict(cuda_graphs=False, prefill_graphs=True),
+              "owned_graph": dict(prefill_graphs=True)}
+    out = {str(t): {"real_tokens": sum(map(len, g)), "prompts": len(g)} for t, g in groups.items()}
+    for name, kw in builds.items():
+        eng = pke.PagedKernelEngine(max_batch_size=64, num_blocks=512, **kw)
+        for target, group in groups.items():
             def call(_):
-                reqs = [pke.Req(next(eng._ids), p, max_new_tokens=2, prompt_ids=p, generator=pke._generator(0)) for p in group]
+                reqs = [pke.Req(next(eng._ids), p, max_new_tokens=2, prompt_ids=p, generator=pke._generator(0))
+                        for p in group]
                 eng._prefill(reqs)
                 for r in reqs:
                     r.table.free_all()
                 eng.running.clear()
                 eng.completed.clear()
+            torch.cuda.reset_peak_memory_stats()
             call(None)
+            row = out[str(target)]
             row[name] = _timed(call, iters)
-        out[str(target)] = row
+            row[name]["allocated_mb"] = round(torch.cuda.memory_allocated() / 2**20)
+            row[name]["peak_mb"] = round(torch.cuda.max_memory_allocated() / 2**20)
+            if name == "owned_graph":
+                row["bucket"] = eng.pgraphs.bucket(row["real_tokens"], len(group))
+        del eng
+        gc.collect()
+        torch.cuda.empty_cache()
     return {"config": {"targets": list(targets), "workload": workload, "iters": iters, "dtype": "bfloat16",
                        "buckets": list(pke.PrefillGraphs.BUCKETS)},
             "prefill_microbench": out}
