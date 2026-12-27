@@ -669,6 +669,48 @@ CUDA graphs or torch.compile, or fold it into the decode step the way vLLM's chu
 does (that needs a paged-attention kernel for multi-token queries). At B=32 it is mostly the
 decode GEMMs and the work outside the graph.
 
+**Tried, not shipped: CUDA graphs for prefill.** Each eager prefill forward seemed to pay a fixed
+~47 ms host floor, so I built a prefill path to capture in CUDA graphs. It is on the unmerged
+[`prefill-graphs`](https://github.com/sbalaji09/mini_vllm/tree/prefill-graphs) branch:
+- the model's own modules, with SDPA under the packed block-diagonal causal mask;
+- K/V written straight into the pool through the slot mapping, with no DynamicCache and no
+  `write_prompts` copy;
+- logits only at each prompt's last token;
+- one graph per packed-token bucket (256 to 2048), with padding tokens that see only themselves and
+  write only a scratch slot.
+
+It passed its tests ([tests](bench/results/bench_tests_20261227T052048Z.json), produced on that
+branch):
+- In fp32 on CPU, every prompt's K/V and first-token logits match prefilling it alone (8.0e-6,
+  7.5e-5), padded or not, and nothing outside the prompts' blocks and the scratch slot is written.
+  A mask crossing prompts, positions that don't restart, padding writing a real slot and an
+  off-by-one last index each fail.
+- On the GPU, graph replay is bit-identical to eager on the same inputs, GRPO's in-place weight
+  sync reaches the graphs, and greedy output matches the HF path on 20 of 24 prompts, with the
+  other 4 diverging at bf16 ties.
+
+The microbenchmark is why it isn't shipped
+([microbenchmark](bench/results/bench_prefill_microbench_20261227T052101Z.json)). One prefill
+forward, by real tokens:
+
+| real tokens | HF prefill (today) | owned, eager | owned, graph replay |
+|---|---|---|---|
+| 64 to 256 | 44 ms | 38 ms | 25 ms (256 bucket) |
+| 430 to 512 | 44 ms | 40 to 42 ms | 39 to 40 ms (512 bucket) |
+| 768 | 57 ms | 57 ms | 79 ms (padded to 1024) |
+| 1,536 | 122 ms | 123 ms | 163 ms (padded to 2048) |
+
+The floor is host time only for forwards under about 256 tokens. At about 500 tokens, the size of
+a typical mid-run admission, the forward is about 40 ms of GPU work, so a graph saves little.
+Past that, padding to the next bucket makes it slower.
+
+[`bench/prefill_graph_estimate.py`](bench/prefill_graph_estimate.py) scales every forward logged
+in a run by the faster of the two owned paths at its size:
+- **B=32:** +2.4% tok/s ([vllm](bench/results/bench_vllm_20261225T055049Z.json)).
+- **B=128 with `min_admit=8`:** +0.2% (from `bench_admit_20261227T043716Z.json`, the admission
+  sweep, which is on the `min-admit-sweep` branch until it merges). `min_admit` had already removed
+  most of the small forwards, which are the only ones graphs help.
+
 ## Honest limitations
 
 - Sampled trajectories are reproducible for a fixed configuration only; a different batch
