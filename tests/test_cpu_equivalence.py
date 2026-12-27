@@ -109,9 +109,65 @@ def test_packed_prefill_matches_single_prompt_prefill(measure):
     assert logit_worst < 5e-4, logit_worst
 
 
+def _owned_prefill_case(pad):
+    """Six Dolly prompts through one _prefill_forward into an fp32 pool whose every slot starts at
+    NaN, optionally padded by `pad` tokens; and each prompt alone through HF."""
+    import json, os
+    import paged_kernel_engine as pke
+    from engine import model, tok
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "bench", "prompts", "dolly15k.jsonl")) as f:
+        prompts = [json.loads(line)["prompt"] for _, line in zip(range(6), f)]
+    seqs = [tok(tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True,
+                                        tokenize=False))["input_ids"] for p in prompts]
+    kv = pke._new_pool(num_blocks=64)
+    for pool in (kv.k_pool, kv.v_pool):
+        for t in pool:
+            t.fill_(float("nan"))
+    scratch = kv.allocator.allocate()
+    tables = [kv.new_table() for _ in seqs]
+    assert all(t.reserve(len(s)) for t, s in zip(tables, seqs))
+    T = sum(map(len, seqs)) + pad
+    x = [torch.tensor(a, dtype=torch.long) for a in pke.prefill_inputs(seqs, tables, pad_to=T, rows=len(seqs) + 2,
+                                                                       scratch=scratch)]
+    with torch.no_grad():
+        logits = pke._prefill_forward(kv, *x)
+        alone = [model(input_ids=torch.tensor([s]), use_cache=True) for s in seqs]
+    return kv, scratch, seqs, tables, logits, alone
+
+
+@pytest.mark.parametrize("pad", [0, 37], ids=["exact", "padded"])
+def test_owned_prefill_matches_single_prompt_prefill(pad, measure):
+    """_prefill_forward (the model's own modules, SDPA with the block-diagonal causal mask, K/V
+    written into the pool through the slot mapping, logits only at each prompt's last token) must
+    give every prompt the K/V and first-token logits of prefilling it alone through HF. fp32 on
+    CPU. Padding tokens must change nothing real and write nowhere but the scratch slot."""
+    kv, scratch, seqs, tables, logits, alone = _owned_prefill_case(pad)
+    kv_worst = logit_worst = 0.0
+    for i, (s, t, a) in enumerate(zip(seqs, tables, alone)):
+        logit_worst = max(logit_worst, (a.logits[0, -1] - logits[i]).abs().max().item())
+        blocks = torch.tensor(t.block_ids)
+        for l in (0, 13, 27):
+            for pool, name in ((kv.k_pool, "keys"), (kv.v_pool, "values")):
+                ref = getattr(a.past_key_values.layers[l], name)[0]                       # [H, L, D]
+                got = pool[l][blocks].permute(1, 0, 2, 3).reshape(ref.shape[0], -1, ref.shape[2])[:, :len(s)]
+                kv_worst = max(kv_worst, ((ref - got).norm() / ref.norm()).item())
+    used = {b for t in tables for b in t.block_ids} | {scratch}
+    untouched = [b for b in range(kv.allocator.num_blocks) if b not in used]
+    clean = all(torch.isnan(pool[l][untouched]).all() for pool in (kv.k_pool, kv.v_pool) for l in range(len(pool)))
+    measure.update(kv_max_rel_norm_err=kv_worst, first_token_logit_max_abs_err=logit_worst, pad_tokens=pad)
+    # Measured 8.0e-6 (K/V) and 7.5e-5 (logits), the HF packed path's own figures; same bounds as
+    # test_packed_prefill_matches_single_prompt_prefill. A crossing mask, positions that don't
+    # restart, padding writing a real slot and an off-by-one last index each fail.
+    assert kv_worst < 1e-4, kv_worst
+    assert logit_worst < 5e-4, logit_worst
+    assert torch.isfinite(logits).all()
+    assert clean, "a forward wrote K/V into a block no prompt owns"
+
+
 @pytest.mark.parametrize("kw", [{"prefill_batch_tokens": None, "min_admit": 1}, {},
-                                {"prefill_batch_tokens": 8192, "packed_prefill": False}],
-                         ids=["serial", "default_packed", "padded"])
+                                {"prefill_batch_tokens": 8192, "packed_prefill": False}, {"prefill_graphs": True}],
+                         ids=["serial", "default_packed", "padded", "owned_prefill"])
 @pytest.mark.parametrize("batch", [1, 4])
 def test_kernel_engine_matches_generate(reference, batch, kw):
     """paged_kernel_engine on CPU runs decode attention through _paged_decode_torch (Triton has

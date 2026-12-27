@@ -68,6 +68,36 @@ def test_sync_reaches_cuda_graphs(lora, kernel, measure):
     assert changed > 0.1
 
 
+def test_sync_reaches_prefill_graphs(lora, measure):
+    """Prefill graphs captured before a weight change must replay with the new weights: after sync()
+    the graph's first-token logits equal an eager _prefill_forward on the same padded inputs and
+    differ from the graph's own logits before it."""
+    import paged_kernel_engine as pke
+    from engine import tok
+    seqs = [tok(tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True,
+                                        tokenize=False))["input_ids"] for p in _gsm8k(4)]
+    pools = [pke._new_pool(num_blocks=512) for _ in range(2)]
+    graphs = pke.PrefillGraphs(pools[1], max_rows=8)
+    assert pools[0].allocator.allocate() == graphs.scratch
+    T = graphs.bucket(sum(map(len, seqs)), len(seqs))
+
+    def tables(kv):
+        ts = [kv.new_table() for _ in seqs]
+        assert all(t.reserve(len(s)) for t, s in zip(ts, seqs))
+        return ts
+    with torch.no_grad():
+        before = graphs(seqs, tables(pools[1]))[0].float().clone()
+        lora.sync()
+        after = graphs(seqs, tables(pools[1]))[0].float()
+        x = [torch.tensor(a, dtype=torch.long, device="cuda")
+             for a in pke.prefill_inputs(seqs, tables(pools[0]), pad_to=T, rows=8, scratch=graphs.scratch)]
+        eager = pke._prefill_forward(pools[0], *x)[:len(seqs)].float()
+    changed = (after - before).abs().max().item()
+    measure.update(max_abs_change_from_sync=changed, graphed_vs_eager_max_abs=(after - eager).abs().max().item())
+    assert torch.equal(after, eager)
+    assert changed > 0.1
+
+
 def test_trainer_logprobs_track_the_engine_after_sync(lora, measure):
     """Sample through the graphed engine with LoRA merged, recompute with the trainer's forward
     (hooks attached). The mismatch must stay at the base model's bf16 level: if the engine ran

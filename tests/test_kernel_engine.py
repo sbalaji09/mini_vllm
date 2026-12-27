@@ -342,6 +342,79 @@ def test_packed_prefill_engine_vs_padded(measure):
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
 
 
+def _prefill_case(n_prompts, total=None):
+    """Dolly prompts as token ids, the last one cut so they sum to `total` tokens if given."""
+    from engine import tok
+    seqs = [tok(tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True,
+                                        tokenize=False))["input_ids"] for p in _dolly(n_prompts)]
+    if total is not None:
+        seqs[-1] = seqs[-1][:total - sum(map(len, seqs[:-1]))]
+        assert sum(map(len, seqs)) == total and len(seqs[-1]) > 0
+    return seqs
+
+
+def _owned_prefill(pke, kv, seqs, pad_to=None, rows=None, scratch=0):
+    tables = [kv.new_table() for _ in seqs]
+    assert all(t.reserve(len(s)) for t, s in zip(tables, seqs))
+    x = [torch.tensor(a, dtype=torch.long, device="cuda")
+         for a in pke.prefill_inputs(seqs, tables, pad_to=pad_to, rows=rows, scratch=scratch)]
+    return pke._prefill_forward(kv, *x)[:len(seqs)].float(), tables
+
+
+def _pool_kv(kv, tables, seqs, layer):
+    out = []
+    for t, s in zip(tables, seqs):
+        b = torch.tensor(t.block_ids, device="cuda")
+        out.append(kv.k_pool[layer][b].permute(1, 0, 2, 3).reshape(2, -1, 128)[:, :len(s)].float())
+    return out
+
+
+@pytest.mark.parametrize("total", [256, 230], ids=["exact_bucket", "padded"])
+def test_prefill_graph_matches_eager(total, measure):
+    """PrefillGraphs vs _prefill_forward on two mirrored pools. Against an eager forward on the same
+    padded inputs the graph must be bit-identical (same kernels, same shapes); against the eager
+    forward on the unpadded group, padding is held to bf16 noise: same first-token argmax and the
+    graph padding bound."""
+    import paged_kernel_engine as pke
+    seqs = _prefill_case(8, total)
+    pools = [pke._new_pool(num_blocks=512) for _ in range(3)]
+    graphs = pke.PrefillGraphs(pools[1], max_rows=8)
+    for p in (pools[0], pools[2]):
+        assert p.allocator.allocate() == graphs.scratch     # mirror the scratch block
+    T = graphs.bucket(total, len(seqs))
+    with torch.no_grad():
+        tables = [pools[1].new_table() for _ in seqs]
+        assert all(t.reserve(len(s)) for t, s in zip(tables, seqs))
+        g, bucket = graphs(seqs, tables)
+        g = g.float()
+        same, t_same = _owned_prefill(pke, pools[0], seqs, pad_to=T, rows=8, scratch=graphs.scratch)
+        unpadded, _ = _owned_prefill(pke, pools[2], seqs)
+    kv_g = _pool_kv(pools[1], tables, seqs, 27)
+    kv_same = _pool_kv(pools[0], t_same, seqs, 27)
+    measure.update(total=total, bucket=bucket, graph_vs_same_inputs_bit_identical=bool(torch.equal(g, same)),
+                   graph_vs_unpadded_max_abs=(g - unpadded).abs().max().item(),
+                   argmax_equal=bool(torch.equal(g.argmax(-1), unpadded.argmax(-1))))
+    assert bucket == T == 256
+    assert torch.equal(g, same) and all(torch.equal(a, b) for a, b in zip(kv_g, kv_same))
+    assert torch.equal(g.argmax(-1), unpadded.argmax(-1))
+    assert (g - unpadded).abs().max().item() <= GRAPH_PADDED_MAX_ABS
+
+
+def test_prefill_graphs_engine_vs_hf_prefill(measure):
+    """a = the default engine (HF packed prefill), b = the same with prefill_graphs. In bf16 every
+    divergence must be a tie; correctness is proven in fp32 on CPU."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts = _dolly(T2B_PROMPTS)
+    hf = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048), prompts)
+    eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, prefill_graphs=True)
+    free0 = eng.kv.allocator.num_free()
+    owned = _greedy(eng, prompts)
+    assert eng.kv.allocator.num_free() == free0, "KV blocks leaked"
+    measure.update(prefill_forwards=len(eng.prefill_log), buckets=sorted({x[0] for x in eng.prefill_log}))
+    _summarize_divergence(measure, _divergence_report(prompts, hf, owned),
+                          n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
+
+
 def _prompts_with_tail_and_without(n_scan=300):
     """One dolly prompt whose token count is a multiple of 16 (nothing to copy at fork) and
     one that isn't (a partial last block every sample gets its own copy of)."""

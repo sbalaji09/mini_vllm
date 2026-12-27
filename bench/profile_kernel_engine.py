@@ -382,3 +382,43 @@ def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, s
     return {"config": {"batch_sizes": list(batch_sizes), "kernels": list(kernels), "workload": workload, "warm_steps": warm_steps,
                        "profiled_steps": steps, "engine": "PagedKernelEngine defaults (CUDA graphs, packed prefill)"},
             "graph_breakdown": out}
+
+
+# ---- one prefill forward: HF path vs owned forward, eager and graphed ----
+
+def prefill_microbench(targets=(64, 128, 256, 430, 512, 768, 1024, 1536, 2048), workload="dolly15k", iters=10):
+    """Wall time of PagedKernelEngine._prefill on one packed group of Dolly prompts cut to `target`
+    real tokens, through three engines: HF forward + write_prompts (today), _prefill_forward eager,
+    and _prefill_forward replayed from PrefillGraphs. Each call admits fresh tables, samples the
+    first tokens (greedy) and ends in a host sync, as in a run; the tables are freed after it."""
+    import ab_benchmark as ab
+    import paged_kernel_engine as pke
+    ids = ab.prompt_ids(ab.load_prompts(workload, 200))
+    engines = {"hf": pke.PagedKernelEngine(max_batch_size=128, num_blocks=8192, cuda_graphs=False),
+               "owned_eager": pke.PagedKernelEngine(max_batch_size=128, num_blocks=8192, cuda_graphs=False,
+                                                    prefill_graphs=True),
+               "owned_graph": pke.PagedKernelEngine(max_batch_size=128, num_blocks=8192, prefill_graphs=True)}
+    out = {}
+    for target in targets:
+        group, n = [], 0
+        for p in ids:
+            if n >= target:
+                break
+            group.append(p[:target - n])
+            n += len(group[-1])
+        row = {"real_tokens": n, "prompts": len(group),
+               "bucket": engines["owned_graph"].pgraphs.bucket(n, len(group))}
+        for name, eng in engines.items():
+            def call(_):
+                reqs = [pke.Req(next(eng._ids), p, max_new_tokens=2, prompt_ids=p, generator=pke._generator(0)) for p in group]
+                eng._prefill(reqs)
+                for r in reqs:
+                    r.table.free_all()
+                eng.running.clear()
+                eng.completed.clear()
+            call(None)
+            row[name] = _timed(call, iters)
+        out[str(target)] = row
+    return {"config": {"targets": list(targets), "workload": workload, "iters": iters, "dtype": "bfloat16",
+                       "buckets": list(pke.PrefillGraphs.BUCKETS)},
+            "prefill_microbench": out}
