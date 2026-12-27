@@ -311,8 +311,8 @@ SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1, p
 
 def default_min_admit(max_batch_size):
     """Free slots to wait for before admitting while rows run: 1/16 of the batch, at least 4.
-    Each prefill forward pays a fixed host floor (~47 ms), so larger admissions save forwards, while
-    slots idle as they wait. The rule is fitted to the two batch sizes measured
+    Each prefill forward costs at least ~47 ms however few tokens it runs, so larger admissions save
+    forwards, while slots idle as they wait. The rule is fitted to the two batch sizes measured
     (bench_admit_20261227T043716Z.json), where it picks the best measured setting: 8 at B=128 (+6.6%
     tok/s over 4; 16 gave +5.6%) and 4 at B=32 (8 gave -0.25%). The floor decides below B=80, 1/16
     above; it does not hold the idle share constant (4/32 is 12.5%, 8/128 is 6.25%). Other batch

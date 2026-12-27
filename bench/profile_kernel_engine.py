@@ -390,9 +390,10 @@ PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "
 
 
 def _labelled_kernels(events):
-    """GPU ms per user_annotation label: each kernel goes to the innermost annotation whose CPU span
-    contains the runtime call that launched it (matched by correlation id); unlabelled kernels go
-    to their name category (KERNEL_CATEGORIES)."""
+    """GPU ms per user_annotation label: each GEMM kernel goes to the innermost annotation whose CPU
+    span contains the runtime call that launched it (matched by correlation id). Other kernels,
+    including ones launched inside a label (a biased linear's bias copy), go to their name category
+    (KERNEL_CATEGORIES), so a label holds its GEMMs only."""
     notes = sorted((e for e in events if e.get("cat") == "user_annotation"), key=lambda e: e["ts"])
     launches = {e["args"]["correlation"]: e for e in events
                 if e.get("cat") in ("cuda_runtime", "cuda_driver") and "correlation" in e.get("args", {})}
@@ -400,7 +401,7 @@ def _labelled_kernels(events):
     for k in (e for e in events if e.get("cat") == "kernel"):
         launch = launches.get(k.get("args", {}).get("correlation"))
         label = None
-        if launch is not None:
+        if launch is not None and _category(k["name"]) == "GEMM":
             inside = [n for n in notes if n["ts"] <= launch["ts"] <= n["ts"] + n["dur"]]
             if inside:
                 label = min(inside, key=lambda n: n["dur"])["name"]
