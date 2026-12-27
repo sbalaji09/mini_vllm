@@ -45,6 +45,13 @@ def test_sync_reaches_cuda_graphs(lora, kernel, measure):
     fused = kernel == "k5_fused"
     if fused:
         pke.fuse_weights()     # before capture: the graphs must read the fused tensors the sync writes through
+        # Only q/k/v and gate/up change: o_proj and down_proj aren't fused, and an update through them
+        # would move the logits even if the fused tensors never saw the sync.
+        import grpo
+        with torch.no_grad():
+            for i, b in enumerate(lora.B):
+                if grpo.TARGETS[i % len(grpo.TARGETS)] in ("self_attn.o_proj", "mlp.down_proj"):
+                    b.zero_()
     graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048, attn=attn, fused=fused)
     pools[0].allocator.allocate()
     tables, toks = [[], []], []
