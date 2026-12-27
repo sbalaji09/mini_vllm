@@ -1,0 +1,50 @@
+{
+ "name": "bench_fused_seeded_bugs",
+ "written_utc": "20261227T055408Z",
+ "git": {
+  "sha": "e459a99b6524f0b50060d8e1386a6d106d2e0b13",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "runs": {
+  "none (clean)": {
+   "pytest_exit": 0,
+   "summary": "6 passed, 22 deselected in 71.78s (0:01:11)",
+   "failed": []
+  },
+  "HF weights are copies, not views of the fused tensor": {
+   "pytest_exit": 1,
+   "summary": "1 failed, 5 passed, 22 deselected in 51.12s",
+   "failed": [
+    [
+     "test_sync_reaches_cuda_graphs[k5_fused]",
+     "AssertionError: assert (False)"
+    ]
+   ]
+  },
+  "k and v swapped in the fused split": {
+   "pytest_exit": 1,
+   "summary": "2 failed, 4 passed, 22 deselected in 50.79s",
+   "failed": [
+    [
+     "test_cuda_graph_logits_vs_eager[6-k5_fused]",
+     "assert 15 == 16"
+    ],
+    [
+     "test_fused_gemms_engine_vs_unfused",
+     "AssertionError: divergences that are not bf16 ties: [{'prompt': 0, 'a_len': 61, 'b_len': 64, 'first_divergence': 1, 'a_token': 94695, 'b_token': 17902, 'a_logit': 26.375, 'b_logit': 0.06982421875, 'ref_logit_gap': 26.30517578125, 'tie_bound': 0.25, 'ref_top1': 94695}, {'prompt': 1, 'a_len': 41, 'b_len': 64, 'first_divergence': 1, 'a_token': 6553, 'b_token': 3818, 'a_logit': 29.0, 'b_logit': -3.953125, 'ref_logit_gap': 32.953125, 'tie_bound': 0.25, 'ref_top1': 6553}, {'prompt': 2, 'a_len': 64, 'b..."
+    ]
+   ]
+  },
+  "fused tensor built after graph capture is allowed": {
+   "pytest_exit": 1,
+   "summary": "1 failed, 5 passed, 22 deselected in 49.24s",
+   "failed": [
+    [
+     "test_fusing_after_graph_capture_is_refused",
+     "AssertionError: "
+    ]
+   ]
+  }
+ }
+}
