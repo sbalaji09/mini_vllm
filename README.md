@@ -664,10 +664,11 @@ and K5 measured 2.1× the floor. The microbenchmark's small cases fit in the 48 
 that. The vLLM ratios came in at or above their ranges, because the K3 baseline on this host
 ran 4% faster than in the round the prediction used.
 
-**What's left.** At B=128 the gap is mostly prefill's per-forward floor: run prefill through
-CUDA graphs or torch.compile, or fold it into the decode step the way vLLM's chunked prefill
-does (that needs a paged-attention kernel for multi-token queries). At B=32 it is mostly the
-decode GEMMs and the work outside the graph.
+**What's left.** At B=128 the gap is mostly prefill. CUDA graphs for prefill were tried and
+gained little (below): most of that time is GPU work, not host overhead. What remains is to fold
+prefill into the decode step, as vLLM's chunked prefill does, which needs a paged-attention
+kernel for multi-token queries. At B=32 the gap is mostly the decode GEMMs and the work outside
+the graph.
 
 **Tried, not shipped: CUDA graphs for prefill.** Each eager prefill forward seemed to pay a fixed
 ~47 ms host floor, so I built a prefill path to capture in CUDA graphs. It is on the unmerged
