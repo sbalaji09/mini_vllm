@@ -76,6 +76,15 @@ def test_sync_reaches_cuda_graphs(lora, kernel, measure):
     measure.update(max_abs_change_from_sync=changed, graphed_vs_eager_max_abs=(graphed - eager).abs().max().item())
     assert torch.equal(graphed, eager)
     assert changed > 0.1
+    if fused:
+        # the sync wrote through the HF modules; every fused slice must hold exactly what they hold
+        nq, nkv = pke.N_Q * pke.HEAD_DIM, pke.N_KV * pke.HEAD_DIM
+        for layer, (w, b, gu) in zip(pke.layers, pke._FUSED):
+            a, m = layer.self_attn, layer.mlp
+            assert torch.equal(w[:nq], a.q_proj.weight) and torch.equal(w[nq:nq + nkv], a.k_proj.weight)
+            assert torch.equal(w[nq + nkv:], a.v_proj.weight) and torch.equal(b[:nq], a.q_proj.bias)
+            assert torch.equal(gu[:m.gate_proj.out_features], m.gate_proj.weight)
+            assert torch.equal(gu[m.gate_proj.out_features:], m.up_proj.weight)
 
 
 def test_trainer_logprobs_track_the_engine_after_sync(lora, measure):
