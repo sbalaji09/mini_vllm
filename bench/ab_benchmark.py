@@ -58,6 +58,16 @@ KERNEL_VARIANTS = {
     # ...with decode attention through K5 (one program per sequence and KV head)
     "paged_kernel_graphs_packed_gqa": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 4,
                                        "packed_prefill": True, "gqa_attention": True},
+    # the default configuration as it is now: min_admit None takes default_min_admit(B) (8 at
+    # B=128); paged_kernel_graphs_packed_gqa above pins 4, as the results measured with it did
+    "paged_kernel_graphs_packed_gqa_rule": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": None,
+                                            "packed_prefill": True, "gqa_attention": True},
+    # waiting for 8 / 16 free slots before admitting: fewer, larger prefill forwards (each pays a
+    # fixed host floor), at the cost of slots idling meanwhile
+    "paged_kernel_graphs_packed_gqa_min8": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 8,
+                                            "packed_prefill": True, "gqa_attention": True},
+    "paged_kernel_graphs_packed_gqa_min16": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 16,
+                                             "packed_prefill": True, "gqa_attention": True},
     "paged_kernel_graphs_bp_min8": {"cuda_graphs": True, "prefill_batch_tokens": 8192, "min_admit": 8},
     # same engine, but the G samples of a prompt go in through submit_group: one prefill,
     # shared prompt KV blocks ("share" is a harness flag, not an engine argument)
