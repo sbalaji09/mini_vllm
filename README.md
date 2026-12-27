@@ -76,16 +76,16 @@ section) made it the fastest engine here.
   standard deviation across runs. The run-to-run spread is under 1% in closed loop.
 - **Correctness during benchmarks.** Every run asserts that all requests finished with at
   least one token and that the paged engines returned every KV block to the pool.
-- **Host-bound, so the CPU matters.** The engines spend most of each step in Python, not on
-  the GPU (an eager kernel-engine decode step is 42 ms with 19 ms of GPU work). Absolute tok/s
-  therefore depends on the host CPU Modal assigns, which the sandbox does not report. This is
-  the likely reason for the ~30% gap from the June numbers. That is an inference, not
-  measured.
+- **The host CPU matters.** The older engines and the eager kernel engine spend most of each
+  step in Python (an eager kernel-engine decode step was 42 ms with 19 ms of GPU work). The
+  graphed decode step is mostly GPU time, but prefill and `scheduler.py` still depend on the host
+  CPU Modal assigns, which the sandbox does not report. This is the likely reason for the ~30%
+  gap from the June numbers. That is an inference, not measured.
 - **Open loop predates one change.** The open-loop run is from before `scheduler.py` stopped
   calling `torch.cuda.synchronize()` in its always-on timers. The closed and legacy runs before
   and after that change show no measurable difference (381.5 vs 387.8 tok/s, inside the
-  cross-machine spread that also moved unchanged static by 1%). The kernel engine was not run
-  open loop.
+  cross-machine spread that also moved unchanged static by 1%). That run did not include the
+  kernel engine (see its own open-loop and fixed-P99 runs).
 - **Not measured.** The paged-gather engine was not run on the 1000-prompt workload: at about
   85 tok/s one run costs ~16 GPU-minutes, over this round's budget. Its number comes from the
   legacy workload.
