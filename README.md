@@ -28,7 +28,7 @@ triton 3.7.0, transformers 5.10.2.
 | Greedy sampler in one Triton pass (K4: argmax and its logprob per row, no [rows, vocab] fp32 copy) | 2.279 → 0.066 ms at 128 rows, 0.177 → 0.061 ms at 32; argmax identical, logprob within 4.8e-7. In the vLLM comparison the B=128 decode step drops 1.8 to 2.2 ms (33.3 and 33.7 ms in the two old-sampler rounds, 31.4 ms with K4), against the 2.2 ms the microbenchmark predicts; at B=32 the gain is inside host drift | [sampler](bench/results/bench_sampler_microbench_20261222T203632Z.json), [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
 | vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **75% of vLLM's throughput at B=32 and 79% at B=128.** 1,302.1 ± 5.4 vs 1,746.1 ± 24.9 tok/s (vLLM as shipped) and 1,734.1 ± 24.8 (vLLM with my KV budget, no prefix caching) at B=32. 2,855.1 ± 13.0 vs 3,629.5 ± 45.2 and 3,580.3 ± 62.1 at B=128. Both sides take the same number of steps; at B=128 prefill's per-forward floor is now most of the gap: see [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261225T055049Z.json) |
 | Decode attention, K5 vs K3: one program per (sequence, KV head) loads each K/V tile once for its 6 query heads, instead of once per query head; same round | **Throughput +9.6% at B=32 (1,187.6 → 1,302.1 tok/s) and +15.6% at B=128 (2,470.0 → 2,855.1)**, decode step 21.1 → 18.8 ms and 31.0 → 24.6 ms, P99 latency 70.0 → 63.9 s and 33.8 → 29.3 s. Attention per step 4.2 → 1.4 ms (B=32) and 11.4 → 4.1 ms (B=128). Error equal to PyTorch's bf16 SDPA. B=32 landed inside its pre-registered ranges; B=128 missed (attention at 2.1× its bandwidth floor, not the predicted 1.2×) | [vllm](bench/results/bench_vllm_20261225T055049Z.json), [profile](bench/results/bench_profile_graph_20261225T051536Z.json), [prediction](bench/attention_prediction.md) |
-| Admission threshold, `min_admit` 4 vs 8 vs 16 at B=128 and 4 vs 8 at B=32, same round, closed loop | **8 is 6.6% faster at B=128** (2,842.9 → 3,029.3 tok/s, P99 TTFT 26.4 → 24.6 s); 8 at B=32 changes nothing (−0.25%). Each change landed inside its pre-registered range, or 0.05 points outside it (B=32). The default is now `max(4, B // 16)`, the best measured setting at both batch sizes (other sizes are interpolated) | [admit](bench/results/bench_admit_20261227T043716Z.json), [prediction](bench/min_admit_prediction.md) |
+| Admission threshold, `min_admit` 4 vs 8 vs 16 at B=128 and 4 vs 8 at B=32, same round, closed loop | **8 is 6.6% faster at B=128** (2,842.9 → 3,029.3 tok/s, P99 TTFT 26.4 → 24.6 s); 8 at B=32 changes nothing (−0.25%). B=128 at 16 landed inside its pre-registered range; B=128 at 8 and B=32 at 8 came in under theirs by less than 0.1 points. The default is now `max(4, B // 16)`, fitted to pick the best measured setting at both batch sizes (others untested) | [admit](bench/results/bench_admit_20261227T043716Z.json), [prediction](bench/min_admit_prediction.md) |
 | Packed prefill: each forward runs its prompts back to back without padding, under a block-diagonal causal mask, vs left-padded batches, same round | Prefill tokens per real token 2.56 → **1.00** (B=32) and 2.44 → **1.00** (B=128). In-run prefill 24.0 → 13.7 s and 22.0 → 12.4 s. **Throughput +14.4% at B=32 (996.1 → 1,139.3 tok/s) and +28.3% at B=128 (1,850.9 → 2,374.9)**, P99 latency 83.6 → 73.0 s and 45.3 → 35.1 s. The throughput gain landed inside its pre-registered range, at the slow end; prefill time and absolute tok/s came in outside theirs, because each forward has a 50 ms floor the model put at 31 ms and this round's host ran slower | [vllm](bench/results/bench_vllm_20261223T194204Z.json), [prediction](bench/prefill_prediction.md) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1), measured with K3 attention, before K5 became the default | Mean \|Δ\| 0.0128 nats vs a bf16 trainer, 0.0117 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.29% of tokens. The sampled token's rank differs for 1.71% of tokens and the top-1 token for 0.58% (vs the bf16 trainer) | [mismatch](bench/results/bench_mismatch_20261221T051652Z.json) |
@@ -296,11 +296,19 @@ exactly. Then I ran one round, closed loop, 1000 Dolly prompts, 3 reps
 
 Eight is a small share of 128 slots and a quarter of 32. At B=128, halving the forwards saves
 about 2 s of floor, and waiting costs 7 decode steps. At B=32 the 2.7 s saved in prefill goes
-back into 158 extra decode steps. So the default is `min_admit = max(4, B // 16)`. It holds the
-share of slots idling while the engine waits near 6% of the batch, and it picks the best measured
-setting at both batch sizes, 8 at B=128 and 4 at B=32. Those are its only two measured points:
-other batch sizes are an untested interpolation. It does not change low-load latency, because a
-queue shorter than `min_admit` is still admitted as soon as it fits (`tests/test_min_admit.py`).
+back into 158 extra decode steps. The B=128 gain is a mean over 3 reps; paired per rep it was
++5.8%, +5.9% and +8.0%. Against the prediction, 16 at B=128 landed inside its range, and 8 at
+B=128 and B=32 came in under theirs by less than 0.1 points.
+
+So the default is `min_admit = max(4, B // 16)`, a rule fitted to pick the best measured setting
+at both batch sizes, 8 at B=128 and 4 at B=32. The floor of 4 decides below B=80 and 1/16 above,
+so it does not hold the share of idle slots constant (4/32 is 12.5%, 8/128 is 6.25%). Those are its
+only two measured points: other batch sizes are untested, interpolated between 32 and 128 and
+extrapolated outside. A queue that fits in the free slots is still admitted at once, so a lightly
+loaded engine waits for nothing (`tests/test_min_admit.py`). A longer queue can wait a little
+longer than before at B ≥ 80. With 4 slots free and 6 queued at B=128, the old default admitted 4
+at once; the new one waits for 6. That case is not measured, and the TTFT figures above are closed
+loop, where every request queues at t=0.
 
 **Batch size.** With host overhead gone, a decode step at 32 rows took about the GPU's own
 time, so more rows per step is the next lever: decode rereads all the weights every step

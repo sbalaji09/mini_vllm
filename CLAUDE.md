@@ -136,8 +136,9 @@ Flat modules at the repo root (no package, no HTTP API yet):
   packing when a cache is passed, so the mask must be explicit). It runs 1.00x the real prompt
   tokens (left-padded: 2.5x) and gains +14% (B=32) / +28% (B=128) tok/s; the engine reaches 66%
   of vLLM at both. Each eager prefill forward has a ~50 ms host floor, now most of prefill.
-  min_admit = max(4, B // 16) (8 at B=128: +6.6% tok/s over 4, lower P99 TTFT; 4 at B=32, where 8
-  gave nothing) rests on those two measured batch sizes; others are interpolated.
+  min_admit = max(4, B // 16) (8 at B=128: +6.6% tok/s over 4, lower closed-loop P99 TTFT; 4 at
+  B=32, where 8 gave nothing) is fitted to those two measured batch sizes; others are untested.
+  paged_kernel_graphs_packed_gqa pins min_admit=4; paged_kernel_graphs_packed_gqa_rule is the default.
   `SERIAL_EAGER` is the old configuration (padded, serial), which the benchmark variants and
   older GPU tests start from.
 - Decode attention runs through K5 by default (`gqa_attention=True`): one Triton program per
