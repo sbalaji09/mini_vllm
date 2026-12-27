@@ -109,62 +109,9 @@ def test_packed_prefill_matches_single_prompt_prefill(measure):
     assert logit_worst < 5e-4, logit_worst
 
 
-def test_fused_weights_are_views_of_one_tensor_per_layer():
-    """fuse_weights(): every HF q/k/v and gate/up parameter keeps its values and becomes a view of
-    its layer's fused tensor at the right offset, so an in-place write through the HF module (what
-    GRPO's LoRA sync does) lands in the tensor the fused GEMMs read."""
-    import paged_kernel_engine as pke
-    before = [[p.weight.detach().clone() for p in (l.self_attn.q_proj, l.self_attn.k_proj, l.self_attn.v_proj,
-                                                    l.mlp.gate_proj, l.mlp.up_proj)] for l in pke.layers]
-    fused = pke.fuse_weights()
-    nq, nkv, ni = pke.N_Q * pke.HEAD_DIM, pke.N_KV * pke.HEAD_DIM, pke.layers[0].mlp.gate_proj.out_features
-    for layer, (w, b, gu), ref in zip(pke.layers, fused, before):
-        a, m = layer.self_attn, layer.mlp
-        for p, t, lo in ((a.q_proj, w, 0), (a.k_proj, w, nq), (a.v_proj, w, nq + nkv), (m.gate_proj, gu, 0), (m.up_proj, gu, ni)):
-            assert p.weight.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
-            assert torch.equal(p.weight, t[lo:lo + p.weight.shape[0]])
-        for p, lo in ((a.q_proj, 0), (a.k_proj, nq), (a.v_proj, nq + nkv)):
-            assert torch.equal(p.bias, b[lo:lo + p.bias.shape[0]])
-        assert all(torch.equal(x, y.weight) for x, y in zip(ref, (a.q_proj, a.k_proj, a.v_proj, m.gate_proj, m.up_proj)))
-    v, w0 = pke.layers[3].self_attn.v_proj, fused[3][0]
-    with torch.no_grad():
-        v.weight[0, 0] += 1.0
-        assert w0[nq + nkv, 0] == v.weight[0, 0]
-        v.weight[0, 0] -= 1.0
-
-
-def test_fused_decode_logits_match_unfused():
-    """Teacher-forced decode over the same prompts through the fused GEMMs and the separate ones.
-    fp32 on CPU: only GEMM blocking differs, so the logits agree to rounding; k and v swapped, or a
-    wrong slice, is off by whole logits."""
-    import paged_kernel_engine as pke
-    pke.fuse_weights()
-    prompts = ["Explain what a KV cache is in two sentences.", "Hi.", "What is 2+2?"]
-    pools = [pke._new_pool(num_blocks=64) for _ in range(2)]
-    tables, toks = [[], []], []
-    with torch.no_grad():
-        for p in prompts:
-            out = pke.model(input_ids=torch.tensor([pke.PagedKernelEngine()._prompt_ids(pke.Req(0, p))]), use_cache=True)
-            for side in (0, 1):
-                tables[side].append(pke.scatter_prompt(pools[side], out.past_key_values))
-            toks.append(out.logits[:, -1].argmax(-1, keepdim=True))
-        last, worst = torch.cat(toks), 0.0
-        for _ in range(4):
-            for side in (0, 1):
-                for t in tables[side]:
-                    assert t.append_token()
-            a = pke.decode_logits(pools[0], last, tables[0], fused=False)
-            b = pke.decode_logits(pools[1], last, tables[1], fused=True)
-            worst = max(worst, (a - b).abs().max().item())
-            last = a.argmax(-1, keepdim=True)
-    # measured 0.0 (bit-identical) on this CPU; 1e-4 leaves room for a different GEMM blocking
-    # elsewhere and is still far below a swapped or misplaced slice (whole logits)
-    assert worst < 1e-4, worst
-
-
 @pytest.mark.parametrize("kw", [{"prefill_batch_tokens": None, "min_admit": 1}, {},
-                                {"prefill_batch_tokens": 8192, "packed_prefill": False}, {"fused_gemms": True}],
-                         ids=["serial", "default_packed", "padded", "fused_gemms"])
+                                {"prefill_batch_tokens": 8192, "packed_prefill": False}],
+                         ids=["serial", "default_packed", "padded"])
 @pytest.mark.parametrize("batch", [1, 4])
 def test_kernel_engine_matches_generate(reference, batch, kw):
     """paged_kernel_engine on CPU runs decode attention through _paged_decode_torch (Triton has

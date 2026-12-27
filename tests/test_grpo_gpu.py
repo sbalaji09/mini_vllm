@@ -32,7 +32,7 @@ def lora():
     lo.sync()
 
 
-@pytest.mark.parametrize("kernel", ["k3", "k5", "k5_fused"])
+@pytest.mark.parametrize("kernel", ["k3", "k5"])
 def test_sync_reaches_cuda_graphs(lora, kernel, measure):
     """Graphs captured before a weight change must replay with the new weights: graphed logits
     after sync() equal eager logits (same bucket size, so bit-identical) and differ from the
@@ -41,18 +41,8 @@ def test_sync_reaches_cuda_graphs(lora, kernel, measure):
     from engine import tok
     prompts = _gsm8k(8)
     pools = [pke._new_pool(num_blocks=512) for _ in range(2)]
-    attn = {"k3": None, "k5": pke.paged_decode_gqa, "k5_fused": pke.paged_decode_gqa}[kernel]
-    fused = kernel == "k5_fused"
-    if fused:
-        pke.fuse_weights()     # before capture: the graphs must read the fused tensors the sync writes through
-        # Only q/k/v and gate/up change: o_proj and down_proj aren't fused, and an update through them
-        # would move the logits even if the fused tensors never saw the sync.
-        import grpo
-        with torch.no_grad():
-            for i, b in enumerate(lora.B):
-                if grpo.TARGETS[i % len(grpo.TARGETS)] in ("self_attn.o_proj", "mlp.down_proj"):
-                    b.zero_()
-    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048, attn=attn, fused=fused)
+    attn = {"k3": None, "k5": pke.paged_decode_gqa}[kernel]
+    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048, attn=attn)
     pools[0].allocator.allocate()
     tables, toks = [[], []], []
     with torch.no_grad():
@@ -70,21 +60,12 @@ def test_sync_reaches_cuda_graphs(lora, kernel, measure):
         before = graphs(last, tables[1]).float().clone()
         lora.sync()
         # rewrite this step's K/V with the new weights on both sides, then compare
-        eager = pke.decode_logits(pools[0], last, tables[0], attn, fused).float()
+        eager = pke.decode_logits(pools[0], last, tables[0], attn).float()
         graphed = graphs(last, tables[1]).float()
     changed = (graphed - before).abs().max().item()
     measure.update(max_abs_change_from_sync=changed, graphed_vs_eager_max_abs=(graphed - eager).abs().max().item())
     assert torch.equal(graphed, eager)
     assert changed > 0.1
-    if fused:
-        # the sync wrote through the HF modules; every fused slice must hold exactly what they hold
-        nq, nkv = pke.N_Q * pke.HEAD_DIM, pke.N_KV * pke.HEAD_DIM
-        for layer, (w, b, gu) in zip(pke.layers, pke._FUSED):
-            a, m = layer.self_attn, layer.mlp
-            assert torch.equal(w[:nq], a.q_proj.weight) and torch.equal(w[nq:nq + nkv], a.k_proj.weight)
-            assert torch.equal(w[nq + nkv:], a.v_proj.weight) and torch.equal(b[:nq], a.q_proj.bias)
-            assert torch.equal(gu[:m.gate_proj.out_features], m.gate_proj.weight)
-            assert torch.equal(gu[m.gate_proj.out_features:], m.up_proj.weight)
 
 
 def test_trainer_logprobs_track_the_engine_after_sync(lora, measure):

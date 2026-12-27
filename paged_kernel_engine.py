@@ -9,14 +9,11 @@ take the kernel as attn; None means K3. Prefill stays model(...) + scatter (Phas
 Verify (T2a here): a single custom decode step must match the model's own decode
 logits. Run on Modal: modal run bench/modal_tier2.py
 """
-import gc
 import itertools
 import time
-import weakref
 from dataclasses import dataclass, field
 
 import torch
-import torch.nn.functional as F
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
 from engine import model, tok, DEVICE, left_padded_batch, packed_batch
@@ -74,62 +71,20 @@ def _block_tables_tensor(tables):
     return bt
 
 
-# ---- fused q/k/v and gate/up weights ----
-
-# DecodeGraphs alive now. Fusing moves the HF weights to new storage; a graph captured before that
-# would replay against the freed old storage, so fuse_weights refuses while any is alive.
-_live_graphs = weakref.WeakSet()
-_FUSED = None   # per layer: (q/k/v weight [2048, 1536], q/k/v bias [2048], gate/up weight [2 * 8960, 1536])
-
-
-def fuse_weights():
-    """Once per process: concatenate each layer's q/k/v weights and biases, and its gate/up weights,
-    into one tensor each, and make the HF parameters views into them (the same Parameter objects,
-    their .data now a slice). The trainer's HF modules keep working on the views, and in-place
-    writes through them (GRPO's LoRA sync) land in the fused tensors the fused GEMMs read.
-    Must run before any CUDA graph is captured over the unfused storage."""
-    global _FUSED
-    if _FUSED is not None:
-        return _FUSED
-    gc.collect()
-    if len(_live_graphs):
-        raise RuntimeError(f"fuse_weights() with {len(_live_graphs)} CUDA-graph sets alive: they were captured over "
-                           "the unfused weights' storage, which fusing frees. Build fused engines first, or drop the "
-                           "graphed engines before fusing.")
-    fused = []
-    with torch.no_grad():
-        for layer in layers:
-            a, m = layer.self_attn, layer.mlp
-            parts = (a.q_proj, a.k_proj, a.v_proj)
-            w = torch.cat([p.weight for p in parts]).contiguous()
-            b = torch.cat([p.bias for p in parts]).contiguous()
-            start = 0
-            for p in parts:
-                n = p.out_features
-                p.weight.data, p.bias.data = w[start:start + n], b[start:start + n]
-                start += n
-            gu = torch.cat([m.gate_proj.weight, m.up_proj.weight]).contiguous()
-            n = m.gate_proj.out_features
-            m.gate_proj.weight.data, m.up_proj.weight.data = gu[:n], gu[n:]
-            fused.append((w, b, gu))
-    _FUSED = fused
-    return fused
-
-
 @torch.no_grad()
-def decode_logits(kv: PagedKVCache, last_tokens, tables, attn=None, fused=False):
+def decode_logits(kv: PagedKVCache, last_tokens, tables, attn=None):
     # last_tokens: [R, 1]. tables: R BlockTables, EACH ALREADY extended with the
     # new token's slot (t.length includes the token we're generating; its block is
     # allocated, so t.physical(t.length-1) is valid).
     seq_lens = torch.tensor([t.length for t in tables], dtype=torch.int32, device=DEVICE)
-    return _decode_forward(kv, last_tokens, seq_lens, _block_tables_tensor(tables), attn, fused)
+    return _decode_forward(kv, last_tokens, seq_lens, _block_tables_tensor(tables), attn)
 
 
 @torch.no_grad()
-def _decode_forward(kv: PagedKVCache, last_tokens, seq_lens, bt, attn=None, fused=False):
+def _decode_forward(kv: PagedKVCache, last_tokens, seq_lens, bt, attn=None):
     # Device tensors in, logits out, no host syncs: this is the body the CUDA graphs capture.
     # attn: the paged attention kernel; None is K3, looked up at call time so a profiler can
-    # rebind the module global. fused: q/k/v and gate/up as one GEMM each (fuse_weights()).
+    # rebind the module global.
     attn = attn or paged_decode_batched
     R = last_tokens.shape[0]
     positions = (seq_lens.long() - 1)[:, None]                                  # [R,1]
@@ -143,14 +98,9 @@ def _decode_forward(kv: PagedKVCache, last_tokens, seq_lens, bt, attn=None, fuse
         residual = h
         x = layer.input_layernorm(h)
         shp = (R, 1, -1, HEAD_DIM)
-        if fused:
-            w_qkv, b_qkv, w_gu = _FUSED[i]
-            q, k, v = F.linear(x, w_qkv, b_qkv).split([N_Q * HEAD_DIM, N_KV * HEAD_DIM, N_KV * HEAD_DIM], dim=-1)
-            q, k, v = (t.view(shp).transpose(1, 2) for t in (q, k, v))
-        else:
-            q = layer.self_attn.q_proj(x).view(shp).transpose(1, 2)
-            k = layer.self_attn.k_proj(x).view(shp).transpose(1, 2)
-            v = layer.self_attn.v_proj(x).view(shp).transpose(1, 2)
+        q = layer.self_attn.q_proj(x).view(shp).transpose(1, 2)
+        k = layer.self_attn.k_proj(x).view(shp).transpose(1, 2)
+        v = layer.self_attn.v_proj(x).view(shp).transpose(1, 2)
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
         kv.k_pool[i][blk, :, off, :] = k[:, :, 0, :]   # [R, H_kv, D] into R slots
@@ -159,12 +109,7 @@ def _decode_forward(kv: PagedKVCache, last_tokens, seq_lens, bt, attn=None, fuse
         o = attn(q[:, :, 0, :].contiguous(), kv.k_pool[i], kv.v_pool[i], bt, seq_lens, N_KV, SCALE)
         o = layer.self_attn.o_proj(o.reshape(R, 1, -1).to(h.dtype))
         h = residual + o
-        x = layer.post_attention_layernorm(h)
-        if fused:
-            gate, up = F.linear(x, w_gu).chunk(2, dim=-1)
-            h = h + layer.mlp.down_proj(layer.mlp.act_fn(gate) * up)
-        else:
-            h = h + layer.mlp(x)
+        h = h + layer.mlp(layer.post_attention_layernorm(h))
 
     h = final_norm(h)
     return lm_head(h[:, -1, :])            # [R, vocab]
@@ -179,7 +124,7 @@ class DecodeGraphs:
     read and write only a reserved scratch block, so padding never touches real K/V.
     """
 
-    def __init__(self, kv: PagedKVCache, max_batch: int, max_seq_len: int, attn=None, fused=False):
+    def __init__(self, kv: PagedKVCache, max_batch: int, max_seq_len: int, attn=None):
         self.kv = kv
         self.max_blocks = -(-max_seq_len // BLOCK_SIZE)
         self.scratch = kv.allocator.allocate()
@@ -195,13 +140,12 @@ class DecodeGraphs:
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
                 for _ in range(3):
-                    _decode_forward(kv, tokens, seq_lens, bt, attn, fused)
+                    _decode_forward(kv, tokens, seq_lens, bt, attn)
             torch.cuda.current_stream().wait_stream(side)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
-                out = _decode_forward(kv, tokens, seq_lens, bt, attn, fused)
+                out = _decode_forward(kv, tokens, seq_lens, bt, attn)
             self.graphs[R] = (graph, tokens, seq_lens, bt, out)
-        _live_graphs.add(self)
 
     def fits(self, tables) -> bool:
         return len(tables) <= self.buckets[-1] and all(len(t.block_ids) <= self.max_blocks for t in tables)
@@ -362,7 +306,7 @@ class Req:
 # The configuration every result before batched prefill was measured with: eager decode,
 # one prefill forward per request, admit as soon as a slot frees.
 SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1, packed_prefill=False,
-                    gqa_attention=False, fused_gemms=False)
+                    gqa_attention=False)
 
 
 def default_min_admit(max_batch_size):
@@ -379,7 +323,7 @@ def default_min_admit(max_batch_size):
 class PagedKernelEngine:
     def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=DEVICE == "cuda",
                  max_seq_len=2048, prefill_batch_tokens=2048, min_admit=None, packed_prefill=True,
-                 gqa_attention=True, fused_gemms=False):
+                 gqa_attention=True):
         """Defaults are the fastest measured configuration; SERIAL_EAGER gives the old one.
         prefill_batch_tokens: token budget for one batched prefill forward (padding included
         unless packed); None prefills each request alone. min_admit: while rows are running, wait until this many
@@ -389,10 +333,7 @@ class PagedKernelEngine:
         packed_prefill: a batched prefill forward runs its prompts as one unpadded sequence
         with a block-diagonal causal mask; prefill_batch_tokens then counts real tokens.
         gqa_attention: decode attention through K5 (one program per sequence and KV head)
-        instead of K3 (one per query head).
-        fused_gemms: decode runs q/k/v and gate/up as one GEMM each, over fused weights the HF
-        modules view (fuse_weights(), done here before any graph capture). Prefill runs HF's
-        forward, so its GEMMs stay unfused, on the same views."""
+        instead of K3 (one per query head)."""
         self.max_batch_size = max_batch_size
         self.prefill_batch_tokens = prefill_batch_tokens
         self.min_admit = default_min_admit(max_batch_size) if min_admit is None else min_admit
@@ -402,10 +343,7 @@ class PagedKernelEngine:
         self.attn = paged_decode_gqa if gqa_attention else None
         self.kv = _new_pool(num_blocks)
         # The graphs reserve one scratch block from the pool for padding rows.
-        self.fused = fused_gemms
-        if fused_gemms:
-            fuse_weights()
-        self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len, self.attn, self.fused) if cuda_graphs else None
+        self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len, self.attn) if cuda_graphs else None
         self.waiting, self.running, self.completed = [], [], []
         self._ids = itertools.count()
 
@@ -560,7 +498,7 @@ class PagedKernelEngine:
         if self.graphs is not None and self.graphs.fits(tables):
             logits = self.graphs(last, tables)
         else:
-            logits = decode_logits(self.kv, last, tables, self.attn, self.fused)
+            logits = decode_logits(self.kv, last, tables, self.attn)
         # logits may be the graph's static output: sample() consumes it before the next replay
         nxt, lp = sample(logits, live)
         for i, (r, tid, lpi) in enumerate(zip(live, nxt.tolist(), lp.tolist())):
