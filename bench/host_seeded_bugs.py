@@ -44,13 +44,15 @@ def seeded():
         src = clean if not old else clean.replace(old, new)
         assert not old or src != clean, name
         open(path, "w").write(src)
+        if os.path.exists("/tmp/seeds.xml"):
+            os.remove("/tmp/seeds.xml")   # a crashed run writes none; never read the last run's
         p = subprocess.run(["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml=/tmp/seeds.xml",
                             *TESTS], cwd="/root/mini_vllm", capture_output=True, text=True)
         # each failure's test name and the first line of its message, from the JUnit report (the
         # terminal summary truncates messages)
         # <error> is a setup or teardown exception, which proves no more than a raise in the test
         failed = [(case.get("name"), f.get("message", "").splitlines()[0] if f.get("message") else "")
-                  for case in ET.parse("/tmp/seeds.xml").iter("testcase")
+                  for case in (ET.parse("/tmp/seeds.xml").iter("testcase") if os.path.exists("/tmp/seeds.xml") else [])
                   for tag in ("failure", "error") for f in case.findall(tag)]
         out[name] = {"pytest_exit": p.returncode, "summary": p.stdout.strip().splitlines()[-1], "failed": failed}
     open(path, "w").write(clean)

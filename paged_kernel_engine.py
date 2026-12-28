@@ -146,8 +146,9 @@ class DecodeGraphs:
             with torch.cuda.graph(graph, pool=pool):
                 out = _decode_forward(kv, tokens, seq_lens, bt, attn)
             self.graphs[R] = (graph, tokens, seq_lens, bt, out)
-        # pinned host copies of each bucket's inputs, which __call__ fills
-        self.host = {R: tuple(torch.empty_like(t, device="cpu").pin_memory() for t in self.graphs[R][1:4])
+        # pinned host copies of each bucket's inputs, which __call__ fills; copied from the static
+        # inputs so they start valid (padding rows on the scratch block), never uninitialized memory
+        self.host = {R: tuple(t.cpu().pin_memory() for t in self.graphs[R][1:4])
                      for R in self.buckets}
 
     def fits(self, tables) -> bool:
