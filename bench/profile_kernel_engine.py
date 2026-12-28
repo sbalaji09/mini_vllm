@@ -361,15 +361,14 @@ def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, s
             def replay(_):
                 for r in eng.running:
                     r.table.append_token()
-                last = torch.cat([r.last_token for r in eng.running], dim=0)
-                return eng.graphs(last, [r.table for r in eng.running])
+                return eng.graphs([r.last_id for r in eng.running], [r.table for r in eng.running])
             replay_only = _timed(replay, 20)
             graphed = kernel_breakdown(_trace_events(lambda: eng._decode_step(), steps), steps)
 
             def eager():
                 for r in eng.running:
                     r.table.append_token()
-                last = torch.cat([r.last_token for r in eng.running], dim=0)
+                last = torch.tensor([r.last_id for r in eng.running], device="cuda")[:, None]
                 logits = pke.decode_logits(eng.kv, last, [r.table for r in eng.running], eng.attn)
                 pke.sample(logits, eng.running)
             eager_bd = kernel_breakdown(_trace_events(eager, steps), steps)
@@ -460,7 +459,7 @@ def default_profile(batch_sizes=(32, 128), workload="dolly15k", n=1000, cap=128,
         def eager():
             for r in eng.running:
                 r.table.append_token()
-            last = torch.cat([r.last_token for r in eng.running], dim=0)
+            last = torch.tensor([r.last_id for r in eng.running], device="cuda")[:, None]
             pke.sample(pke.decode_logits(eng.kv, last, [r.table for r in eng.running], eng.attn), eng.running)
         with torch.no_grad():
             labelled = _labelled_kernels(_trace_events(eager, steps))
@@ -502,12 +501,16 @@ def decode_host_breakdown(batch_sizes=(32, 128), workload="dolly15k", warm_steps
     """Wall time of each piece of the default engine's graphed decode step, run in order exactly as
     _decode_step and DecodeGraphs.__call__ run them. Host pieces before the replay can't overlap GPU
     work (the previous step ended in a sync), and the replay is timed to its sync, so the pieces add
-    up to the step. Rows never finish (EOS disabled), so every step sees the same batch."""
+    up to the step. Rows never finish (EOS disabled), so every step sees the same batch.
+    (bench_decode_host_20261228T181250Z.json timed the step before its host side was rewritten, when
+    the graph inputs were built from Python lists.)"""
     import ab_benchmark as ab
     import paged_kernel_engine as pke
     variant = "paged_kernel_graphs_packed_gqa_rule"
     eos, pke.EOS_IDS = pke.EOS_IDS, frozenset()
     out = {}
+    names = ("append_token loop", "last ids + tables lists", "graph inputs (pinned NumPy fill + copies)",
+             "graph replay to sync", "sample + one .tolist() sync", "per-row bookkeeping loop", "_retire")
     for B in batch_sizes:
         eng = ab.make_engine(variant, B, B * 60)
         for p in ab.load_prompts(workload, B):
@@ -525,46 +528,15 @@ def decode_host_breakdown(batch_sizes=(32, 128), workload="dolly15k", warm_steps
                 for r in eng.running:
                     r.table.append_token()
                 t.append(time.perf_counter())
-                last = torch.cat([r.last_token for r in eng.running], dim=0)
                 tables = [r.table for r in eng.running]
+                last_ids = [r.last_id for r in eng.running]
                 t.append(time.perf_counter())
                 R = len(tables)
                 Rb = next(b for b in g.buckets if b >= R)
                 graph, tokens, seq_lens, bt, gout = g.graphs[Rb]
-                tokens[:R].copy_(last)
-                tokens[R:].zero_()
-                seq_lens.copy_(torch.tensor([x.length for x in tables] + [1] * (Rb - R), dtype=torch.int32))
-                t.append(time.perf_counter())
-                rows = [x.block_ids + [g.scratch] * (g.max_blocks - len(x.block_ids)) for x in tables]
-                rows += [[g.scratch] * g.max_blocks] * (Rb - R)
-                bt.copy_(torch.tensor(rows, dtype=torch.int32))
-                t.append(time.perf_counter())
-                graph.replay()
-                torch.cuda.synchronize()
-                t.append(time.perf_counter())
-                nxt, lp = pke.sample(gout[:R], eng.running)
-                ids, lps = nxt.tolist(), lp.tolist()
-                t.append(time.perf_counter())
-                for i, (r, tid, lpi) in enumerate(zip(eng.running, ids, lps)):
-                    r.output_ids.append(tid)
-                    r.logprobs.append(lpi)
-                    r.last_token = nxt[i:i + 1, None]
-                t.append(time.perf_counter())
-                eng._retire()
-                t.append(time.perf_counter())
-                names = ("append_token loop", "cat last tokens + tables list", "tokens and seq_lens inputs",
-                         "block-table rows (Python lists -> tensor -> copy)", "graph replay to sync",
-                         "sample + .tolist() syncs", "per-row bookkeeping loop", "_retire")
-                for n, a, b in zip(names, t, t[1:]):
-                    pieces[n].append((b - a) * 1e3)
-                pieces["whole step"].append((t[-1] - t[0]) * 1e3)
-                # the lean path's input fill (DecodeGraphs.call_lean up to the replay), timed on its own
-                ids = [r.last_id for r in eng.running]
-                torch.cuda.synchronize()
-                a = time.perf_counter()
                 th, sh, bh = g.host[Rb]
                 tn, sn, bn = th.numpy(), sh.numpy(), bh.numpy()
-                tn[:R, 0] = ids
+                tn[:R, 0] = last_ids
                 tn[R:] = 0
                 sn[:R] = [x.length for x in tables]
                 sn[R:] = 1
@@ -574,15 +546,28 @@ def decode_host_breakdown(batch_sizes=(32, 128), workload="dolly15k", warm_steps
                 tokens.copy_(th, non_blocking=True)
                 seq_lens.copy_(sh, non_blocking=True)
                 bt.copy_(bh, non_blocking=True)
-                pieces["lean: graph inputs (pinned NumPy fill + copies)"].append((time.perf_counter() - a) * 1e3)
+                t.append(time.perf_counter())
+                graph.replay()
                 torch.cuda.synchronize()
+                t.append(time.perf_counter())
+                nxt, lp = pke.sample(gout[:R], eng.running)
+                ids, lps = torch.stack((nxt.double(), lp.double())).tolist()
+                t.append(time.perf_counter())
+                for r, tid, lpi in zip(eng.running, ids, lps):
+                    tid = int(tid)
+                    r.output_ids.append(tid)
+                    r.logprobs.append(lpi)
+                    r.last_id = tid
+                t.append(time.perf_counter())
+                eng._retire()
+                t.append(time.perf_counter())
+                for n, a, b in zip(names, t, t[1:]):
+                    pieces[n].append((b - a) * 1e3)
+                pieces["whole step"].append((t[-1] - t[0]) * 1e3)
         step = _timed(lambda _: eng._decode_step(), 20)
-        eng.lean_host = True
-        lean_step = _timed(lambda _: eng._decode_step(), 20)
-        eng.lean_host = False
         out[f"B{B}"] = {"rows": B, "mean_context_tokens": round(statistics.mean(r.table.length for r in eng.running), 1),
                         "median_ms": {n: round(statistics.median(v), 3) for n, v in pieces.items()},
-                        "real_decode_step": step, "real_decode_step_lean": lean_step}
+                        "real_decode_step": step}
         del eng
         torch.cuda.empty_cache()
     pke.EOS_IDS = eos

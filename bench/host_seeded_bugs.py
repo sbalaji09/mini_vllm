@@ -1,6 +1,7 @@
-"""Seeded bugs in the decode step's lean host path (DecodeGraphs.call_lean and
-PagedKernelEngine._decode_step_lean), each run on an L4 against the lean-path GPU tests. Every bug
-must fail the tests by assertion; the clean code must pass.
+"""Seeded bugs in the decode step's host path (DecodeGraphs.__call__'s input fill), each run on an
+L4 against the graph-vs-eager logits test. Every bug must fail the tests by assertion; the clean
+code must pass. (A logprob recorded for the wrong row is caught on CPU by
+tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute.)
 
     modal run bench/host_seeded_bugs.py
 """
@@ -24,13 +25,9 @@ MUTATIONS = {
     "last-token ids reversed": (
         "        tn[:R, 0] = last_ids",
         "        tn[:R, 0] = last_ids[::-1]"),
-    # tokens right, each row recording another row's logprob: only the logprob comparison sees it
-    "logprobs assigned to the wrong rows after the single sync": (
-        "        for r, tid, lpi in zip(live, ids, lps):",
-        "        for r, tid, lpi in zip(live, ids, lps[::-1]):"),
 }
 TARGET = "paged_kernel_engine.py"
-TESTS = ["tests/test_kernel_engine.py", "-k", "call_lean or lean_host"]
+TESTS = ["tests/test_kernel_engine.py", "-k", "cuda_graph_logits_vs_eager"]
 
 
 @app.function(gpu="L4", image=image, timeout=1800, retries=0)

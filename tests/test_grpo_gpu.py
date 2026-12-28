@@ -57,11 +57,11 @@ def test_sync_reaches_cuda_graphs(lora, kernel, measure):
         for side in (0, 1):
             for t in tables[side]:
                 assert t.append_token()
-        before = graphs(last, tables[1]).float().clone()
+        before = graphs(last[:, 0].tolist(), tables[1]).float().clone()
         lora.sync()
         # rewrite this step's K/V with the new weights on both sides, then compare
         eager = pke.decode_logits(pools[0], last, tables[0], attn).float()
-        graphed = graphs(last, tables[1]).float()
+        graphed = graphs(last[:, 0].tolist(), tables[1]).float()
     changed = (graphed - before).abs().max().item()
     measure.update(max_abs_change_from_sync=changed, graphed_vs_eager_max_abs=(graphed - eager).abs().max().item())
     assert torch.equal(graphed, eager)

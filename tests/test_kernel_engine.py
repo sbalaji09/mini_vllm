@@ -224,7 +224,7 @@ def test_cuda_graph_logits_vs_eager(rows, kernel, measure):
                 for t in tables[side]:
                     assert t.append_token()
             e = pke.decode_logits(pools[0], last, tables[0], attn).float()
-            g = graphs(last, tables[1]).float()
+            g = graphs(last[:, 0].tolist(), tables[1]).float()
             max_abs = max(max_abs, (e - g).abs().max().item())
             top1_same += int((e.argmax(-1) == g.argmax(-1)).all())
             exact += int(torch.equal(e, g))
@@ -340,50 +340,6 @@ def test_packed_prefill_engine_vs_padded(measure):
     measure.update(packed_forwards=len(p_eng.prefill_log), prefill_tokens=real)
     _summarize_divergence(measure, _divergence_report(prompts, padded, packed),
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
-
-
-@pytest.mark.parametrize("rows", [8, 6])
-def test_call_lean_matches_call(rows):
-    """DecodeGraphs.call_lean (inputs filled through pinned NumPy buffers) against __call__ on two
-    mirrored pools: the same kernels on the same inputs, so the logits are bit-identical."""
-    import paged_kernel_engine as pke
-    prompts = _dolly(rows)
-    pools = [pke._new_pool(num_blocks=512) for _ in range(2)]
-    graphs = [pke.DecodeGraphs(p, max_batch=8, max_seq_len=2048, attn=pke.paged_decode_gqa) for p in pools]
-    tables, toks = [[], []], []
-    with torch.no_grad():
-        for p in prompts:
-            out = pke.model(input_ids=_ids(p), use_cache=True)
-            for side in (0, 1):
-                tables[side].append(pke.scatter_prompt(pools[side], out.past_key_values))
-            toks.append(out.logits[:, -1].argmax(-1, keepdim=True))
-        last = torch.cat(toks)
-        for _ in range(20):   # past a block boundary for most rows
-            for side in (0, 1):
-                for t in tables[side]:
-                    assert t.append_token()
-            a = graphs[0](last, tables[0]).clone()
-            b = graphs[1].call_lean([int(x) for x in last[:, 0].tolist()], tables[1])
-            assert torch.equal(a, b)
-            last = a.argmax(-1, keepdim=True)
-
-
-def test_lean_host_engine_matches_default(measure):
-    """The default engine against the same with lean_host: identical GPU work, so greedy tokens and
-    logprobs, and seeded T=1 samples and their logprobs, must be identical."""
-    from paged_kernel_engine import PagedKernelEngine
-    prompts = _dolly(T2B_PROMPTS)
-    out = {}
-    for lean in (False, True):
-        eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, lean_host=lean)
-        greedy = [eng.submit(p, max_new_tokens=T2B_CAP) for p in prompts]
-        eng.run()
-        sampled = [r for i, p in enumerate(prompts[:8])
-                   for r in eng.submit_group(p, 4, max_new_tokens=32, temperature=1.0, seed=i)]
-        eng.run()
-        out[lean] = [(r.output_ids, r.logprobs) for r in greedy + sampled]
-    measure.update(sequences=len(out[True]), tokens=sum(len(x[0]) for x in out[True]))
-    assert out[True] == out[False]
 
 
 def _prompts_with_tail_and_without(n_scan=300):
