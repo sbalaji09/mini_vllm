@@ -146,6 +146,9 @@ class DecodeGraphs:
             with torch.cuda.graph(graph, pool=pool):
                 out = _decode_forward(kv, tokens, seq_lens, bt, attn)
             self.graphs[R] = (graph, tokens, seq_lens, bt, out)
+        # pinned host copies of each bucket's inputs, for call_lean
+        self.host = {R: tuple(torch.empty_like(t, device="cpu").pin_memory() for t in self.graphs[R][1:4])
+                     for R in self.buckets}
 
     def fits(self, tables) -> bool:
         return len(tables) <= self.buckets[-1] and all(len(t.block_ids) <= self.max_blocks for t in tables)
@@ -164,6 +167,30 @@ class DecodeGraphs:
         bt.copy_(torch.tensor(rows, dtype=torch.int32))
         graph.replay()
         # A view of the static output: the next replay overwrites it, so consume it first.
+        return out[:R]
+
+    @torch.no_grad()
+    def call_lean(self, last_ids, tables):
+        """__call__ with the inputs built in pinned host buffers through their NumPy views (one slice
+        per row instead of a Python list of max_blocks ints per row) and copied over without
+        blocking. last_ids: each row's last token as an int. The host buffers are not written again
+        until the next step, which starts after this step's sampler has synced."""
+        R = len(tables)
+        Rb = next(b for b in self.buckets if b >= R)
+        graph, tokens, seq_lens, bt, out = self.graphs[Rb]
+        th, sh, bh = self.host[Rb]
+        tn, sn, bn = th.numpy(), sh.numpy(), bh.numpy()
+        tn[:R, 0] = last_ids
+        tn[R:] = 0
+        sn[:R] = [t.length for t in tables]
+        sn[R:] = 1
+        bn.fill(self.scratch)
+        for i, t in enumerate(tables):
+            bn[i, :len(t.block_ids)] = t.block_ids
+        tokens.copy_(th, non_blocking=True)
+        seq_lens.copy_(sh, non_blocking=True)
+        bt.copy_(bh, non_blocking=True)
+        graph.replay()
         return out[:R]
 
 
@@ -299,6 +326,7 @@ class Req:
     generator: torch.Generator = None
     logprobs: list = field(default_factory=list)    # fp32 logprob of each output token, see sample()
     last_token: torch.Tensor = None
+    last_id: int = None           # the same token as an int (the lean_host decode path)
     output_ids: list = field(default_factory=list)
     finished: bool = False
 
@@ -306,7 +334,7 @@ class Req:
 # The configuration every result before batched prefill was measured with: eager decode,
 # one prefill forward per request, admit as soon as a slot frees.
 SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1, packed_prefill=False,
-                    gqa_attention=False)
+                    gqa_attention=False, lean_host=False)
 
 
 def default_min_admit(max_batch_size):
@@ -323,7 +351,7 @@ def default_min_admit(max_batch_size):
 class PagedKernelEngine:
     def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=DEVICE == "cuda",
                  max_seq_len=2048, prefill_batch_tokens=2048, min_admit=None, packed_prefill=True,
-                 gqa_attention=True):
+                 gqa_attention=True, lean_host=False):
         """Defaults are the fastest measured configuration; SERIAL_EAGER gives the old one.
         prefill_batch_tokens: token budget for one batched prefill forward (padding included
         unless packed); None prefills each request alone. min_admit: while rows are running, wait until this many
@@ -333,7 +361,9 @@ class PagedKernelEngine:
         packed_prefill: a batched prefill forward runs its prompts as one unpadded sequence
         with a block-diagonal causal mask; prefill_batch_tokens then counts real tokens.
         gqa_attention: decode attention through K5 (one program per sequence and KV head)
-        instead of K3 (one per query head)."""
+        instead of K3 (one per query head).
+        lean_host: the decode step's host side without per-row tensors: last tokens as ints, the
+        graph's inputs filled through pinned NumPy buffers, one sync for the sampled ids and logprobs."""
         self.max_batch_size = max_batch_size
         self.prefill_batch_tokens = prefill_batch_tokens
         self.min_admit = default_min_admit(max_batch_size) if min_admit is None else min_admit
@@ -344,6 +374,7 @@ class PagedKernelEngine:
         self.kv = _new_pool(num_blocks)
         # The graphs reserve one scratch block from the pool for padding rows.
         self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len, self.attn) if cuda_graphs else None
+        self.lean_host = lean_host
         self.waiting, self.running, self.completed = [], [], []
         self._ids = itertools.count()
 
@@ -473,6 +504,7 @@ class PagedKernelEngine:
             for seq, table in zip([r, *r.siblings], [r.table, *children]):
                 tid = first_ids[j]
                 seq.table, seq.last_token, seq.prompt_ids = table, first[j:j + 1, None], r.prompt_ids
+                seq.last_id = tid
                 seq.output_ids.append(tid)
                 seq.logprobs.append(first_lps[j])
                 j += 1
@@ -492,9 +524,12 @@ class PagedKernelEngine:
             if not r.table.append_token():
                 raise RuntimeError("KV pool short for a row whose blocks admission reserved")
         live = self.running
+        tables = [r.table for r in live]
+        if self.lean_host:
+            self._decode_step_lean(live, tables)
+            return
 
         last = torch.cat([r.last_token for r in live], dim=0)
-        tables = [r.table for r in live]
         if self.graphs is not None and self.graphs.fits(tables):
             logits = self.graphs(last, tables)
         else:
@@ -505,6 +540,24 @@ class PagedKernelEngine:
             r.output_ids.append(tid)
             r.logprobs.append(lpi)
             r.last_token = nxt[i:i + 1, None]
+            if tid in EOS_IDS or len(r.output_ids) >= r.max_new_tokens:
+                r.finished = True
+
+    def _decode_step_lean(self, live, tables):
+        last_ids = [r.last_id for r in live]
+        if self.graphs is not None and self.graphs.fits(tables):
+            logits = self.graphs.call_lean(last_ids, tables)
+        else:
+            last = torch.tensor(last_ids, dtype=torch.long, device=DEVICE)[:, None]
+            logits = decode_logits(self.kv, last, tables, self.attn)
+        nxt, lp = sample(logits, live)
+        # one sync for both: float64 holds every token id and every fp32 logprob exactly
+        ids, lps = torch.stack((nxt.double(), lp.double())).tolist()
+        for r, tid, lpi in zip(live, ids, lps):
+            tid = int(tid)
+            r.output_ids.append(tid)
+            r.logprobs.append(lpi)
+            r.last_id = tid
             if tid in EOS_IDS or len(r.output_ids) >= r.max_new_tokens:
                 r.finished = True
 

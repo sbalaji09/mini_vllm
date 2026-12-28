@@ -558,10 +558,31 @@ def decode_host_breakdown(batch_sizes=(32, 128), workload="dolly15k", warm_steps
                 for n, a, b in zip(names, t, t[1:]):
                     pieces[n].append((b - a) * 1e3)
                 pieces["whole step"].append((t[-1] - t[0]) * 1e3)
+                # the lean path's input fill (DecodeGraphs.call_lean up to the replay), timed on its own
+                ids = [r.last_id for r in eng.running]
+                torch.cuda.synchronize()
+                a = time.perf_counter()
+                th, sh, bh = g.host[Rb]
+                tn, sn, bn = th.numpy(), sh.numpy(), bh.numpy()
+                tn[:R, 0] = ids
+                tn[R:] = 0
+                sn[:R] = [x.length for x in tables]
+                sn[R:] = 1
+                bn.fill(g.scratch)
+                for i, x in enumerate(tables):
+                    bn[i, :len(x.block_ids)] = x.block_ids
+                tokens.copy_(th, non_blocking=True)
+                seq_lens.copy_(sh, non_blocking=True)
+                bt.copy_(bh, non_blocking=True)
+                pieces["lean: graph inputs (pinned NumPy fill + copies)"].append((time.perf_counter() - a) * 1e3)
+                torch.cuda.synchronize()
         step = _timed(lambda _: eng._decode_step(), 20)
+        eng.lean_host = True
+        lean_step = _timed(lambda _: eng._decode_step(), 20)
+        eng.lean_host = False
         out[f"B{B}"] = {"rows": B, "mean_context_tokens": round(statistics.mean(r.table.length for r in eng.running), 1),
                         "median_ms": {n: round(statistics.median(v), 3) for n, v in pieces.items()},
-                        "real_decode_step": step}
+                        "real_decode_step": step, "real_decode_step_lean": lean_step}
         del eng
         torch.cuda.empty_cache()
     pke.EOS_IDS = eos
