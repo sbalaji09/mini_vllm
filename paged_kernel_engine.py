@@ -158,9 +158,9 @@ class DecodeGraphs:
         """Replay the bucket's graph for these rows. last_ids: each row's last token as an int. The
         inputs are filled in pinned host buffers through their NumPy views, one slice per row (a
         Python list of max_blocks ints per row cost 1.7 ms a step at B=128,
-        bench_decode_host_20261228T181250Z.json), then copied over without blocking: the host
-        buffers are not written again until the next step, which starts after this step's sampler
-        has synced."""
+        bench_decode_host_20261228T181250Z.json), then copied over without blocking. The caller
+        must sync the stream before calling again, or this call's fill can overwrite buffers the
+        last call's copies have not read yet; the engine does, through the sampler's .tolist()."""
         R = len(tables)
         Rb = next(b for b in self.buckets if b >= R)
         graph, tokens, seq_lens, bt, out = self.graphs[Rb]

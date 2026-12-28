@@ -25,9 +25,12 @@ MUTATIONS = {
     "last-token ids reversed": (
         "        tn[:R, 0] = last_ids",
         "        tn[:R, 0] = last_ids[::-1]"),
+    "padding rows keep stale block tables": (
+        "        bn.fill(self.scratch)\n",
+        ""),
 }
 TARGET = "paged_kernel_engine.py"
-TESTS = ["tests/test_kernel_engine.py", "-k", "cuda_graph_logits_vs_eager"]
+TESTS = ["tests/test_kernel_engine.py", "-k", "cuda_graph_logits_vs_eager or padding_rows_after_shrink"]
 
 
 @app.function(gpu="L4", image=image, timeout=1800, retries=0)
