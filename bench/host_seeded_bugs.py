@@ -1,6 +1,6 @@
 """Seeded bugs in the decode step's host path (DecodeGraphs.__call__'s input fill), each run on an
-L4 against the graph-vs-eager logits test. Every bug must fail the tests by assertion; the clean
-code must pass. (A logprob recorded for the wrong row is caught on CPU by
+L4 against the graph-vs-eager logits test and the batch-shrink padding-row test. Every bug must fail
+the tests by assertion; the clean code must pass. (A logprob recorded for the wrong row is caught on CPU by
 tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute.)
 
     modal run bench/host_seeded_bugs.py
@@ -54,7 +54,7 @@ def seeded():
         failed = [(case.get("name"), f.get("message", "").splitlines()[0] if f.get("message") else "")
                   for case in (ET.parse("/tmp/seeds.xml").iter("testcase") if os.path.exists("/tmp/seeds.xml") else [])
                   for tag in ("failure", "error") for f in case.findall(tag)]
-        out[name] = {"pytest_exit": p.returncode, "summary": p.stdout.strip().splitlines()[-1], "failed": failed}
+        out[name] = {"pytest_exit": p.returncode, "summary": (p.stdout.strip().splitlines() or [""])[-1], "failed": failed}
     open(path, "w").write(clean)
     return out
 
