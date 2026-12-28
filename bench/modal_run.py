@@ -9,6 +9,7 @@ Run the benchmark on a Modal L4 and write bench/results/<job>_<timestamp>.json l
     modal run bench/modal_run.py --job profile_graph   # GPU time by kernel category, graphed decode step, B=128 and 32
     modal run bench/modal_run.py --job profile_default   # default engine: closed-loop split, decode step's GEMMs one by one
     modal run bench/modal_run.py --job decode_host   # the graphed decode step's host side, piece by piece
+    modal run bench/modal_run.py --job mixed_step    # decode step + C prompt tokens: the chunked-prefill gate
     modal run bench/modal_run.py --job tests     # pytest -m gpu (kernels, kernel engine)
     modal run bench/modal_run.py --job microbench  # Triton kernel vs gather+attend vs SDPA
     modal run bench/modal_run.py --job sampler_microbench  # greedy sampler: K4 kernel vs the torch path
@@ -159,6 +160,10 @@ def run_job(job: str, specs: list):
     elif job == "decode_host":
         import profile_kernel_engine
         payload = {"decode_host": profile_kernel_engine.decode_host_breakdown()}
+    elif job in ("mixed_step", "smoke_mixed_step"):
+        import profile_kernel_engine
+        kw = dict(batch_sizes=(32,), chunks=(0, 64), iters=5) if job.startswith("smoke") else {}
+        payload = {"mixed_step": profile_kernel_engine.mixed_step_cost(**kw)}
     elif job == "profile_default":
         import profile_kernel_engine
         payload = {"profile_default": profile_kernel_engine.default_profile()}
@@ -222,6 +227,7 @@ def main(job: str = "smoke"):
     from results_io import git_info, write_result
     git = git_info()
     if job not in JOBS and job not in ("profile", "profile_default", "decode_host", "profile_graph", "microbench", "tests", "sampler_microbench",
+                                       "mixed_step", "smoke_mixed_step",
                                        "smoke_sampler_microbench"):
         raise SystemExit(f"unknown job {job!r}")
     if not job.startswith("smoke") and git["dirty"]:

@@ -573,3 +573,112 @@ def decode_host_breakdown(batch_sizes=(32, 128), workload="dolly15k", warm_steps
     pke.EOS_IDS = eos
     return {"config": {"variant": variant, "batch_sizes": list(batch_sizes), "warm_steps": warm_steps, "steps": steps},
             "decode_host_breakdown": out}
+
+
+# ---- chunked-prefill gate: cost of a decode step that also carries C prompt tokens ----
+
+@torch.no_grad()
+def _mixed_forward(kv, last_tokens, seq_lens, bt, c_ids, c_pos, c_blk, c_off, attn, chunk_attn):
+    """_decode_forward over R decode rows plus C prompt tokens of one prompt, in one pass: every
+    projection, norm and MLP runs on R + C tokens, every token's K/V is written to the pool, the
+    rows attend through `attn` (K5) and logits come out for the rows and the chunk's last token.
+    The chunk's attention has no paged kernel yet (that is K6), so it is bounded: chunk_attn=False
+    skips it (lower bound), True runs dense causal SDPA over the chunk (C^2 entries, a prompt's
+    whole attention when the chunk is the prompt; an upper bound for chunks of the short Dolly
+    prompts, a lower one for the later chunks of a long prompt)."""
+    import torch.nn.functional as F
+    import paged_kernel_engine as pke
+    from kv_cache import last_token_slots
+    R, C = last_tokens.shape[0], c_ids.shape[0]
+    blk, off = last_token_slots(bt, seq_lens)
+    blk, off = torch.cat((blk, c_blk)), torch.cat((off, c_off))
+    h = pke.embed(torch.cat((last_tokens[:, 0], c_ids))[:, None])        # [R + C, 1, hidden]
+    cos, sin = pke.rotary(h, torch.cat((seq_lens.long() - 1, c_pos))[:, None])
+    shp = (R + C, 1, -1, pke.HEAD_DIM)
+    for i, layer in enumerate(pke.layers):
+        residual = h
+        x = layer.input_layernorm(h)
+        q = layer.self_attn.q_proj(x).view(shp).transpose(1, 2)
+        k = layer.self_attn.k_proj(x).view(shp).transpose(1, 2)
+        v = layer.self_attn.v_proj(x).view(shp).transpose(1, 2)
+        q, k = pke.apply_rotary_pos_emb(q, k, cos, sin)
+        kv.k_pool[i][blk, :, off, :] = k[:, :, 0, :]
+        kv.v_pool[i][blk, :, off, :] = v[:, :, 0, :]
+        o = attn(q[:R, :, 0, :].contiguous(), kv.k_pool[i], kv.v_pool[i], bt, seq_lens, pke.N_KV, pke.SCALE)
+        oc = q[R:, :, 0, :]
+        if chunk_attn:
+            g = pke.N_Q // pke.N_KV
+            kc, vc = (t[R:, :, 0, :].transpose(0, 1).repeat_interleave(g, 0)[None] for t in (k, v))
+            oc = F.scaled_dot_product_attention(oc.transpose(0, 1)[None], kc, vc, is_causal=True,
+                                                scale=pke.SCALE)[0].transpose(0, 1)
+        o = layer.self_attn.o_proj(torch.cat((o, oc)).reshape(R + C, 1, -1).to(h.dtype))
+        h = residual + o
+        h = h + layer.mlp(layer.post_attention_layernorm(h))
+    return pke.lm_head(pke.final_norm(torch.cat((h[:R], h[R + C - 1:R + C]))[:, -1, :]))
+
+
+def mixed_step_cost(batch_sizes=(32, 128), chunks=(0, 32, 64, 128, 256, 384, 512), workload="dolly15k",
+                    warm_steps=40, iters=30):
+    """GPU time of one CUDA-graphed forward over B decode rows plus C prompt tokens, per (B, C), with
+    the chunk's attention skipped and as dense SDPA (see _mixed_forward). The rows are the default
+    engine's real state after warm_steps decode steps (EOS disabled), so their contexts and block
+    tables are a run's. Each replay is timed to its sync. C=0 should match the engine's own decode
+    replay, timed here too: if it doesn't, the mixed forward measures something else."""
+    import ab_benchmark as ab
+    import paged_kernel_engine as pke
+    from kv_cache import BLOCK_SIZE
+    variant = "paged_kernel_graphs_packed_gqa_rule"
+    eos, pke.EOS_IDS = pke.EOS_IDS, frozenset()
+    out = {}
+    for B in batch_sizes:
+        eng = ab.make_engine(variant, B, B * 60)
+        for p in ab.load_prompts(workload, B):
+            eng.submit(p, max_new_tokens=512)
+        eng._admit()
+        assert len(eng.running) == B, f"admitted {len(eng.running)} of {B} rows"
+        for _ in range(warm_steps):
+            eng._decode_step()
+        tables = [r.table for r in eng.running]
+        for t in tables:
+            t.append_token()
+        g = eng.graphs
+        _, g_tok, g_sl, g_bt, _ = g.graphs[B]
+        g_tok.copy_(torch.tensor([r.last_id for r in eng.running], device="cuda")[:, None])
+        g_sl.copy_(torch.tensor([t.length for t in tables], dtype=torch.int32, device="cuda"))
+        g_bt.fill_(g.scratch)
+        for i, t in enumerate(tables):
+            g_bt[i, :len(t.block_ids)] = torch.tensor(t.block_ids, dtype=torch.int32, device="cuda")
+        decode_replay = _timed(lambda _: g.graphs[B][0].replay(), iters)
+        chunk_blocks = [eng.kv.allocator.allocate() for _ in range(-(-max(chunks) // BLOCK_SIZE))]
+        prompt = (pke.tok(ab.load_prompts(workload, 1)[0])["input_ids"] * 64)[:max(chunks)]
+        res = {}
+        pool = torch.cuda.graph_pool_handle()
+        for C in chunks:
+            ids = torch.tensor(prompt[:C], dtype=torch.long, device="cuda")
+            pos = torch.arange(C, device="cuda")
+            cb = torch.tensor([chunk_blocks[x // BLOCK_SIZE] for x in range(C)], dtype=torch.long, device="cuda")
+            co = pos % BLOCK_SIZE
+            args = (eng.kv, g_tok, g_sl, g_bt, ids, pos, cb, co, eng.attn)
+            row = {}
+            for chunk_attn in (False, True):
+                if chunk_attn and C == 0:
+                    continue
+                side = torch.cuda.Stream()
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    for _ in range(3):
+                        _mixed_forward(*args, chunk_attn)
+                torch.cuda.current_stream().wait_stream(side)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pool):
+                    _mixed_forward(*args, chunk_attn)
+                row["dense_sdpa" if chunk_attn else "no_chunk_attention"] = _timed(lambda _: graph.replay(), iters)
+                del graph
+            res[str(C)] = row
+        out[f"B{B}"] = {"rows": B, "mean_context_tokens": round(statistics.mean(t.length for t in tables), 1),
+                        "engine_decode_replay": decode_replay, "by_chunk_tokens": res}
+        del eng
+        torch.cuda.empty_cache()
+    pke.EOS_IDS = eos
+    return {"config": {"variant": variant, "batch_sizes": list(batch_sizes), "chunks": list(chunks),
+                       "warm_steps": warm_steps, "iters": iters}, "mixed_step_cost": out}

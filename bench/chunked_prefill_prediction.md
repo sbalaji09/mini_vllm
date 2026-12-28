@@ -1,0 +1,85 @@
+# Pre-registered prediction: chunked prefill
+
+Written 2026-12-28, before the `mixed_step` GPU run and before any chunked-prefill engine code
+exists. The decision this file gates: build K6 (paged attention for multi-token causal queries)
+and a mixed decode + prompt-chunk step, or not.
+
+**What chunked prefill can and cannot save.** It runs the same 110,213 prompt tokens, so it saves
+no FLOPs. It replaces today's separate prefill forwards with prompt tokens added to decode steps.
+That wins only if each added token costs less than it does in today's forwards. Today's prefill
+costs 88 µs per prompt token at B=128 (9.7 s in-run) and 117 µs at B=32 (12.9 s), because most
+forwards sit on the ~40-47 ms floor
+([today](results/bench_host_ab_20261228T183259Z.json), the lean host side that is now the default).
+A decode step reads all 3.1 GB of weights for 32 or 128 tokens. If the GEMMs are still limited by
+memory bandwidth at B + C tokens, the C extra tokens are nearly free. Once the GEMMs become
+compute-bound, each token costs its 3.1 GFLOP at whatever rate the L4 reaches.
+
+**Measurement (`modal run bench/modal_run.py --job mixed_step`).**
+`profile_kernel_engine.mixed_step_cost` builds the default engine with B real decode rows (after
+40 warm steps, EOS off). It CUDA-graphs one forward over those rows plus C prompt tokens through
+the model's own projections, norms and MLP. The rows attend through K5, as in today's step, and
+every token's K/V is written to the pool. It times each replay to a sync, for
+B ∈ {32, 128} and C ∈ {0, 32, 64, 128, 256, 384, 512}.
+The chunk's attention has no kernel yet (that is K6), so the run times it two ways:
+- **skipped** (`no_chunk_attention`), the lower bound.
+- **dense causal SDPA over the chunk** (`dense_sdpa`, C² entries). That is a whole prompt's
+  attention when the chunk is the prompt, and the upper bound for the short Dolly prompts
+  (median ~110 tokens).
+
+On CPU fp32 the mixed forward's decode rows match `_decode_forward` exactly, and the chunk's
+last-token logits match HF's own forward of the prompt exactly (max abs diff 0.0 for both).
+On the GPU, its C=0 replay must come within 3% of the engine's own decode-graph replay, timed in
+the same job. Otherwise it measures something else and the result is void.
+
+GPU budget: about 3 GPU-min for the smoke (`--job smoke_mixed_step`, B=32, C ∈ {0, 64}) and 5 for
+the run.
+
+**Replay (`python bench/min_admit_sim.py --chunked [mixed_step JSON]`).** The replay uses the same
+1000 requests, in order and with their recorded output lengths, from today's engine
+(bench_host_ab_20261228T183259Z.json). It uses that file rather than bench_vllm_20261227T062955Z
+or bench_admit_20261227T043716Z because those two predate the lean host side. All three hold the
+same workload and the same output lengths to within 1%. The replay works as follows:
+- A request takes a slot as soon as one frees.
+- Each step runs every decode row plus up to `budget` prompt tokens, FIFO, and splits a prompt
+  where the budget ends.
+- A step costs today's measured decode step plus curve(B, C) − curve(B, 0) for its C prompt
+  tokens, interpolated between the measured C.
+- The unchunked baseline is the existing `min_admit_sim` replay of today's schedule. Its run time
+  comes within 2-6% of the measured run, and its P99 TPOT is 41.6 ms against 45.0 measured at
+  B=128.
+- Each figure is given at a constant step cost and at a step cost scaled by running rows.
+
+Before the run the curve is a flat prior per prompt token. 40 µs is a GEMM floor (the L4 at about
+77 TFLOP/s). 55 µs is the graphed owned prefill from 256 to 512 tokens
+(bench_prefill_microbench_20261227T052101Z.json). 70 µs is vLLM shipped's prefill-only pass, 7.0
+to 7.6 s for 110,213 tokens. Every prior point is linear, with no free region at small C.
+
+**Prediction (prior, central 55 µs/token, range 40-70 µs; each pair is constant / row-scaled step):**
+
+| | B=32, budget 256 | B=32, budget 512 | B=128, budget 256 | B=128, budget 512 |
+|---|---|---|---|---|
+| tok/s change | **+12.9% / +12.6%** (+9.3 to +16.4%) | +13.2% / +12.9% (+9.6 to +16.7%) | **+9.7% / +12.1%** (+2.6 to +21.0%) | +12.1% / +13.4% (+4.7 to +22.5%) |
+| P99 TPOT, ms (today 26.0 / 45.0 measured, 24.6 / 41.6 simulated) | 24.3 / 24.2 (22.6-25.9) | 24.8 / 24.4 (22.7-26.5) | 37.2 / 36.0 (32.3-41.1) | 51.3 / 46.1 (38.8-59.0) |
+| P99 TTFT, s (today 61.0 / 23.7) | 53.0 / 52.8 | 52.8 / 52.7 | 20.5 / 20.0 | 20.0 / 19.7 |
+
+The B=128 result turns on the measured marginal cost. The gain falls below 5% at about 65-70 µs
+per prompt token. P99 TPOT does not reach a 25% drop anywhere in the prior. A 512-token budget
+raises B=128's P99 TPOT: 89 of its 741 replayed steps carry a full 512-token chunk, and the
+requests decoding through them are the slow tail. Budget 256 fills 325 of 763 steps.
+
+**Go / no-go (read off the measured curve, at the `dense_sdpa` bound, both step-cost ends):**
+- **Go** (build K6 and the mixed step) if the predicted tok/s gain at B=128 is ≥ 5% for budget 256
+  or 512, or the P99 TPOT drop at B=128 is ≥ 25% with a tok/s change ≥ 0.
+- **No-go** otherwise, or if the C=0 validity check fails.
+- If only the `no_chunk_attention` bound clears 5%, the call depends on K6's attention cost. I
+  report that and don't build.
+
+**What the prediction leaves out.**
+- The mixed step must itself be CUDA-graphed, one graph per C bucket. An eager mixed step pays the
+  ~47 ms host floor every step and loses everything.
+- The cost of a padded C bucket is not modelled.
+- The chunk's marginal cost is measured at full B rows and applied at any row count.
+- vLLM counts decode rows inside its token budget. Here the budget is prompt tokens on top of
+  them.
+- Output lengths are held fixed. A different batch composition changes bf16 results and so, for a
+  few requests, their length.
