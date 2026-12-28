@@ -29,7 +29,7 @@ triton 3.7.0, transformers 5.10.2.
 | vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **75.5% of vLLM's throughput at B=32 and 85.3% at B=128**, as the engine ships by default (78% and 83% of vLLM with my KV budget, which ran 3.4% slower and 2.9% faster than shipped this round). 1,302.1 ± 8.8 vs 1,724.9 ± 7.1 tok/s (vLLM as shipped) and 1,666.4 ± 39.8 (vLLM with my KV budget, no prefix caching) at B=32. 3,012.0 ± 8.7 vs 3,532.0 ± 16.8 and 3,634.6 ± 14.4 at B=128. See [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261227T062955Z.json) |
 | Decode attention, K5 vs K3: one program per (sequence, KV head) loads each K/V tile once for its 6 query heads, instead of once per query head; same round | **Throughput +9.6% at B=32 (1,187.6 → 1,302.1 tok/s) and +15.6% at B=128 (2,470.0 → 2,855.1)**, decode step 21.1 → 18.8 ms and 31.0 → 24.6 ms, P99 latency 70.0 → 63.9 s and 33.8 → 29.3 s. Attention per step 4.2 → 1.4 ms (B=32) and 11.4 → 4.1 ms (B=128). Error equal to PyTorch's bf16 SDPA. B=32 landed inside its pre-registered ranges; B=128 missed (attention at 2.1× its bandwidth floor, not the predicted 1.2×) | [vllm](bench/results/bench_vllm_20261225T055049Z.json), [profile](bench/results/bench_profile_graph_20261225T051536Z.json), [prediction](bench/attention_prediction.md) |
 | Admission threshold, `min_admit` 4 vs 8 vs 16 at B=128 and 4 vs 8 at B=32, same round, closed loop | **8 is 6.6% faster at B=128** (2,842.9 → 3,029.3 tok/s, P99 TTFT 26.4 → 24.6 s); 8 at B=32 changes nothing (−0.25%). B=128 at 16 landed inside its pre-registered range; B=128 at 8 and B=32 at 8 came in under theirs by less than 0.1 points. The default is now `max(4, B // 16)`, fitted to pick the best measured setting at both batch sizes (others untested) | [admit](bench/results/bench_admit_20261227T043716Z.json), [prediction](bench/min_admit_prediction.md) |
-| Decode step's host side: graph inputs filled through pinned NumPy buffers instead of rebuilt as Python lists, last tokens kept as ints, one sampler sync, same round | **+2.51% tok/s at B=32 (1,289.0 → 1,321.4) and +5.34% at B=128 (2,990.2 → 3,149.9)**, identical outputs. The B=128 decode step went from 25.08 to 23.14 ms. Both changes landed inside their pre-registered ranges (+2.2% and +5.4% predicted) | [host A/B](bench/results/bench_host_ab_20261228T183259Z.json), [breakdown](bench/results/bench_decode_host_20261228T181250Z.json), [prediction](bench/decode_host_prediction.md) |
+| Decode step's host side: graph inputs filled through pinned NumPy buffers instead of rebuilt as Python lists, last tokens kept as ints, one sampler sync, same round | **+2.51% tok/s at B=32 (1,289.0 → 1,321.4) and +5.34% at B=128 (2,990.2 → 3,149.9)**, identical per-request output lengths. The B=128 decode step went from 25.08 to 23.14 ms. Both changes landed inside their pre-registered ranges (+2.2% and +5.4% predicted) | [host A/B](bench/results/bench_host_ab_20261228T183259Z.json), [breakdown](bench/results/bench_decode_host_20261228T181250Z.json), [prediction](bench/decode_host_prediction.md) |
 | Packed prefill: each forward runs its prompts back to back without padding, under a block-diagonal causal mask, vs left-padded batches, same round | Prefill tokens per real token 2.56 → **1.00** (B=32) and 2.44 → **1.00** (B=128). In-run prefill 24.0 → 13.7 s and 22.0 → 12.4 s. **Throughput +14.4% at B=32 (996.1 → 1,139.3 tok/s) and +28.3% at B=128 (1,850.9 → 2,374.9)**, P99 latency 83.6 → 73.0 s and 45.3 → 35.1 s. The throughput gain landed inside its pre-registered range, at the slow end; prefill time and absolute tok/s came in outside theirs, because each forward has a 50 ms floor the model put at 31 ms and this round's host ran slower | [vllm](bench/results/bench_vllm_20261223T194204Z.json), [prediction](bench/prefill_prediction.md) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1), measured with K3 attention, before K5 became the default | Mean \|Δ\| 0.0128 nats vs a bf16 trainer, 0.0117 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.29% of tokens. The sampled token's rank differs for 1.71% of tokens and the top-1 token for 0.58% (vs the bf16 trainer) | [mismatch](bench/results/bench_mismatch_20261221T051652Z.json) |
@@ -334,15 +334,19 @@ first ([prediction](bench/decode_host_prediction.md)):
 | tok/s | 1,289.0 → 1,321.4 (**+2.51%**; per rep +2.56, +2.67, +2.30%) | 2,990.2 → 3,149.9 (**+5.34%**; per rep +5.88, +5.13, +5.02%) |
 | predicted | +2.2% (+1.1 to +3.3%) | +5.4% (+2.7 to +7.6%) |
 | decode step | 18.93 → 18.36 ms | 25.08 → 23.14 ms |
-| P99 latency / P99 TTFT | 64.5 / 62.5 → 63.0 / 61.0 s | 27.9 / 24.9 → 26.5 / 23.7 s |
+| P99 latency / P99 TTFT | 64.5 / 62.5 → 63.0 / 61.0 s | 27.9 / 24.9 → 26.5 / 23.6 s |
 
-Output tokens were identical on both sides. On the GPU, greedy and seeded-sampling outputs and
+Every request produced the same number of tokens on both sides (the A/B records counts, not
+ids). On the GPU, greedy and seeded-sampling outputs and
 their logprobs matched the old path exactly before it was removed
-([tests](bench/results/bench_tests_20261228T182001Z.json)). Two seeded bugs in the input fill fail
-the graph-vs-eager logits test: a row's block table one block short, and the last tokens in the
-wrong rows ([seeded bugs](bench/results/bench_host_seeded_bugs_20261228T184224Z.json), on the final code). A
-logprob recorded for the wrong row fails the CPU teacher-forced logprob test
-([run](bench/results/tests_cpu_seeded_logprob_rows_20261228T184024Z.json)).
+([tests](bench/results/bench_tests_20261228T182001Z.json)). The host buffers persist across steps, so
+when the batch shrinks within a bucket the padding rows must be pointed back at the scratch block,
+or they write K/V into retired blocks the pool may have handed to a new sequence. Three seeded bugs
+in the input fill fail by assertion ([seeded bugs](bench/results/bench_host_seeded_bugs_20261228T190911Z.json)):
+a row's block table one block short and the last tokens in the wrong rows fail the graph-vs-eager
+logits test, and dropping the padding rows' reset fails a test that shrinks 8 rows to 6. A logprob
+recorded for the wrong row (`zip(live, ids, lps[::-1])` in `_decode_step`) fails the CPU
+teacher-forced logprob test ([run](bench/results/tests_cpu_seeded_logprob_rows_20261228T184024Z.json)).
 
 **Batch size.** With host overhead gone, a decode step at 32 rows took about the GPU's own
 time, so more rows per step is the next lever: decode rereads all the weights every step
