@@ -382,3 +382,115 @@ def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, s
     return {"config": {"batch_sizes": list(batch_sizes), "kernels": list(kernels), "workload": workload, "warm_steps": warm_steps,
                        "profiled_steps": steps, "engine": "PagedKernelEngine defaults (CUDA graphs, packed prefill)"},
             "graph_breakdown": out}
+
+
+# ---- today's default engine end to end, and its decode step's GEMMs one by one ----
+
+PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+
+
+def _labelled_kernels(events):
+    """GPU ms per user_annotation label: each GEMM kernel goes to the innermost annotation whose CPU
+    span contains the runtime call that launched it (matched by correlation id). Other kernels,
+    including ones launched inside a label (a biased linear's bias copy), go to their name category
+    (KERNEL_CATEGORIES), so a label holds its GEMMs only."""
+    notes = sorted((e for e in events if e.get("cat") == "user_annotation"), key=lambda e: e["ts"])
+    launches = {e["args"]["correlation"]: e for e in events
+                if e.get("cat") in ("cuda_runtime", "cuda_driver") and "correlation" in e.get("args", {})}
+    ms = defaultdict(float)
+    for k in (e for e in events if e.get("cat") == "kernel"):
+        launch = launches.get(k.get("args", {}).get("correlation"))
+        label = None
+        if launch is not None and _category(k["name"]) == "GEMM":
+            inside = [n for n in notes if n["ts"] <= launch["ts"] <= n["ts"] + n["dur"]]
+            if inside:
+                label = min(inside, key=lambda n: n["dur"])["name"]
+        ms[label or _category(k["name"])] += k["dur"] / 1e3
+    return ms
+
+
+def _weight_bytes():
+    import paged_kernel_engine as pke
+    layer = pke.layers[0]
+    per = {n: sum(p.numel() * p.element_size() for p in getattr(layer.self_attn if n.endswith(("q_proj", "k_proj", "v_proj", "o_proj")) else layer.mlp, n).parameters())
+           for n in PROJECTIONS}
+    out = {n: b * len(pke.layers) for n, b in per.items()}
+    out["lm_head"] = pke.lm_head.weight.numel() * pke.lm_head.weight.element_size()
+    return out
+
+
+def default_profile(batch_sizes=(32, 128), workload="dolly15k", n=1000, cap=128, warm_steps=40, steps=10):
+    """The default engine (paged_kernel_graphs_packed_gqa_rule: K5, packed prefill, min_admit =
+    max(4, B // 16), CUDA graphs), per batch size: one closed-loop run (its prefill / decode split
+    from the harness's phases), then the graphed decode step's GPU time by kernel category, and
+    the same step eager with every projection's forward labelled, so each GEMM is timed on its own
+    and its achieved bandwidth is weight bytes / time."""
+    import ab_benchmark as ab
+    import paged_kernel_engine as pke
+    variant = "paged_kernel_graphs_packed_gqa_rule"
+    weight_bytes = _weight_bytes()
+    out = {}
+    for B in batch_sizes:
+        run = ab.bench(workload, n, B, cap, (variant,), reps=1)["runs"][0]
+        ph, s = run["phases"], run["summary"]
+        # the decode step, as graph_breakdown measures it (rows never finish, contexts near a run's)
+        eos, pke.EOS_IDS = pke.EOS_IDS, frozenset()
+        eng = ab.make_engine(variant, B, B * 60)
+        for p in ab.load_prompts(workload, B):
+            eng.submit(p, max_new_tokens=512)
+        eng._admit()
+        assert len(eng.running) == B, f"admitted {len(eng.running)} of {B} rows"
+        for _ in range(warm_steps):
+            eng._decode_step()
+        mean_ctx = statistics.mean(r.table.length for r in eng.running)
+        step = _timed(lambda _: eng._decode_step(), 20)
+        graphed = kernel_breakdown(_trace_events(lambda: eng._decode_step(), steps), steps)
+        # eager, with each projection's forward inside a profiler label (hooks only for this pass)
+        handles = []
+        for layer in pke.layers:
+            for name in PROJECTIONS:
+                mod = getattr(layer.self_attn if name in PROJECTIONS[:4] else layer.mlp, name)
+                def pre(m, inp, name=name):
+                    m._rf = record_function(name)
+                    m._rf.__enter__()
+                def post(m, inp, o):
+                    m._rf.__exit__(None, None, None)
+                handles += [mod.register_forward_pre_hook(pre), mod.register_forward_hook(post)]
+
+        def eager():
+            for r in eng.running:
+                r.table.append_token()
+            last = torch.cat([r.last_token for r in eng.running], dim=0)
+            pke.sample(pke.decode_logits(eng.kv, last, [r.table for r in eng.running], eng.attn), eng.running)
+        with torch.no_grad():
+            labelled = _labelled_kernels(_trace_events(eager, steps))
+        for h in handles:
+            h.remove()
+        pke.EOS_IDS = eos
+        lab = {k: v / steps for k, v in labelled.items()}
+        eager_gemm = sum(lab.get(n, 0.0) for n in PROJECTIONS)
+        graphed_gemm = graphed["gpu_ms_per_step"].get("GEMM", 0.0)
+        gemms = {}
+        for name in PROJECTIONS:
+            eager_ms = lab.get(name, 0.0)
+            # the eager split, scaled to the graphed step's GEMM total (same kernels, measured within 2%)
+            ms = eager_ms * graphed_gemm / eager_gemm if eager_gemm else 0.0
+            gemms[name] = {"eager_ms": round(eager_ms, 3), "graphed_ms_scaled": round(ms, 3),
+                           "weight_mb": round(weight_bytes[name] / 1e6, 1),
+                           "achieved_gb_s": round(weight_bytes[name] / (ms / 1e3) / 1e9, 1) if ms else None}
+        lm = graphed["gpu_ms_per_step"].get(LM_HEAD, 0.0)
+        gemms["lm_head"] = {"graphed_ms": round(lm, 3), "weight_mb": round(weight_bytes["lm_head"] / 1e6, 1),
+                            "achieved_gb_s": round(weight_bytes["lm_head"] / (lm / 1e3) / 1e9, 1) if lm else None}
+        out[f"B{B}"] = {
+            "closed_loop": {"tok_s": s["throughput_tok_s"], "span_s": s["span_s"], "prefill_s": ph["admit_s"],
+                            "decode_s": ph["decode_retire_s"], "steps": ph["steps"],
+                            "prefill_forwards": len(ph.get("prefill_forwards", [])),
+                            "p99_latency_s": s["latency_s"]["p99"], "p99_ttft_s": s["ttft_s"]["p99"]},
+            "decode_step": {"rows": B, "mean_context_tokens": round(mean_ctx, 1), "step_wall": step,
+                            "graphed": graphed, "eager_labelled_ms_per_step": {k: round(v, 3) for k, v in lab.items()},
+                            "gemms": gemms}}
+        del eng
+        torch.cuda.empty_cache()
+    return {"config": {"variant": variant, "batch_sizes": list(batch_sizes), "workload": workload, "n": n,
+                       "cap": cap, "warm_steps": warm_steps, "profiled_steps": steps, "l4_peak_gb_s": 300},
+            "default_profile": out}

@@ -1,0 +1,327 @@
+{
+ "name": "bench_profile_default",
+ "written_utc": "20261227T064621Z",
+ "git": {
+  "sha": "ced705303e9d7a1bbd6fb94e52e984314c453391",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "profile_default",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6",
+  "vllm": null
+ },
+ "container_s": 147.5396692752838,
+ "profile_default": {
+  "config": {
+   "variant": "paged_kernel_graphs_packed_gqa_rule",
+   "batch_sizes": [
+    32,
+    128
+   ],
+   "workload": "dolly15k",
+   "n": 1000,
+   "cap": 128,
+   "warm_steps": 40,
+   "profiled_steps": 10,
+   "l4_peak_gb_s": 300
+  },
+  "default_profile": {
+   "B32": {
+    "closed_loop": {
+     "tok_s": 1290.1406844710475,
+     "span_s": 65.10452775499999,
+     "prefill_s": 12.86712877999964,
+     "decode_s": 52.208237783000314,
+     "steps": 2760,
+     "prefill_forwards": 218,
+     "p99_latency_s": 64.47919113324001,
+     "p99_ttft_s": 62.406925947999994
+    },
+    "decode_step": {
+     "rows": 32,
+     "mean_context_tokens": 143.2,
+     "step_wall": {
+      "median_ms": 19.123,
+      "min_ms": 18.93,
+      "max_ms": 19.414,
+      "iters": 20
+     },
+     "graphed": {
+      "steps": 10,
+      "kernels_per_step": 1234.0,
+      "gpu_ms_per_step": {
+       "GEMM": 12.023,
+       "lm_head GEMM (151,936 outputs)": 2.091,
+       "elementwise / norm / activation / RoPE / residual": 1.751,
+       "attention (Triton paged kernel)": 1.297,
+       "K/V slot writes (index_put)": 0.225,
+       "sampler (K4 argmax + logprob)": 0.062,
+       "memcpy / memset (host-to-device inputs)": 0.007,
+       "other": 0.002
+      },
+      "share": {
+       "GEMM": 0.6887,
+       "lm_head GEMM (151,936 outputs)": 0.1198,
+       "elementwise / norm / activation / RoPE / residual": 0.1003,
+       "attention (Triton paged kernel)": 0.0743,
+       "K/V slot writes (index_put)": 0.0129,
+       "sampler (K4 argmax + logprob)": 0.0035,
+       "memcpy / memset (host-to-device inputs)": 0.0004,
+       "other": 0.0001
+      },
+      "gpu_kernel_ms_per_step": 17.458,
+      "gpu_busy_ms_per_step": 17.458,
+      "top_kernels_ms_per_step": {
+       "elementwise / norm / activation / RoPE / residual": {
+        "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native:": 0.52,
+        "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::MeanOps<flo": 0.239,
+        "void at::native::(anonymous namespace)::CatArrayBatchedCopy<at::native::(anonymous namespa": 0.169,
+        "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::Tenso": 0.159
+       },
+       "K/V slot writes (index_put)": {
+        "void at::native::index_elementwise_kernel<128, 4, at::native::gpu_index_kernel<at::native:": 0.224,
+        "void (anonymous namespace)::elementwise_kernel_with_index<int, at::native::arange_cuda_out": 0.001
+       },
+       "other": {
+        "void at::native::vectorized_gather_kernel<16, long>(char*, char*, long*, int, long, long, ": 0.002
+       },
+       "GEMM": {
+        "void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_32x32_64x1_tn_align8>": 7.143,
+        "void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_32x32_128x2_tn_align8": 4.382,
+        "void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_32x32_128x1_tn_align8": 0.327,
+        "void cublasLt::splitKreduce_kernel<32, 16, int, __nv_bfloat16, __nv_bfloat16, float, __nv_": 0.17
+       },
+       "attention (Triton paged kernel)": {
+        "paged_decode_gqa_kernel": 1.297
+       },
+       "lm_head GEMM (151,936 outputs)": {
+        "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8": 2.091
+       },
+       "sampler (K4 argmax + logprob)": {
+        "argmax_logprob_kernel": 0.062
+       }
+      }
+     },
+     "eager_labelled_ms_per_step": {
+      "elementwise / norm / activation / RoPE / residual": 1.889,
+      "K/V slot writes (index_put)": 0.24,
+      "other": 0.002,
+      "GEMM": 2.099,
+      "q_proj": 0.603,
+      "k_proj": 0.23,
+      "v_proj": 0.223,
+      "attention (Triton paged kernel)": 1.288,
+      "o_proj": 0.638,
+      "gate_proj": 3.604,
+      "up_proj": 3.64,
+      "down_proj": 3.216,
+      "sampler (K4 argmax + logprob)": 0.059
+     },
+     "gemms": {
+      "q_proj": {
+       "eager_ms": 0.603,
+       "graphed_ms_scaled": 0.597,
+       "weight_mb": 132.2,
+       "achieved_gb_s": 221.5
+      },
+      "k_proj": {
+       "eager_ms": 0.23,
+       "graphed_ms_scaled": 0.227,
+       "weight_mb": 22.0,
+       "achieved_gb_s": 96.9
+      },
+      "v_proj": {
+       "eager_ms": 0.223,
+       "graphed_ms_scaled": 0.221,
+       "weight_mb": 22.0,
+       "achieved_gb_s": 99.8
+      },
+      "o_proj": {
+       "eager_ms": 0.638,
+       "graphed_ms_scaled": 0.631,
+       "weight_mb": 132.1,
+       "achieved_gb_s": 209.4
+      },
+      "gate_proj": {
+       "eager_ms": 3.604,
+       "graphed_ms_scaled": 3.565,
+       "weight_mb": 770.7,
+       "achieved_gb_s": 216.2
+      },
+      "up_proj": {
+       "eager_ms": 3.64,
+       "graphed_ms_scaled": 3.601,
+       "weight_mb": 770.7,
+       "achieved_gb_s": 214.0
+      },
+      "down_proj": {
+       "eager_ms": 3.216,
+       "graphed_ms_scaled": 3.181,
+       "weight_mb": 770.7,
+       "achieved_gb_s": 242.3
+      },
+      "lm_head": {
+       "graphed_ms": 2.091,
+       "weight_mb": 466.7,
+       "achieved_gb_s": 223.2
+      }
+     }
+    }
+   },
+   "B128": {
+    "closed_loop": {
+     "tok_s": 2886.7104251212345,
+     "span_s": 29.017458512999994,
+     "prefill_s": 9.943746438999767,
+     "decode_s": 19.053247932000033,
+     "steps": 729,
+     "prefill_forwards": 99,
+     "p99_latency_s": 28.887817929999997,
+     "p99_ttft_s": 25.772623822
+    },
+    "decode_step": {
+     "rows": 128,
+     "mean_context_tokens": 156.9,
+     "step_wall": {
+      "median_ms": 26.954,
+      "min_ms": 26.388,
+      "max_ms": 27.583,
+      "iters": 20
+     },
+     "graphed": {
+      "steps": 10,
+      "kernels_per_step": 1234.0,
+      "gpu_ms_per_step": {
+       "GEMM": 13.439,
+       "attention (Triton paged kernel)": 3.691,
+       "elementwise / norm / activation / RoPE / residual": 2.321,
+       "lm_head GEMM (151,936 outputs)": 2.243,
+       "K/V slot writes (index_put)": 0.247,
+       "sampler (K4 argmax + logprob)": 0.154,
+       "memcpy / memset (host-to-device inputs)": 0.013,
+       "other": 0.003
+      },
+      "share": {
+       "GEMM": 0.6078,
+       "attention (Triton paged kernel)": 0.1669,
+       "elementwise / norm / activation / RoPE / residual": 0.105,
+       "lm_head GEMM (151,936 outputs)": 0.1014,
+       "K/V slot writes (index_put)": 0.0112,
+       "sampler (K4 argmax + logprob)": 0.007,
+       "memcpy / memset (host-to-device inputs)": 0.0006,
+       "other": 0.0001
+      },
+      "gpu_kernel_ms_per_step": 22.111,
+      "gpu_busy_ms_per_step": 22.111,
+      "top_kernels_ms_per_step": {
+       "elementwise / norm / activation / RoPE / residual": {
+        "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native:": 0.597,
+        "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::MeanOps<flo": 0.27,
+        "void at::native::(anonymous namespace)::CatArrayBatchedCopy<at::native::(anonymous namespa": 0.225,
+        "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat1": 0.217
+       },
+       "K/V slot writes (index_put)": {
+        "void at::native::index_elementwise_kernel<128, 4, at::native::gpu_index_kernel<at::native:": 0.245,
+        "void (anonymous namespace)::elementwise_kernel_with_index<int, at::native::arange_cuda_out": 0.001
+       },
+       "other": {
+        "void at::native::vectorized_gather_kernel<16, long>(char*, char*, long*, int, long, long, ": 0.003
+       },
+       "GEMM": {
+        "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_tn": 7.949,
+        "ampere_bf16_s16816gemm_bf16_64x128_ldg8_f2f_stages_64x3_tn": 3.473,
+        "ampere_bf16_s16816gemm_bf16_64x64_ldg8_f2f_stages_64x5_tn": 1.12,
+        "ampere_bf16_s16816gemm_bf16_64x64_ldg8_relu_f2f_stages_64x5_tn": 0.648
+       },
+       "attention (Triton paged kernel)": {
+        "paged_decode_gqa_kernel": 3.691
+       },
+       "lm_head GEMM (151,936 outputs)": {
+        "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8": 2.243
+       },
+       "sampler (K4 argmax + logprob)": {
+        "argmax_logprob_kernel": 0.154
+       }
+      }
+     },
+     "eager_labelled_ms_per_step": {
+      "elementwise / norm / activation / RoPE / residual": 2.302,
+      "K/V slot writes (index_put)": 0.248,
+      "other": 0.003,
+      "GEMM": 2.242,
+      "q_proj": 0.689,
+      "k_proj": 0.273,
+      "v_proj": 0.262,
+      "attention (Triton paged kernel)": 3.729,
+      "o_proj": 0.732,
+      "gate_proj": 4.192,
+      "up_proj": 3.977,
+      "down_proj": 3.543,
+      "sampler (K4 argmax + logprob)": 0.153
+     },
+     "gemms": {
+      "q_proj": {
+       "eager_ms": 0.689,
+       "graphed_ms_scaled": 0.677,
+       "weight_mb": 132.2,
+       "achieved_gb_s": 195.1
+      },
+      "k_proj": {
+       "eager_ms": 0.273,
+       "graphed_ms_scaled": 0.269,
+       "weight_mb": 22.0,
+       "achieved_gb_s": 82.0
+      },
+      "v_proj": {
+       "eager_ms": 0.262,
+       "graphed_ms_scaled": 0.258,
+       "weight_mb": 22.0,
+       "achieved_gb_s": 85.4
+      },
+      "o_proj": {
+       "eager_ms": 0.732,
+       "graphed_ms_scaled": 0.72,
+       "weight_mb": 132.1,
+       "achieved_gb_s": 183.5
+      },
+      "gate_proj": {
+       "eager_ms": 4.192,
+       "graphed_ms_scaled": 4.121,
+       "weight_mb": 770.7,
+       "achieved_gb_s": 187.0
+      },
+      "up_proj": {
+       "eager_ms": 3.977,
+       "graphed_ms_scaled": 3.91,
+       "weight_mb": 770.7,
+       "achieved_gb_s": 197.1
+      },
+      "down_proj": {
+       "eager_ms": 3.543,
+       "graphed_ms_scaled": 3.484,
+       "weight_mb": 770.7,
+       "achieved_gb_s": 221.2
+      },
+      "lm_head": {
+       "graphed_ms": 2.243,
+       "weight_mb": 466.7,
+       "achieved_gb_s": 208.1
+      }
+     }
+    }
+   }
+  }
+ },
+ "local_wall_s": 155.7898199558258
+}

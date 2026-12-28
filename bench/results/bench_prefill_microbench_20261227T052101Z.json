@@ -1,0 +1,313 @@
+{
+ "name": "bench_prefill_microbench",
+ "written_utc": "20261227T052101Z",
+ "git": {
+  "sha": "c781eb1cb9ad8eae6ed18dccff8d7a03d3ab8271",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "prefill_microbench",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6",
+  "vllm": null
+ },
+ "container_s": 41.845948219299316,
+ "prefill_microbench": {
+  "config": {
+   "targets": [
+    64,
+    128,
+    256,
+    430,
+    512,
+    768,
+    1024,
+    1536,
+    2048
+   ],
+   "workload": "dolly15k",
+   "iters": 10,
+   "dtype": "bfloat16",
+   "buckets": [
+    256,
+    512,
+    1024,
+    2048
+   ]
+  },
+  "prefill_microbench": {
+   "64": {
+    "real_tokens": 64,
+    "prompts": 2,
+    "hf": {
+     "median_ms": 43.977,
+     "min_ms": 43.701,
+     "max_ms": 51.137,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3185
+    },
+    "owned_eager": {
+     "median_ms": 38.375,
+     "min_ms": 37.968,
+     "max_ms": 38.906,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3184
+    },
+    "owned_graph": {
+     "median_ms": 25.028,
+     "min_ms": 23.351,
+     "max_ms": 25.379,
+     "iters": 10,
+     "allocated_mb": 3468,
+     "peak_mb": 3469
+    },
+    "bucket": 256
+   },
+   "128": {
+    "real_tokens": 128,
+    "prompts": 3,
+    "hf": {
+     "median_ms": 43.93,
+     "min_ms": 43.61,
+     "max_ms": 45.021,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3189
+    },
+    "owned_eager": {
+     "median_ms": 38.436,
+     "min_ms": 37.762,
+     "max_ms": 43.187,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3187
+    },
+    "owned_graph": {
+     "median_ms": 25.228,
+     "min_ms": 25.116,
+     "max_ms": 25.451,
+     "iters": 10,
+     "allocated_mb": 3468,
+     "peak_mb": 3469
+    },
+    "bucket": 256
+   },
+   "256": {
+    "real_tokens": 256,
+    "prompts": 6,
+    "hf": {
+     "median_ms": 43.907,
+     "min_ms": 43.244,
+     "max_ms": 44.66,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3201
+    },
+    "owned_eager": {
+     "median_ms": 38.579,
+     "min_ms": 38.036,
+     "max_ms": 39.888,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3197
+    },
+    "owned_graph": {
+     "median_ms": 25.963,
+     "min_ms": 25.442,
+     "max_ms": 27.864,
+     "iters": 10,
+     "allocated_mb": 3468,
+     "peak_mb": 3470
+    },
+    "bucket": 256
+   },
+   "430": {
+    "real_tokens": 430,
+    "prompts": 9,
+    "hf": {
+     "median_ms": 44.109,
+     "min_ms": 43.786,
+     "max_ms": 45.441,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3219
+    },
+    "owned_eager": {
+     "median_ms": 39.539,
+     "min_ms": 39.0,
+     "max_ms": 40.318,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3214
+    },
+    "owned_graph": {
+     "median_ms": 39.148,
+     "min_ms": 38.699,
+     "max_ms": 41.03,
+     "iters": 10,
+     "allocated_mb": 3468,
+     "peak_mb": 3471
+    },
+    "bucket": 512
+   },
+   "512": {
+    "real_tokens": 512,
+    "prompts": 10,
+    "hf": {
+     "median_ms": 44.421,
+     "min_ms": 43.503,
+     "max_ms": 47.993,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3225
+    },
+    "owned_eager": {
+     "median_ms": 42.015,
+     "min_ms": 41.045,
+     "max_ms": 42.897,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3218
+    },
+    "owned_graph": {
+     "median_ms": 40.094,
+     "min_ms": 38.878,
+     "max_ms": 40.798,
+     "iters": 10,
+     "allocated_mb": 3468,
+     "peak_mb": 3472
+    },
+    "bucket": 512
+   },
+   "768": {
+    "real_tokens": 768,
+    "prompts": 12,
+    "hf": {
+     "median_ms": 57.168,
+     "min_ms": 55.719,
+     "max_ms": 58.371,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3249
+    },
+    "owned_eager": {
+     "median_ms": 56.759,
+     "min_ms": 55.843,
+     "max_ms": 57.264,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3238
+    },
+    "owned_graph": {
+     "median_ms": 78.823,
+     "min_ms": 78.007,
+     "max_ms": 81.837,
+     "iters": 10,
+     "allocated_mb": 3468,
+     "peak_mb": 3472
+    },
+    "bucket": 1024
+   },
+   "1024": {
+    "real_tokens": 1024,
+    "prompts": 16,
+    "hf": {
+     "median_ms": 80.911,
+     "min_ms": 79.723,
+     "max_ms": 82.018,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3272
+    },
+    "owned_eager": {
+     "median_ms": 81.438,
+     "min_ms": 80.785,
+     "max_ms": 85.332,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3258
+    },
+    "owned_graph": {
+     "median_ms": 82.225,
+     "min_ms": 80.254,
+     "max_ms": 85.426,
+     "iters": 10,
+     "allocated_mb": 3468,
+     "peak_mb": 3473
+    },
+    "bucket": 1024
+   },
+   "1536": {
+    "real_tokens": 1536,
+    "prompts": 16,
+    "hf": {
+     "median_ms": 121.757,
+     "min_ms": 119.525,
+     "max_ms": 127.611,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3320
+    },
+    "owned_eager": {
+     "median_ms": 123.36,
+     "min_ms": 120.512,
+     "max_ms": 125.277,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3296
+    },
+    "owned_graph": {
+     "median_ms": 162.456,
+     "min_ms": 160.719,
+     "max_ms": 164.057,
+     "iters": 10,
+     "allocated_mb": 3468,
+     "peak_mb": 3473
+    },
+    "bucket": 2048
+   },
+   "2048": {
+    "real_tokens": 2048,
+    "prompts": 19,
+    "hf": {
+     "median_ms": 167.117,
+     "min_ms": 163.632,
+     "max_ms": 168.579,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3370
+    },
+    "owned_eager": {
+     "median_ms": 164.387,
+     "min_ms": 162.202,
+     "max_ms": 165.363,
+     "iters": 10,
+     "allocated_mb": 3177,
+     "peak_mb": 3338
+    },
+    "owned_graph": {
+     "median_ms": 164.037,
+     "min_ms": 162.285,
+     "max_ms": 166.118,
+     "iters": 10,
+     "allocated_mb": 3468,
+     "peak_mb": 3474
+    },
+    "bucket": 2048
+   }
+  }
+ },
+ "local_wall_s": 46.71224093437195
+}

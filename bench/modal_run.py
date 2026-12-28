@@ -7,6 +7,7 @@ Run the benchmark on a Modal L4 and write bench/results/<job>_<timestamp>.json l
     modal run bench/modal_run.py --job open      # N per rate, Poisson arrivals, rate sweep
     modal run bench/modal_run.py --job profile   # torch.profiler breakdown of paged_kernel
     modal run bench/modal_run.py --job profile_graph   # GPU time by kernel category, graphed decode step, B=128 and 32
+    modal run bench/modal_run.py --job profile_default   # default engine: closed-loop split, decode step's GEMMs one by one
     modal run bench/modal_run.py --job tests     # pytest -m gpu (kernels, kernel engine)
     modal run bench/modal_run.py --job microbench  # Triton kernel vs gather+attend vs SDPA
     modal run bench/modal_run.py --job sampler_microbench  # greedy sampler: K4 kernel vs the torch path
@@ -51,7 +52,7 @@ PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
 # Sizes come from the smoke run's measured speeds, to stay inside a ~2 GPU-hour budget.
 # paged_gather is left out of the N=1000 run: at ~85 tok/s one rep alone costs ~16 GPU-min,
 # and its README claim was made on the legacy config, which runs it 3 times.
-VLLM_ROUND_ENGINES = ("paged_kernel_graphs_packed", "paged_kernel_graphs_packed_gqa")
+VLLM_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule",)
 JOBS = {
     "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL, reps=3)],
     "closed": [dict(workload="dolly15k", n=1000, B=32, cap=128,
@@ -105,7 +106,7 @@ JOBS = {
     # Kernel engine vs vLLM (bench/vllm_baseline.py) on the closed-loop Dolly workload at the
     # README's two headline batch sizes. The cap=1 specs are prefill-only passes: both sides
     # prefill all 1000 prompts and emit one token, which times prefill alone.
-    # Two engine variants, interleaved per rep: decode attention through K3 and through K5.
+    # The default engine (fused q/k/v and gate/up measured no gain: bench_vllm_20261227T062955Z.json).
     "vllm": [dict(workload="dolly15k", n=1000, B=b, cap=cap, engines=VLLM_ROUND_ENGINES, reps=reps)
              for b in (32, 128) for cap, reps in ((128, 3), (1, 1))],
     "smoke_vllm": [dict(workload="dolly15k", n=128, B=b, cap=cap, engines=VLLM_ROUND_ENGINES, reps=1)
@@ -154,6 +155,9 @@ def run_job(job: str, specs: list):
     if job == "profile":
         import profile_kernel_engine
         payload = {"profile": profile_kernel_engine.run()}
+    elif job == "profile_default":
+        import profile_kernel_engine
+        payload = {"profile_default": profile_kernel_engine.default_profile()}
     elif job == "profile_graph":
         import profile_kernel_engine
         payload = {"profile_graph": profile_kernel_engine.graph_breakdown()}
@@ -213,7 +217,7 @@ def merge_vllm(out, v):
 def main(job: str = "smoke"):
     from results_io import git_info, write_result
     git = git_info()
-    if job not in JOBS and job not in ("profile", "profile_graph", "microbench", "tests", "sampler_microbench",
+    if job not in JOBS and job not in ("profile", "profile_default", "profile_graph", "microbench", "tests", "sampler_microbench",
                                        "smoke_sampler_microbench"):
         raise SystemExit(f"unknown job {job!r}")
     if not job.startswith("smoke") and git["dirty"]:

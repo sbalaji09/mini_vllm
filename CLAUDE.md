@@ -104,7 +104,7 @@ Flat modules at the repo root (no package, no HTTP API yet):
   scheduler.py           # continuous batching over a persistent contiguous KV cache
   kv_cache.py            # BlockAllocator, BlockTable, PagedKVCache (16-token blocks)
   paged_engine.py        # continuous batching through the paged cache (gather + HF forward)
-  paged_attention.py     # Triton kernels K0-K3 (softmax -> flash-decode -> paged -> batched+GQA)
+  paged_attention.py     # Triton kernels K0-K5 (softmax -> flash-decode -> paged -> batched+GQA -> argmax+logprob -> GQA-grouped)
   paged_kernel_engine.py # continuous batching with decode attention through a Triton kernel (K5 default, K3)
   bench/                 # harness (ab_benchmark.py), Modal runner (modal_run.py), profiler,
                          # microbench, prompt sets, report.py, results/ (raw JSON per run)
@@ -134,8 +134,9 @@ Flat modules at the repo root (no package, no HTTP API yet):
   min_admit=max(4, B // 16)`) is the fastest configuration measured and, with CUDA graphs, the default:
   prompts back to back under a 4D block-diagonal mask (transformers 5.10 ignores position_ids
   packing when a cache is passed, so the mask must be explicit). It runs 1.00x the real prompt
-  tokens (left-padded: 2.5x) and gains +14% (B=32) / +28% (B=128) tok/s; the engine reaches 66%
-  of vLLM at both. Each eager prefill forward has a ~50 ms host floor, now most of prefill.
+  tokens (left-padded: 2.5x) and gained +14% (B=32) / +28% (B=128) tok/s. Each eager prefill forward
+  costs at least ~47 ms, but that is host time only under ~256 tokens; a ~500-token admission is
+  ~40 ms of GPU work, which is why prefill CUDA graphs gained little.
   min_admit = max(4, B // 16) (8 at B=128: +6.6% tok/s over 4, lower closed-loop P99 TTFT; 4 at
   B=32, where 8 gave nothing) is fitted to those two measured batch sizes; others are untested.
   paged_kernel_graphs_packed_gqa pins min_admit=4; paged_kernel_graphs_packed_gqa_rule is the default.
@@ -144,13 +145,18 @@ Flat modules at the repo root (no package, no HTTP API yet):
 - Decode attention runs through K5 by default (`gqa_attention=True`): one Triton program per
   (sequence, KV head) loads each K/V tile once for its 6 query heads and scores them with
   tensor-core dots (bf16 probabilities, as FlashAttention; error equals bf16 SDPA's). +9.6%
-  (B=32) / +15.6% (B=128) tok/s over K3 in the same round; the engine is at 75% / 79% of vLLM.
+  (B=32) / +15.6% (B=128) tok/s over K3 in the same round. With min_admit = max(4, B // 16) the
+  default engine is at 75.5% / 85.3% of vLLM shipped, 78% / 83% of vLLM matched (vLLM shipped ran
+  2.7% slower at B=128 than on Dec 25, part of the move from 79%)
+  (bench_vllm_20261227T062955Z.json). Tried, not shipped:
+  CUDA graphs for prefill (+0.2% at B=128 predicted) and fused q/k/v + gate/up GEMMs (measured ~0%).
   K3 (`gqa_attention=False`, in SERIAL_EAGER) stays for comparison. torch.compile was measured
   out: the elementwise kernels it would fuse are 8-11% of the graphed step.
   Batch row count changes bf16 results (an RMSNorm differs for 6 vs 8 rows, presumably its mean), so a
   padded CUDA-graph bucket can differ from eager by a logit ulp; that is not the attention kernel.
-- Batch size: the kernel engine scales to 2,018 tok/s at B=128 (1.88x its B=32 rate);
-  scheduler.py gets slower as B grows. At B=128 prefill is half the run again.
+- Batch size: the default engine runs 3,012 tok/s at B=128 and 1,302 at B=32
+  (bench_vllm_20261227T062955Z.json); scheduler.py gets slower as B grows. At B=128 prefill is 35%
+  of the run.
 - Headline (bench_p99, B=32, Poisson, same kernel engine; `paged_kernel_static` = admit only into
   an empty engine): about 1.25x static's throughput at the pre-registered P99 budget (3x unloaded,
   8.5 s; the rule reads 1.29x), which there equals the capacity ratio (733 vs 908 tok/s saturated,
