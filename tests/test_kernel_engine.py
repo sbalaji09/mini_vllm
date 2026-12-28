@@ -224,7 +224,7 @@ def test_cuda_graph_logits_vs_eager(rows, kernel, measure):
                 for t in tables[side]:
                     assert t.append_token()
             e = pke.decode_logits(pools[0], last, tables[0], attn).float()
-            g = graphs(last, tables[1]).float()
+            g = graphs(last[:, 0].tolist(), tables[1]).float()
             max_abs = max(max_abs, (e - g).abs().max().item())
             top1_same += int((e.argmax(-1) == g.argmax(-1)).all())
             exact += int(torch.equal(e, g))
@@ -237,6 +237,32 @@ def test_cuda_graph_logits_vs_eager(rows, kernel, measure):
     else:
         assert top1_same == 16
         assert max_abs <= GRAPH_PADDED_MAX_ABS
+
+
+def test_cuda_graph_padding_rows_after_shrink():
+    """The graph's host buffers persist across calls. After a step with 8 rows, a step with 6 in
+    the same bucket must point the two padding rows at the scratch block: if they kept the
+    retired rows' block tables, they would write K/V into blocks the pool may have handed to a
+    new sequence."""
+    import paged_kernel_engine as pke
+    pool = pke._new_pool(num_blocks=512)
+    graphs = pke.DecodeGraphs(pool, max_batch=8, max_seq_len=2048, attn=pke.paged_decode_gqa)
+    tables, last = [], []
+    with torch.no_grad():
+        for p in _dolly(8):
+            out = pke.model(input_ids=_ids(p), use_cache=True)
+            tables.append(pke.scatter_prompt(pool, out.past_key_values))
+            last.append(out.logits[0, -1].argmax().item())
+        for t in tables:
+            assert t.append_token()
+        graphs(last, tables).sum().item()
+        retired = torch.tensor([b for t in tables[6:] for b in t.block_ids], device="cuda")
+        before = [(k[retired].clone(), v[retired].clone()) for k, v in zip(pool.k_pool, pool.v_pool)]
+        for t in tables[:6]:
+            assert t.append_token()
+        graphs(last[:6], tables[:6]).sum().item()
+    for (k0, v0), k, v in zip(before, pool.k_pool, pool.v_pool):
+        assert torch.equal(k[retired], k0) and torch.equal(v[retired], v0)
 
 
 # bench/results/bench_tests_20261218T054115Z.json measured 0.0 (bit-identical) for 6 rows padded

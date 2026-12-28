@@ -146,22 +146,37 @@ class DecodeGraphs:
             with torch.cuda.graph(graph, pool=pool):
                 out = _decode_forward(kv, tokens, seq_lens, bt, attn)
             self.graphs[R] = (graph, tokens, seq_lens, bt, out)
+        # pinned host copies of each bucket's inputs, which __call__ fills; copied from the static
+        # inputs so they start valid (padding rows on the scratch block), never uninitialized memory
+        self.host = {R: tuple(t.cpu().pin_memory() for t in self.graphs[R][1:4])
+                     for R in self.buckets}
 
     def fits(self, tables) -> bool:
         return len(tables) <= self.buckets[-1] and all(len(t.block_ids) <= self.max_blocks for t in tables)
 
     @torch.no_grad()
-    def __call__(self, last_tokens, tables):
+    def __call__(self, last_ids, tables):
+        """Replay the bucket's graph for these rows. last_ids: each row's last token as an int. The
+        inputs are filled in pinned host buffers through their NumPy views, one slice per row (a
+        Python list of max_blocks ints per row cost 1.7 ms a step at B=128,
+        bench_decode_host_20261228T181250Z.json), then copied over without blocking. The caller
+        must sync the stream before calling again, or this call's fill can overwrite buffers the
+        last call's copies have not read yet; the engine does, through the sampler's .tolist()."""
         R = len(tables)
         Rb = next(b for b in self.buckets if b >= R)
         graph, tokens, seq_lens, bt, out = self.graphs[Rb]
-        pad = Rb - R
-        tokens[:R].copy_(last_tokens)
-        tokens[R:].zero_()
-        seq_lens.copy_(torch.tensor([t.length for t in tables] + [1] * pad, dtype=torch.int32))
-        rows = [t.block_ids + [self.scratch] * (self.max_blocks - len(t.block_ids)) for t in tables]
-        rows += [[self.scratch] * self.max_blocks] * pad
-        bt.copy_(torch.tensor(rows, dtype=torch.int32))
+        th, sh, bh = self.host[Rb]
+        tn, sn, bn = th.numpy(), sh.numpy(), bh.numpy()
+        tn[:R, 0] = last_ids
+        tn[R:] = 0
+        sn[:R] = [t.length for t in tables]
+        sn[R:] = 1
+        bn.fill(self.scratch)
+        for i, t in enumerate(tables):
+            bn[i, :len(t.block_ids)] = t.block_ids
+        tokens.copy_(th, non_blocking=True)
+        seq_lens.copy_(sh, non_blocking=True)
+        bt.copy_(bh, non_blocking=True)
         graph.replay()
         # A view of the static output: the next replay overwrites it, so consume it first.
         return out[:R]
@@ -298,7 +313,7 @@ class Req:
     top_p: float = 1.0
     generator: torch.Generator = None
     logprobs: list = field(default_factory=list)    # fp32 logprob of each output token, see sample()
-    last_token: torch.Tensor = None
+    last_id: int = None           # the last token, the next decode step's input
     output_ids: list = field(default_factory=list)
     finished: bool = False
 
@@ -472,7 +487,7 @@ class PagedKernelEngine:
                 raise RuntimeError("KV pool short for a group after the admission check")
             for seq, table in zip([r, *r.siblings], [r.table, *children]):
                 tid = first_ids[j]
-                seq.table, seq.last_token, seq.prompt_ids = table, first[j:j + 1, None], r.prompt_ids
+                seq.table, seq.last_id, seq.prompt_ids = table, tid, r.prompt_ids
                 seq.output_ids.append(tid)
                 seq.logprobs.append(first_lps[j])
                 j += 1
@@ -492,19 +507,22 @@ class PagedKernelEngine:
             if not r.table.append_token():
                 raise RuntimeError("KV pool short for a row whose blocks admission reserved")
         live = self.running
-
-        last = torch.cat([r.last_token for r in live], dim=0)
         tables = [r.table for r in live]
+        last_ids = [r.last_id for r in live]
         if self.graphs is not None and self.graphs.fits(tables):
-            logits = self.graphs(last, tables)
+            logits = self.graphs(last_ids, tables)
         else:
+            last = torch.tensor(last_ids, dtype=torch.long, device=DEVICE)[:, None]
             logits = decode_logits(self.kv, last, tables, self.attn)
         # logits may be the graph's static output: sample() consumes it before the next replay
         nxt, lp = sample(logits, live)
-        for i, (r, tid, lpi) in enumerate(zip(live, nxt.tolist(), lp.tolist())):
+        # one sync for both: float64 holds every token id and every fp32 logprob exactly
+        ids, lps = torch.stack((nxt.double(), lp.double())).tolist()
+        for r, tid, lpi in zip(live, ids, lps):
+            tid = int(tid)
             r.output_ids.append(tid)
             r.logprobs.append(lpi)
-            r.last_token = nxt[i:i + 1, None]
+            r.last_id = tid
             if tid in EOS_IDS or len(r.output_ids) >= r.max_new_tokens:
                 r.finished = True
 

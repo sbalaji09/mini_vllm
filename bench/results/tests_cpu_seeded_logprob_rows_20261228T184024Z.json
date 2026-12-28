@@ -1,0 +1,33 @@
+{
+ "name": "tests_cpu_seeded_logprob_rows",
+ "written_utc": "20261228T184024Z",
+ "git": {
+  "sha": "dec5421f5f8cf3e1b9f9913965949b1359b253dc",
+  "dirty": true,
+  "dirty_files": [
+   "M paged_kernel_engine.py"
+  ]
+ },
+ "env": {
+  "python": "3.13.7",
+  "platform": "macOS-26.2-arm64-arm-64bit-Mach-O",
+  "torch": "2.12.0",
+  "cuda": null,
+  "gpu": null,
+  "cpu": "arm",
+  "cpu_count": 10,
+  "triton": null,
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6",
+  "vllm": null
+ },
+ "exit_status": 1,
+ "outcomes": {
+  "tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute": {
+   "outcome": "failed",
+   "duration_s": 6.594
+  }
+ },
+ "measurements": {}
+}

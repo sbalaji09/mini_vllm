@@ -1,0 +1,62 @@
+{
+ "name": "bench_host_seeded_bugs",
+ "written_utc": "20261228T182210Z",
+ "git": {
+  "sha": "4c2f79f41208af915b961c85a8715e89e46d835d",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "runs": {
+  "none (clean)": {
+   "pytest_exit": 0,
+   "summary": "3 passed, 18 deselected in 50.00s",
+   "failed": []
+  },
+  "block table one block short": {
+   "pytest_exit": 1,
+   "summary": "3 failed, 18 deselected in 27.40s",
+   "failed": [
+    [
+     "test_call_lean_matches_call[8]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_call_lean_matches_call[6]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_lean_host_engine_matches_default",
+     "AssertionError: assert [([6464, 7272...7, ...]), ...] == [([6464, 9469...9, ...]), ...]"
+    ]
+   ]
+  },
+  "last-token ids reversed": {
+   "pytest_exit": 1,
+   "summary": "3 failed, 18 deselected in 28.03s",
+   "failed": [
+    [
+     "test_call_lean_matches_call[8]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_call_lean_matches_call[6]",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_lean_host_engine_matches_default",
+     "AssertionError: assert [([6464, 2825...2, ...]), ...] == [([6464, 9469...9, ...]), ...]"
+    ]
+   ]
+  },
+  "logprobs assigned to the wrong rows after the single sync": {
+   "pytest_exit": 1,
+   "summary": "1 failed, 2 passed, 18 deselected in 28.68s",
+   "failed": [
+    [
+     "test_lean_host_engine_matches_default",
+     "AssertionError: assert [([6464, 9469...1, ...]), ...] == [([6464, 9469...9, ...]), ...]"
+    ]
+   ]
+  }
+ }
+}

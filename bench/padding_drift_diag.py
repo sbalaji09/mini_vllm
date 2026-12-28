@@ -63,7 +63,7 @@ def steps_diag(kernel="k5"):
                 return f
             sl6 = torch.tensor([t.length for t in tables[0]], dtype=torch.int32, device="cuda")
             e = pke._decode_forward(pools[0], last, sl6, pke._block_tables_tensor(tables[0]), spy("six")).float()
-            g = graphs(last, tables[1]).float()
+            g = graphs(last[:, 0].tolist(), tables[1]).float()
             rows = [t.block_ids + [graphs.scratch] * (graphs.max_blocks - len(t.block_ids)) for t in tables[2]] + [[graphs.scratch] * graphs.max_blocks] * 2
             bt8 = torch.tensor(rows, dtype=torch.int32, device="cuda")
             sl8 = torch.tensor([t.length for t in tables[2]] + [1, 1], dtype=torch.int32, device="cuda")

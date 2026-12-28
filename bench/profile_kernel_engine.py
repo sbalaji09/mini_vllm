@@ -361,15 +361,14 @@ def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, s
             def replay(_):
                 for r in eng.running:
                     r.table.append_token()
-                last = torch.cat([r.last_token for r in eng.running], dim=0)
-                return eng.graphs(last, [r.table for r in eng.running])
+                return eng.graphs([r.last_id for r in eng.running], [r.table for r in eng.running])
             replay_only = _timed(replay, 20)
             graphed = kernel_breakdown(_trace_events(lambda: eng._decode_step(), steps), steps)
 
             def eager():
                 for r in eng.running:
                     r.table.append_token()
-                last = torch.cat([r.last_token for r in eng.running], dim=0)
+                last = torch.tensor([r.last_id for r in eng.running], device="cuda")[:, None]
                 logits = pke.decode_logits(eng.kv, last, [r.table for r in eng.running], eng.attn)
                 pke.sample(logits, eng.running)
             eager_bd = kernel_breakdown(_trace_events(eager, steps), steps)
@@ -460,7 +459,7 @@ def default_profile(batch_sizes=(32, 128), workload="dolly15k", n=1000, cap=128,
         def eager():
             for r in eng.running:
                 r.table.append_token()
-            last = torch.cat([r.last_token for r in eng.running], dim=0)
+            last = torch.tensor([r.last_id for r in eng.running], device="cuda")[:, None]
             pke.sample(pke.decode_logits(eng.kv, last, [r.table for r in eng.running], eng.attn), eng.running)
         with torch.no_grad():
             labelled = _labelled_kernels(_trace_events(eager, steps))
@@ -494,3 +493,83 @@ def default_profile(batch_sizes=(32, 128), workload="dolly15k", n=1000, cap=128,
     return {"config": {"variant": variant, "batch_sizes": list(batch_sizes), "workload": workload, "n": n,
                        "cap": cap, "warm_steps": warm_steps, "profiled_steps": steps, "l4_peak_gb_s": 300},
             "default_profile": out}
+
+
+# ---- the graphed decode step's host side, piece by piece ----
+
+def decode_host_breakdown(batch_sizes=(32, 128), workload="dolly15k", warm_steps=40, steps=30):
+    """Wall time of each piece of the default engine's graphed decode step, run in order exactly as
+    _decode_step and DecodeGraphs.__call__ run them. Host pieces before the replay can't overlap GPU
+    work (the previous step ended in a sync), and the replay is timed to its sync, so the pieces add
+    up to the step. Rows never finish (EOS disabled), so every step sees the same batch.
+    (bench_decode_host_20261228T181250Z.json timed the step before its host side was rewritten, when
+    the graph inputs were built from Python lists.)"""
+    import ab_benchmark as ab
+    import paged_kernel_engine as pke
+    variant = "paged_kernel_graphs_packed_gqa_rule"
+    eos, pke.EOS_IDS = pke.EOS_IDS, frozenset()
+    out = {}
+    names = ("append_token loop", "last ids + tables lists", "graph inputs (pinned NumPy fill + copies)",
+             "graph replay to sync", "sample + one .tolist() sync", "per-row bookkeeping loop", "_retire")
+    for B in batch_sizes:
+        eng = ab.make_engine(variant, B, B * 60)
+        for p in ab.load_prompts(workload, B):
+            eng.submit(p, max_new_tokens=512)
+        eng._admit()
+        assert len(eng.running) == B
+        for _ in range(warm_steps):
+            eng._decode_step()
+        g = eng.graphs
+        pieces = defaultdict(list)
+        with torch.no_grad():
+            for _ in range(steps):
+                torch.cuda.synchronize()
+                t = [time.perf_counter()]
+                for r in eng.running:
+                    r.table.append_token()
+                t.append(time.perf_counter())
+                tables = [r.table for r in eng.running]
+                last_ids = [r.last_id for r in eng.running]
+                t.append(time.perf_counter())
+                R = len(tables)
+                Rb = next(b for b in g.buckets if b >= R)
+                graph, tokens, seq_lens, bt, gout = g.graphs[Rb]
+                th, sh, bh = g.host[Rb]
+                tn, sn, bn = th.numpy(), sh.numpy(), bh.numpy()
+                tn[:R, 0] = last_ids
+                tn[R:] = 0
+                sn[:R] = [x.length for x in tables]
+                sn[R:] = 1
+                bn.fill(g.scratch)
+                for i, x in enumerate(tables):
+                    bn[i, :len(x.block_ids)] = x.block_ids
+                tokens.copy_(th, non_blocking=True)
+                seq_lens.copy_(sh, non_blocking=True)
+                bt.copy_(bh, non_blocking=True)
+                t.append(time.perf_counter())
+                graph.replay()
+                torch.cuda.synchronize()
+                t.append(time.perf_counter())
+                nxt, lp = pke.sample(gout[:R], eng.running)
+                ids, lps = torch.stack((nxt.double(), lp.double())).tolist()
+                t.append(time.perf_counter())
+                for r, tid, lpi in zip(eng.running, ids, lps):
+                    tid = int(tid)
+                    r.output_ids.append(tid)
+                    r.logprobs.append(lpi)
+                    r.last_id = tid
+                t.append(time.perf_counter())
+                eng._retire()
+                t.append(time.perf_counter())
+                for n, a, b in zip(names, t, t[1:]):
+                    pieces[n].append((b - a) * 1e3)
+                pieces["whole step"].append((t[-1] - t[0]) * 1e3)
+        step = _timed(lambda _: eng._decode_step(), 20)
+        out[f"B{B}"] = {"rows": B, "mean_context_tokens": round(statistics.mean(r.table.length for r in eng.running), 1),
+                        "median_ms": {n: round(statistics.median(v), 3) for n, v in pieces.items()},
+                        "real_decode_step": step}
+        del eng
+        torch.cuda.empty_cache()
+    pke.EOS_IDS = eos
+    return {"config": {"variant": variant, "batch_sizes": list(batch_sizes), "warm_steps": warm_steps, "steps": steps},
+            "decode_host_breakdown": out}

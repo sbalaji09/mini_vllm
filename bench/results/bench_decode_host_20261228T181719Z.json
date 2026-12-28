@@ -1,0 +1,95 @@
+{
+ "name": "bench_decode_host",
+ "written_utc": "20261228T181719Z",
+ "git": {
+  "sha": "02f032dab8379c8231c287777ac155a96d8c1b11",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "decode_host",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6",
+  "vllm": null
+ },
+ "container_s": 29.652048349380493,
+ "decode_host": {
+  "config": {
+   "variant": "paged_kernel_graphs_packed_gqa_rule",
+   "batch_sizes": [
+    32,
+    128
+   ],
+   "warm_steps": 40,
+   "steps": 30
+  },
+  "decode_host_breakdown": {
+   "B32": {
+    "rows": 32,
+    "mean_context_tokens": 213.2,
+    "median_ms": {
+     "append_token loop": 0.016,
+     "cat last tokens + tables list": 0.083,
+     "tokens and seq_lens inputs": 0.132,
+     "block-table rows (Python lists -> tensor -> copy)": 0.461,
+     "graph replay to sync": 17.585,
+     "sample + .tolist() syncs": 0.376,
+     "per-row bookkeeping loop": 0.207,
+     "_retire": 0.016,
+     "whole step": 18.884,
+     "lean: graph inputs (pinned NumPy fill + copies)": 0.155
+    },
+    "real_decode_step": {
+     "median_ms": 18.958,
+     "min_ms": 18.783,
+     "max_ms": 19.294,
+     "iters": 20
+    },
+    "real_decode_step_lean": {
+     "median_ms": 18.518,
+     "min_ms": 18.01,
+     "max_ms": 28.133,
+     "iters": 20
+    }
+   },
+   "B128": {
+    "rows": 128,
+    "mean_context_tokens": 226.9,
+    "median_ms": {
+     "append_token loop": 0.049,
+     "cat last tokens + tables list": 0.15,
+     "tokens and seq_lens inputs": 0.155,
+     "block-table rows (Python lists -> tensor -> copy)": 1.719,
+     "graph replay to sync": 22.038,
+     "sample + .tolist() syncs": 0.49,
+     "per-row bookkeeping loop": 0.719,
+     "_retire": 0.031,
+     "whole step": 25.37,
+     "lean: graph inputs (pinned NumPy fill + copies)": 0.279
+    },
+    "real_decode_step": {
+     "median_ms": 26.071,
+     "min_ms": 25.241,
+     "max_ms": 26.445,
+     "iters": 20
+    },
+    "real_decode_step_lean": {
+     "median_ms": 23.956,
+     "min_ms": 23.661,
+     "max_ms": 24.404,
+     "iters": 20
+    }
+   }
+  }
+ },
+ "local_wall_s": 35.48047208786011
+}
