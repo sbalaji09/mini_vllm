@@ -83,3 +83,53 @@ requests decoding through them are the slow tail. Budget 256 fills 325 of 763 st
   them.
 - Output lengths are held fixed. A different batch composition changes bf16 results and so, for a
   few requests, their length.
+
+## Result (2026-12-28, after the run): go, at budget 256
+
+Two runs, each from a clean tree, 0.9 GPU-min each
+([run 1](results/bench_mixed_step_20261228T220704Z.json),
+[run 2](results/bench_mixed_step_20261228T220926Z.json), [smoke](results/bench_smoke_mixed_step_20261228T220539Z.json)).
+Each point is the median of 30 replays, and the two runs agree within 0-4% per point.
+The validity check passes: at C=0 the mixed forward runs 17.79 / 22.95 ms (run 1) against the
+engine's own decode replay of 17.99 / 22.61 ms, within 1.5%.
+
+**Measured extra cost of C prompt tokens on a decode step** (run 1, dense SDPA bound, ms and µs
+per token):
+
+| C | 32 | 64 | 128 | 256 | 384 | 512 |
+|---|---|---|---|---|---|---|
+| B=32 | +1.8 (57) | +2.5 (39) | +4.9 (38) | +13.3 (52) | +21.9 (57) | +30.9 (60) |
+| B=128 | +1.8 (56) | +2.1 (33) | +5.3 (42) | +13.1 (51) | +21.9 (57) | +35.2 (69) |
+
+The first ~64 tokens are cheap, where the step is still limited by weight reads. Past ~128 the
+GEMMs turn compute-bound at about 60 TFLOP/s per added token. The chunk's attention, skipped
+against dense SDPA, is 0.0-1.5 ms of it.
+
+**Replay on the measured curve** (`python bench/min_admit_sim.py --chunked <run>`; run 1 / run 2,
+each figure constant / row-scaled step):
+
+| | predicted (prior, central) | replayed, run 1 | replayed, run 2 |
+|---|---|---|---|
+| tok/s, B=128, budget 256 | +9.7% / +12.1% | **+12.5% / +15.1%** | +12.7% / +15.3% |
+| tok/s, B=128, budget 512 | +12.1% / +13.4% | +10.2% / +11.3% | +8.9% / +9.9% |
+| tok/s, B=32, budget 256 | +12.9% / +12.6% | +14.4% / +14.1% | +14.9% / +14.6% |
+| P99 TPOT, B=128, budget 256 (41.6 ms simulated today) | 37.2 / 36.0 ms | 36.2 / 35.0 ms (−13%) | 36.0 / 34.8 ms |
+| P99 TPOT, B=128, budget 512 | 51.3 / 46.1 ms | 58.3 / 52.8 ms (+40%) | 60.9 / 55.3 ms |
+
+Every replayed figure falls inside the prior's range. The tok/s rule holds: ≥ 5% at B=128 under
+the dense bound, at both step-cost ends, for both budgets. The TPOT rule does not hold anywhere. Budget
+256 cuts P99 TPOT by 13%, and budget 512 raises it.
+
+**Sensitivities, run 1 (computed from the committed files, not separately committed):**
+- *Graph-bucket padding.* If every step pays for the next measured C bucket instead of
+  interpolating, B=128 drops to +10.3% (budget 256) and +5.2% (budget 512), and B=32 to +12.1%.
+- *Long prompts.* 46% of prompt tokens are in prompts longer than 256 tokens (max 987), whose
+  later chunks attend to more than the C² bound covers. Chunking leaves a prompt's total causal
+  attention at ΣL²/2 entries, 16.0 M over the 1000 prompts. At SDPA's measured 3.5-14.6 ns per
+  entry that is 0.06-0.23 s per run, against the 0.19-0.47 s the replay charged. A K6 at 2-3x
+  SDPA's per-entry cost would still be ≤ 0.7 s, about 3% of the run.
+
+**Decision: go, with budget 256.** Budget 512 is dominated: less tok/s once padded, and worse P99
+TPOT. The gain is a replay, not an end-to-end run. It assumes the mixed step is CUDA-graphed per C
+bucket and that host work per step stays at today's. The engine benchmark in step 3 is what tests
+it.
