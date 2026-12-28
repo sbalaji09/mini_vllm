@@ -1,0 +1,63 @@
+{
+ "name": "bench_host_seeded_bugs",
+ "written_utc": "20261228T184224Z",
+ "git": {
+  "sha": "c697d8d011fcc08bee4219ac24fee4a648988f0f",
+  "dirty": true,
+  "dirty_files": [
+   "M CLAUDE.md",
+   " M README.md"
+  ]
+ },
+ "runs": {
+  "none (clean)": {
+   "pytest_exit": 0,
+   "summary": "4 passed, 14 deselected in 40.48s",
+   "failed": []
+  },
+  "block table one block short": {
+   "pytest_exit": 1,
+   "summary": "4 failed, 14 deselected in 20.73s",
+   "failed": [
+    [
+     "test_cuda_graph_logits_vs_eager[8-k3]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[8-k5]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[6-k3]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[6-k5]",
+     "assert 0 == 16"
+    ]
+   ]
+  },
+  "last-token ids reversed": {
+   "pytest_exit": 1,
+   "summary": "4 failed, 14 deselected in 20.01s",
+   "failed": [
+    [
+     "test_cuda_graph_logits_vs_eager[8-k3]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[8-k5]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[6-k3]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[6-k5]",
+     "assert 0 == 16"
+    ]
+   ]
+  }
+ }
+}

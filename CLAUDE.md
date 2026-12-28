@@ -154,6 +154,11 @@ Flat modules at the repo root (no package, no HTTP API yet):
   out: the elementwise kernels it would fuse are 8-11% of the graphed step.
   Batch row count changes bf16 results (an RMSNorm differs for 6 vs 8 rows, presumably its mean), so a
   padded CUDA-graph bucket can differ from eager by a logit ulp; that is not the attention kernel.
+- The graphed decode step's host side fills the graph's inputs through pinned NumPy buffers
+  (DecodeGraphs.__call__ takes each row's last token as an int), with one sampler sync: +2.51%
+  (B=32) / +5.34% (B=128) tok/s over rebuilding them as Python lists, identical outputs
+  (bench_host_ab_20261228T183259Z.json). About 1.9 ms of host work per B=128 step remains (sample,
+  bookkeeping loop, append_token; bench_decode_host_20261228T181719Z.json: 23.96 ms lean step, 22.04 ms replay).
 - Batch size: the default engine runs 3,012 tok/s at B=128 and 1,302 at B=32
   (bench_vllm_20261227T062955Z.json); scheduler.py gets slower as B grows. At B=128 prefill is 35%
   of the run.
