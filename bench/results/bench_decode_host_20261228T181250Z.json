@@ -1,0 +1,81 @@
+{
+ "name": "bench_decode_host",
+ "written_utc": "20261228T181250Z",
+ "git": {
+  "sha": "63517820cfd66489ff0f2add0c5764437dc6844b",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "decode_host",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6",
+  "vllm": null
+ },
+ "container_s": 27.281039237976074,
+ "decode_host": {
+  "config": {
+   "variant": "paged_kernel_graphs_packed_gqa_rule",
+   "batch_sizes": [
+    32,
+    128
+   ],
+   "warm_steps": 40,
+   "steps": 30
+  },
+  "decode_host_breakdown": {
+   "B32": {
+    "rows": 32,
+    "mean_context_tokens": 193.2,
+    "median_ms": {
+     "append_token loop": 0.011,
+     "cat last tokens + tables list": 0.049,
+     "tokens and seq_lens inputs": 0.094,
+     "block-table rows (Python lists -> tensor -> copy)": 0.437,
+     "graph replay to sync": 17.454,
+     "sample + .tolist() syncs": 0.215,
+     "per-row bookkeeping loop": 0.172,
+     "_retire": 0.011,
+     "whole step": 18.431
+    },
+    "real_decode_step": {
+     "median_ms": 18.309,
+     "min_ms": 18.255,
+     "max_ms": 19.165,
+     "iters": 20
+    }
+   },
+   "B128": {
+    "rows": 128,
+    "mean_context_tokens": 206.9,
+    "median_ms": {
+     "append_token loop": 0.071,
+     "cat last tokens + tables list": 0.14,
+     "tokens and seq_lens inputs": 0.166,
+     "block-table rows (Python lists -> tensor -> copy)": 1.748,
+     "graph replay to sync": 21.702,
+     "sample + .tolist() syncs": 0.547,
+     "per-row bookkeeping loop": 0.772,
+     "_retire": 0.032,
+     "whole step": 25.201
+    },
+    "real_decode_step": {
+     "median_ms": 25.579,
+     "min_ms": 25.07,
+     "max_ms": 25.803,
+     "iters": 20
+    }
+   }
+  }
+ },
+ "local_wall_s": 32.96608066558838
+}
