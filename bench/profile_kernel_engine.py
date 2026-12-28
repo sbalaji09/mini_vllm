@@ -494,3 +494,76 @@ def default_profile(batch_sizes=(32, 128), workload="dolly15k", n=1000, cap=128,
     return {"config": {"variant": variant, "batch_sizes": list(batch_sizes), "workload": workload, "n": n,
                        "cap": cap, "warm_steps": warm_steps, "profiled_steps": steps, "l4_peak_gb_s": 300},
             "default_profile": out}
+
+
+# ---- the graphed decode step's host side, piece by piece ----
+
+def decode_host_breakdown(batch_sizes=(32, 128), workload="dolly15k", warm_steps=40, steps=30):
+    """Wall time of each piece of the default engine's graphed decode step, run in order exactly as
+    _decode_step and DecodeGraphs.__call__ run them. Host pieces before the replay can't overlap GPU
+    work (the previous step ended in a sync), and the replay is timed to its sync, so the pieces add
+    up to the step. Rows never finish (EOS disabled), so every step sees the same batch."""
+    import ab_benchmark as ab
+    import paged_kernel_engine as pke
+    variant = "paged_kernel_graphs_packed_gqa_rule"
+    eos, pke.EOS_IDS = pke.EOS_IDS, frozenset()
+    out = {}
+    for B in batch_sizes:
+        eng = ab.make_engine(variant, B, B * 60)
+        for p in ab.load_prompts(workload, B):
+            eng.submit(p, max_new_tokens=512)
+        eng._admit()
+        assert len(eng.running) == B
+        for _ in range(warm_steps):
+            eng._decode_step()
+        g = eng.graphs
+        pieces = defaultdict(list)
+        with torch.no_grad():
+            for _ in range(steps):
+                torch.cuda.synchronize()
+                t = [time.perf_counter()]
+                for r in eng.running:
+                    r.table.append_token()
+                t.append(time.perf_counter())
+                last = torch.cat([r.last_token for r in eng.running], dim=0)
+                tables = [r.table for r in eng.running]
+                t.append(time.perf_counter())
+                R = len(tables)
+                Rb = next(b for b in g.buckets if b >= R)
+                graph, tokens, seq_lens, bt, gout = g.graphs[Rb]
+                tokens[:R].copy_(last)
+                tokens[R:].zero_()
+                seq_lens.copy_(torch.tensor([x.length for x in tables] + [1] * (Rb - R), dtype=torch.int32))
+                t.append(time.perf_counter())
+                rows = [x.block_ids + [g.scratch] * (g.max_blocks - len(x.block_ids)) for x in tables]
+                rows += [[g.scratch] * g.max_blocks] * (Rb - R)
+                bt.copy_(torch.tensor(rows, dtype=torch.int32))
+                t.append(time.perf_counter())
+                graph.replay()
+                torch.cuda.synchronize()
+                t.append(time.perf_counter())
+                nxt, lp = pke.sample(gout[:R], eng.running)
+                ids, lps = nxt.tolist(), lp.tolist()
+                t.append(time.perf_counter())
+                for i, (r, tid, lpi) in enumerate(zip(eng.running, ids, lps)):
+                    r.output_ids.append(tid)
+                    r.logprobs.append(lpi)
+                    r.last_token = nxt[i:i + 1, None]
+                t.append(time.perf_counter())
+                eng._retire()
+                t.append(time.perf_counter())
+                names = ("append_token loop", "cat last tokens + tables list", "tokens and seq_lens inputs",
+                         "block-table rows (Python lists -> tensor -> copy)", "graph replay to sync",
+                         "sample + .tolist() syncs", "per-row bookkeeping loop", "_retire")
+                for n, a, b in zip(names, t, t[1:]):
+                    pieces[n].append((b - a) * 1e3)
+                pieces["whole step"].append((t[-1] - t[0]) * 1e3)
+        step = _timed(lambda _: eng._decode_step(), 20)
+        out[f"B{B}"] = {"rows": B, "mean_context_tokens": round(statistics.mean(r.table.length for r in eng.running), 1),
+                        "median_ms": {n: round(statistics.median(v), 3) for n, v in pieces.items()},
+                        "real_decode_step": step}
+        del eng
+        torch.cuda.empty_cache()
+    pke.EOS_IDS = eos
+    return {"config": {"variant": variant, "batch_sizes": list(batch_sizes), "warm_steps": warm_steps, "steps": steps},
+            "decode_host_breakdown": out}

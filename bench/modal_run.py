@@ -8,6 +8,7 @@ Run the benchmark on a Modal L4 and write bench/results/<job>_<timestamp>.json l
     modal run bench/modal_run.py --job profile   # torch.profiler breakdown of paged_kernel
     modal run bench/modal_run.py --job profile_graph   # GPU time by kernel category, graphed decode step, B=128 and 32
     modal run bench/modal_run.py --job profile_default   # default engine: closed-loop split, decode step's GEMMs one by one
+    modal run bench/modal_run.py --job decode_host   # the graphed decode step's host side, piece by piece
     modal run bench/modal_run.py --job tests     # pytest -m gpu (kernels, kernel engine)
     modal run bench/modal_run.py --job microbench  # Triton kernel vs gather+attend vs SDPA
     modal run bench/modal_run.py --job sampler_microbench  # greedy sampler: K4 kernel vs the torch path
@@ -155,6 +156,9 @@ def run_job(job: str, specs: list):
     if job == "profile":
         import profile_kernel_engine
         payload = {"profile": profile_kernel_engine.run()}
+    elif job == "decode_host":
+        import profile_kernel_engine
+        payload = {"decode_host": profile_kernel_engine.decode_host_breakdown()}
     elif job == "profile_default":
         import profile_kernel_engine
         payload = {"profile_default": profile_kernel_engine.default_profile()}
@@ -217,7 +221,7 @@ def merge_vllm(out, v):
 def main(job: str = "smoke"):
     from results_io import git_info, write_result
     git = git_info()
-    if job not in JOBS and job not in ("profile", "profile_default", "profile_graph", "microbench", "tests", "sampler_microbench",
+    if job not in JOBS and job not in ("profile", "profile_default", "decode_host", "profile_graph", "microbench", "tests", "sampler_microbench",
                                        "smoke_sampler_microbench"):
         raise SystemExit(f"unknown job {job!r}")
     if not job.startswith("smoke") and git["dirty"]:
