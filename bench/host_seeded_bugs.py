@@ -24,9 +24,10 @@ MUTATIONS = {
     "last-token ids reversed": (
         "        tn[:R, 0] = last_ids",
         "        tn[:R, 0] = last_ids[::-1]"),
-    "ids and logprobs swapped after the single sync": (
-        "        ids, lps = torch.stack((nxt.double(), lp.double())).tolist()",
-        "        lps, ids = torch.stack((nxt.double(), lp.double())).tolist()"),
+    # tokens right, each row recording another row's logprob: only the logprob comparison sees it
+    "logprobs assigned to the wrong rows after the single sync": (
+        "        for r, tid, lpi in zip(live, ids, lps):",
+        "        for r, tid, lpi in zip(live, ids, lps[::-1]):"),
 }
 TARGET = "paged_kernel_engine.py"
 TESTS = ["tests/test_kernel_engine.py", "-k", "call_lean or lean_host"]
