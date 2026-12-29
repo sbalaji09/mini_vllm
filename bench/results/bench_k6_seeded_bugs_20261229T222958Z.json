@@ -1,0 +1,86 @@
+{
+ "name": "bench_k6_seeded_bugs",
+ "written_utc": "20261229T222958Z",
+ "git": {
+  "sha": "c9f673b889817727b70db4bcccdd0a57c1f9fad4",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "runs": {
+  "none (clean)": {
+   "pytest_exit": 0,
+   "summary": "3 passed, 17 deselected in 10.54s",
+   "failed": []
+  },
+  "causal mask off by one: a token can't see itself": {
+   "pytest_exit": 1,
+   "summary": "3 failed, 17 deselected in 7.51s",
+   "failed": [
+    [
+     "test_k6_prefill_fp32",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k6_prefill_bf16_vs_fp32_reference",
+     "AssertionError: assert tensor(False, device='cuda:0')"
+    ],
+    [
+     "test_k6_padding_tokens_and_segments",
+     "AssertionError: assert False"
+    ]
+   ]
+  },
+  "causal mask off by one: a token sees the next": {
+   "pytest_exit": 1,
+   "summary": "2 failed, 1 passed, 17 deselected in 7.22s",
+   "failed": [
+    [
+     "test_k6_prefill_fp32",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k6_prefill_bf16_vs_fp32_reference",
+     "AssertionError: max_abs"
+    ]
+   ]
+  },
+  "every segment starts at position 0": {
+   "pytest_exit": 1,
+   "summary": "2 failed, 1 passed, 17 deselected in 7.01s",
+   "failed": [
+    [
+     "test_k6_prefill_fp32",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k6_prefill_bf16_vs_fp32_reference",
+     "AssertionError: max_abs"
+    ]
+   ]
+  },
+  "reads KV head 0 for every group": {
+   "pytest_exit": 1,
+   "summary": "2 failed, 1 passed, 17 deselected in 7.10s",
+   "failed": [
+    [
+     "test_k6_prefill_fp32",
+     "AssertionError: assert False"
+    ],
+    [
+     "test_k6_prefill_bf16_vs_fp32_reference",
+     "AssertionError: max_abs"
+    ]
+   ]
+  },
+  "drops the softmax rescale of acc": {
+   "pytest_exit": 1,
+   "summary": "1 failed, 2 passed, 17 deselected in 7.16s",
+   "failed": [
+    [
+     "test_k6_prefill_bf16_vs_fp32_reference",
+     "AssertionError: max_abs"
+    ]
+   ]
+  }
+ }
+}

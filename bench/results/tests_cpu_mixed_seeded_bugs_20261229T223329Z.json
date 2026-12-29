@@ -1,0 +1,77 @@
+{
+ "name": "tests_cpu_mixed_seeded_bugs",
+ "written_utc": "20261229T223329Z",
+ "git": {
+  "sha": "c9f673b889817727b70db4bcccdd0a57c1f9fad4",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "test": "tests/test_cpu_equivalence.py::test_mixed_steps_match_separate_prefill",
+ "runs": {
+  "none (clean)": {
+   "pytest_exit": 0,
+   "summary": "1 passed in 24.59s",
+   "failed": []
+  },
+  "chunk after the first at position 0 (RoPE)": {
+   "pytest_exit": 1,
+   "summary": "1 failed in 20.81s",
+   "failed": [
+    [
+     "test_mixed_steps_match_separate_prefill",
+     "assert [[9707, 0, 25...15, ...], ...] == [[9707, 0, 25...75, ...], ...]"
+    ]
+   ]
+  },
+  "chunk after the first attends as if it started at 0": {
+   "pytest_exit": 1,
+   "summary": "1 failed in 21.86s",
+   "failed": [
+    [
+     "test_mixed_steps_match_separate_prefill",
+     "assert [[9707, 0, 25...20, ...], ...] == [[9707, 0, 25...75, ...], ...]"
+    ]
+   ]
+  },
+  "chunk attends to its prompt before its K/V is written": {
+   "pytest_exit": 1,
+   "summary": "1 failed in 28.18s",
+   "failed": [
+    [
+     "test_mixed_steps_match_separate_prefill",
+     "assert [[26456, 25, ...98, ...], ...] == [[9707, 0, 25...75, ...], ...]"
+    ]
+   ]
+  },
+  "a non-final chunk emits a first token": {
+   "pytest_exit": 1,
+   "summary": "1 failed in 21.70s",
+   "failed": [
+    [
+     "test_mixed_steps_match_separate_prefill",
+     "AssertionError: [(0, 40, 2, 2), (2, 40, 2, 2), (3, 40, 1, 1), (2, 40, 1, 1), (3, 40, 1, 1), (2, 34, 1, 1), ...]"
+    ]
+   ]
+  },
+  "chunk attends to the step's first prompt's blocks": {
+   "pytest_exit": 1,
+   "summary": "1 failed in 22.82s",
+   "failed": [
+    [
+     "test_mixed_steps_match_separate_prefill",
+     "assert [[9707, 0, 25...75, ...], ...] == [[9707, 0, 25...75, ...], ...]"
+    ]
+   ]
+  },
+  "logits read one token early": {
+   "pytest_exit": 1,
+   "summary": "1 failed in 23.20s",
+   "failed": [
+    [
+     "test_mixed_steps_match_separate_prefill",
+     "assert [[21927, 0, 2...75, ...], ...] == [[9707, 0, 25...75, ...], ...]"
+    ]
+   ]
+  }
+ }
+}
