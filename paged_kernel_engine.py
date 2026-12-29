@@ -51,6 +51,26 @@ def _paged_decode_torch(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, s
     return out
 
 
+def _paged_prefill_torch(q, k_pool, v_pool, block_tables, q_start, q_len, q_off, n_kv_heads, scale):
+    """Same contract as paged_attention.paged_prefill_gqa (K6), in plain torch, for CPU runs: each
+    segment's queries attend causally to its sequence's K/V in the pool up to their own position."""
+    T, n_q, d = q.shape
+    out = torch.zeros_like(q)
+    for s in range(block_tables.shape[0]):
+        start, n, o0 = int(q_start[s]), int(q_len[s]), int(q_off[s])
+        if not n:
+            continue
+        L = start + n
+        ids = block_tables[s, :-(-L // BLOCK_SIZE)].long()
+        k = k_pool[ids].permute(1, 0, 2, 3).reshape(n_kv_heads, -1, d)[:, :L].repeat_interleave(n_q // n_kv_heads, 0)
+        v = v_pool[ids].permute(1, 0, 2, 3).reshape(n_kv_heads, -1, d)[:, :L].repeat_interleave(n_q // n_kv_heads, 0)
+        scores = torch.einsum("thd,hld->htl", q[o0:o0 + n].float(), k.float()) * scale
+        causal = torch.arange(L)[None, :] <= (start + torch.arange(n))[:, None]       # [n, L]
+        p = torch.softmax(scores.masked_fill(~causal[None], float("-inf")), -1)
+        out[o0:o0 + n] = torch.einsum("htl,hld->thd", p, v.float()).to(q.dtype)
+    return out
+
+
 def _argmax_logprob_torch(logits):
     """Same contract as paged_attention.argmax_logprob, in plain torch, for CPU runs."""
     ids = logits.argmax(-1)
@@ -58,9 +78,10 @@ def _argmax_logprob_torch(logits):
 
 
 if DEVICE == "cuda":
-    from paged_attention import argmax_logprob, paged_decode_batched, paged_decode_gqa  # noqa: E402
+    from paged_attention import argmax_logprob, paged_decode_batched, paged_decode_gqa, paged_prefill_gqa  # noqa: E402
 else:
     paged_decode_batched = paged_decode_gqa = _paged_decode_torch
+    paged_prefill_gqa = _paged_prefill_torch
 
 
 def _block_tables_tensor(tables):
@@ -116,29 +137,27 @@ def _decode_forward(kv: PagedKVCache, last_tokens, seq_lens, bt, attn=None):
     return lm_head(h[:, -1, :])            # [R, vocab]
 
 
-MAX_RIDERS = 16   # whole prompts per mixed step; Dolly's shortest is 33 tokens, so 256 holds at most 7
+MAX_RIDERS = 16   # prompts (chunks) per mixed step
 
 
 @torch.no_grad()
-def _mixed_forward(kv: PagedKVCache, last_tokens, seq_lens, bt, c_ids, c_pos, c_seg, c_blk, c_off, c_last,
-                   attn=None):
-    """_decode_forward over R decode rows plus C tokens of whole prompts packed back to back, in
+def _mixed_forward(kv: PagedKVCache, last_tokens, seq_lens, bt, c_ids, c_pos, c_blk, c_off, c_last,
+                   s_bt, s_start, s_len, s_off, attn=None):
+    """_decode_forward over R decode rows plus C prompt tokens, chunks of prompts back to back, in
     one pass: every projection, norm and MLP runs on R + C tokens and every token's K/V is written
-    to the pool. The rows attend through `attn` over their paged K/V. The prompt tokens attend only
-    to earlier tokens of their own prompt (c_seg: the prompt each token belongs to), which is a
-    prompt's whole attention because no prompt is split, so plain SDPA under a block-diagonal
-    causal mask does it. c_pos restarts at 0 for each prompt; c_blk, c_off are each token's pool
-    slot; c_last [L] indexes each prompt's last token within the chunk. Device tensors in, no host
-    syncs: the body the mixed graphs capture. Returns logits [R + L, vocab]: the rows', then each
-    prompt's last token's."""
+    to the pool. The rows attend through `attn` over their paged K/V. Each chunk (a segment) is the
+    tokens at positions s_start .. s_start + s_len - 1 of its prompt, at s_off in the chunk; they
+    attend through K6 (paged_prefill_gqa) to the prompt's K/V in the pool up to their own position:
+    the earlier chunks', and this chunk's, which is written first. c_pos is each token's position
+    in its prompt; c_blk, c_off its pool slot; c_last [L] indexes each segment's last token. Device
+    tensors in, no host syncs: the body the mixed graphs capture. Returns logits [R + L, vocab]: the
+    rows', then each segment's last token's."""
     attn = attn or paged_decode_batched
     R, C = last_tokens.shape[0], c_ids.shape[0]
     blk, off = last_token_slots(bt, seq_lens)
     blk, off = torch.cat((blk, c_blk)), torch.cat((off, c_off))
     h = embed(torch.cat((last_tokens[:, 0], c_ids))[:, None])               # [R + C, 1, hidden]
     cos, sin = rotary(h, torch.cat((seq_lens.long() - 1, c_pos))[:, None])
-    idx = torch.arange(C, device=c_ids.device)
-    mask = ((c_seg[:, None] == c_seg[None, :]) & (idx[:, None] >= idx[None, :]))[None, None]
     shp = (R + C, 1, -1, HEAD_DIM)
     for i, layer in enumerate(layers):
         residual = h
@@ -151,32 +170,42 @@ def _mixed_forward(kv: PagedKVCache, last_tokens, seq_lens, bt, c_ids, c_pos, c_
         kv.v_pool[i][blk, :, off, :] = v[:, :, 0, :]
         o = (attn(q[:R, :, 0, :].contiguous(), kv.k_pool[i], kv.v_pool[i], bt, seq_lens, N_KV, SCALE) if R
              else q.new_empty(0, N_Q, HEAD_DIM))
-        # [1, H, C, D] for SDPA; KV heads expanded, as HF's SDPA path does under a mask
-        qc = q[R:, :, 0, :].transpose(0, 1)[None]
-        kc, vc = (t[R:, :, 0, :].transpose(0, 1).repeat_interleave(N_Q // N_KV, 0)[None] for t in (k, v))
-        oc = F.scaled_dot_product_attention(qc, kc, vc, attn_mask=mask, scale=SCALE)[0].transpose(0, 1)
+        oc = paged_prefill_gqa(q[R:, :, 0, :].contiguous(), kv.k_pool[i], kv.v_pool[i], s_bt, s_start, s_len, s_off,
+                               N_KV, SCALE)
         o = layer.self_attn.o_proj(torch.cat((o, oc)).reshape(R + C, 1, -1).to(h.dtype))
         h = residual + o
         h = h + layer.mlp(layer.post_attention_layernorm(h))
     return lm_head(final_norm(torch.cat((h[:R], h[R + c_last]))[:, -1, :]))
 
 
-def chunk_inputs(prompts, tables, pad_to=None, riders=None, scratch=0):
-    """Host lists (ids, positions, seg, blk, off, last) for _mixed_forward's prompt tokens: the
-    prompts (token-id lists) back to back, each into its table, whose blocks are reserved from
-    position 0. pad_to pads the tokens with ones that attend only to themselves (a seg of their
-    own) and write only (scratch, 0); riders pads last with 0 (logits discarded)."""
-    ids, pos, seg, blk, off, last = [], [], [], [], [], []
-    for j, (p, t) in enumerate(zip(prompts, tables)):
-        ids += p
-        pos += range(len(p))
-        seg += [j] * len(p)
-        blk += [t.block_ids[x // BLOCK_SIZE] for x in range(len(p))]
-        off += [x % BLOCK_SIZE for x in range(len(p))]
+CHUNK_DTYPES = (torch.long,) * 5 + (torch.int32,) * 4   # chunk_inputs' fields, as _mixed_forward takes them
+
+
+def chunk_inputs(chunks, pad_to=None, segments=None, scratch=0, width=None):
+    """Host lists for _mixed_forward's prompt tokens: (ids, pos, blk, off, last) per token and per
+    segment, then (s_bt, s_start, s_len, s_off) per segment. chunks: (request, start, n), tokens
+    start .. start + n - 1 of the request's prompt, written into its table (reserved for the whole
+    prompt). pad_to pads the tokens with ones outside every segment that write only (scratch, 0);
+    segments pads the segments with empty ones; width pads each segment's block table."""
+    ids, pos, blk, off, last, s_bt, s_start, s_len, s_off = [], [], [], [], [], [], [], [], []
+    for r, start, n in chunks:
+        b = r.table.block_ids
+        s_off.append(len(ids))
+        s_start.append(start)
+        s_len.append(n)
+        s_bt.append(b)
+        ids += r.prompt_ids[start:start + n]
+        pos += range(start, start + n)
+        blk += [b[x // BLOCK_SIZE] for x in range(start, start + n)]
+        off += [x % BLOCK_SIZE for x in range(start, start + n)]
         last.append(len(ids) - 1)
     n_pad = (pad_to or len(ids)) - len(ids)
-    return (ids + [0] * n_pad, pos + [0] * n_pad, seg + list(range(-1, -1 - n_pad, -1)),
-            blk + [scratch] * n_pad, off + [0] * n_pad, last + [0] * ((riders or len(last)) - len(last)))
+    S = segments or len(chunks)
+    W = width or max(map(len, s_bt))
+    e = S - len(chunks)
+    return (ids + [0] * n_pad, pos + [0] * n_pad, blk + [scratch] * n_pad, off + [0] * n_pad, last + [0] * e,
+            [b + [scratch] * (W - len(b)) for b in s_bt] + [[scratch] * W] * e,
+            s_start + [0] * e, s_len + [0] * e, s_off + [0] * e)
 
 
 class DecodeGraphs:
@@ -187,8 +216,8 @@ class DecodeGraphs:
     buffers that each step overwrites; a batch is padded up to the next bucket with rows that
     read and write only a reserved scratch block, so padding never touches real K/V.
     With chunk_buckets, also one graph of _mixed_forward per (batch bucket, chunk bucket): a
-    chunk is padded up to the next bucket with tokens that attend only to themselves and write
-    only the scratch block, and its last-token indices up to MAX_RIDERS.
+    step's prompt tokens are padded up to the next bucket with tokens outside every segment that
+    write only the scratch block, and its segments up to MAX_RIDERS with empty ones.
     """
 
     def __init__(self, kv: PagedKVCache, max_batch: int, max_seq_len: int, attn=None, chunk_buckets=()):
@@ -216,8 +245,9 @@ class DecodeGraphs:
         self.chunk_buckets = tuple(sorted(chunk_buckets))
         for R in reversed(self.buckets):
             for C in reversed(self.chunk_buckets):
-                bufs = (*self.graphs[R][1:4], *(torch.tensor(x, dtype=torch.long, device=DEVICE) for x in
-                        chunk_inputs([], [], pad_to=C, riders=MAX_RIDERS, scratch=self.scratch)))
+                empty = chunk_inputs([], C, MAX_RIDERS, self.scratch, self.max_blocks)
+                bufs = (*self.graphs[R][1:4], *(torch.tensor(x, dtype=dt, device=DEVICE)
+                                                for x, dt in zip(empty, CHUNK_DTYPES)))
                 # the decode inputs are shared with the R bucket's decode graph: a step replays one
                 # graph or the other, after filling them
                 side = torch.cuda.Stream()
@@ -237,13 +267,14 @@ class DecodeGraphs:
         self.host.update({(R, C): tuple(t.cpu().pin_memory() for t in self.graphs[R, C][1][3:])
                           for R in self.buckets for C in self.chunk_buckets})
 
-    def fits(self, tables, prompts=()) -> bool:
-        return (len(tables) <= self.buckets[-1] and all(len(t.block_ids) <= self.max_blocks for t in tables)
-                and (not prompts or (bool(self.chunk_buckets) and sum(map(len, prompts)) <= self.chunk_buckets[-1])))
+    def fits(self, tables, chunks=()) -> bool:
+        return (len(tables) <= self.buckets[-1]
+                and all(len(t.block_ids) <= self.max_blocks for t in [*tables, *(r.table for r, _, _ in chunks)])
+                and (not chunks or (bool(self.chunk_buckets) and sum(n for _, _, n in chunks) <= self.chunk_buckets[-1])))
 
-    def fill(self, last_ids, tables, prompts=(), p_tables=()):
+    def fill(self, last_ids, tables, chunks=()):
         """Fill the pinned host inputs of the graph this step replays and return its key: the batch
-        bucket, or (batch bucket, chunk bucket) with prompts riding along."""
+        bucket, or (batch bucket, chunk bucket) with prompt chunks riding along."""
         R = len(tables)
         Rb = next(b for b in self.buckets if b >= R)
         th, sh, bh = self.host[Rb]
@@ -255,31 +286,30 @@ class DecodeGraphs:
         bn.fill(self.scratch)
         for i, t in enumerate(tables):
             bn[i, :len(t.block_ids)] = t.block_ids
-        if not prompts:
+        if not chunks:
             return Rb
-        Cb = next(b for b in self.chunk_buckets if b >= sum(map(len, prompts)))
-        for h, x in zip(self.host[Rb, Cb], chunk_inputs(prompts, p_tables, Cb, MAX_RIDERS, self.scratch)):
+        Cb = next(b for b in self.chunk_buckets if b >= sum(n for _, _, n in chunks))
+        for h, x in zip(self.host[Rb, Cb], chunk_inputs(chunks, Cb, MAX_RIDERS, self.scratch, self.max_blocks)):
             h.numpy()[:] = x
         return Rb, Cb
 
     @torch.no_grad()
-    def __call__(self, last_ids, tables, prompts=(), p_tables=()):
+    def __call__(self, last_ids, tables, chunks=()):
         """Replay the bucket's graph for these rows. last_ids: each row's last token as an int. The
         inputs are filled in pinned host buffers through their NumPy views, one slice per row (a
         Python list of max_blocks ints per row cost 1.7 ms a step at B=128,
         bench_decode_host_20261228T181250Z.json), then copied over without blocking. The caller
         must sync the stream before calling again, or this call's fill can overwrite buffers the
         last call's copies have not read yet; the engine does, through the sampler's .tolist().
-        With prompts (whole prompts, each into its reserved table in p_tables) the step replays the
-        mixed graph and returns [R + len(prompts), vocab]: the rows' logits, then each prompt's
-        last token's."""
+        With chunks (see chunk_inputs) the step replays the mixed graph and returns
+        [R + len(chunks), vocab]: the rows' logits, then each chunk's last token's."""
         R = len(tables)
-        key = self.fill(last_ids, tables, prompts, p_tables)
-        Rb = key[0] if prompts else key
+        key = self.fill(last_ids, tables, chunks)
+        Rb = key[0] if chunks else key
         _, tokens, seq_lens, bt, out = self.graphs[Rb]
         for buf, h in zip((tokens, seq_lens, bt), self.host[Rb]):
             buf.copy_(h, non_blocking=True)
-        if not prompts:
+        if not chunks:
             self.graphs[Rb][0].replay()
             # A view of the static output: the next replay overwrites it, so consume it first.
             return out[:R]
@@ -287,7 +317,7 @@ class DecodeGraphs:
         for buf, h in zip(bufs[3:], self.host[key]):
             buf.copy_(h, non_blocking=True)
         graph.replay()
-        return torch.cat((out[:R], out[Rb:Rb + len(prompts)]))
+        return torch.cat((out[:R], out[Rb:Rb + len(chunks)]))
 
 
 # ---- glue: scatter a prompt's K/V (all layers) into the pool, building its table ----
@@ -422,6 +452,7 @@ class Req:
     generator: torch.Generator = None
     logprobs: list = field(default_factory=list)    # fp32 logprob of each output token, see sample()
     last_id: int = None           # the last token, the next decode step's input
+    prefilled: int = 0            # prompt tokens whose K/V is in the pool (mixed steps)
     output_ids: list = field(default_factory=list)
     finished: bool = False
 
@@ -457,11 +488,11 @@ class PagedKernelEngine:
         with a block-diagonal causal mask; prefill_batch_tokens then counts real tokens.
         gqa_attention: decode attention through K5 (one program per sequence and KV head)
         instead of K3 (one per query head).
-        mixed_budget: a prompt of at most this many tokens is not prefilled on its own. It takes
-        its slot at admission, then rides whole on a decode step: each step runs the decode rows
-        plus the waiting prompts, FIFO, that fit into mixed_budget tokens together (at most
-        MAX_RIDERS), and they take their first token from that step. Longer prompts are prefilled
-        as before. None turns it off."""
+        mixed_budget: prompts are not prefilled on their own. A prompt takes its slot and its
+        blocks at admission, then rides on decode steps: each step runs the decode rows plus up to
+        mixed_budget prompt tokens, FIFO over the waiting prompts (at most MAX_RIDERS of them),
+        splitting the last one where the budget ends. A prompt takes its first token from the step
+        that runs its last chunk. None turns it off."""
         self.max_batch_size = max_batch_size
         self.prefill_batch_tokens = prefill_batch_tokens
         self.min_admit = default_min_admit(max_batch_size) if min_admit is None else min_admit
@@ -474,9 +505,10 @@ class PagedKernelEngine:
         self.mixed_budget = mixed_budget
         chunks = () if mixed_budget is None else (*(b for b in (32, 64, 128, 256, 512, 1024) if b < mixed_budget), mixed_budget)
         self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len, self.attn, chunks) if cuda_graphs else None
-        # admitted prompts waiting to ride on a decode step, each with the blocks admission set aside for it
+        # admitted prompts whose prefill rides on decode steps, each with the blocks it may still need
+        # beyond its prompt's (reserved at admission)
         self.pending = []
-        # one (decode rows, prompt tokens, riders) per mixed step
+        # one (decode rows, prompt tokens, chunks, final chunks) per mixed step
         self.mixed_log = []
         self.waiting, self.running, self.completed = [], [], []
         self._ids = itertools.count()
@@ -554,10 +586,14 @@ class PagedKernelEngine:
                 break
             budget -= need
             slots += n_seqs
-            if self.mixed_budget is not None and p <= self.mixed_budget:
-                self.pending.append((self.waiting.pop(0), need))
-            else:
-                batch.append(self.waiting.pop(0))
+            r = self.waiting.pop(0)
+            if self.mixed_budget is None:
+                batch.append(r)
+                continue
+            r.table = self.kv.new_table()
+            if not r.table.reserve(p):
+                raise RuntimeError("KV pool short after the admission check")
+            self.pending.append((r, need - len(r.table.block_ids)))
         # Sorting by length keeps left padding small within each prefill forward.
         batch.sort(key=lambda r: len(r.prompt_ids))
         group, real = [], 0
@@ -626,25 +662,22 @@ class PagedKernelEngine:
                 else:
                     self.running.append(seq)
 
-    def _riders(self):
-        """Pop the FIFO prefix of pending prompts that fits whole into mixed_budget, each with a
-        table reserved for its prompt."""
-        riders, tables, n = [], [], 0
-        while (self.pending and len(riders) < MAX_RIDERS
-               and n + len(self.pending[0][0].prompt_ids) <= self.mixed_budget):
-            r, _ = self.pending.pop(0)
-            t = self.kv.new_table()
-            if not t.reserve(len(r.prompt_ids)):
-                raise RuntimeError("KV pool short for a prompt whose blocks admission reserved")
-            n += len(r.prompt_ids)
-            riders.append(r)
-            tables.append(t)
-        return riders, tables
+    def _chunks(self):
+        """This step's prompt chunks, (request, start, n): FIFO over pending, up to mixed_budget
+        tokens and MAX_RIDERS chunks, the last one cut where the budget ends."""
+        chunks, left = [], self.mixed_budget
+        for r, _ in self.pending:
+            if not left or len(chunks) == MAX_RIDERS:
+                break
+            n = min(left, len(r.prompt_ids) - r.prefilled)
+            chunks.append((r, r.prefilled, n))
+            left -= n
+        return chunks
 
     @torch.no_grad()
     def _decode_step(self):
-        riders, p_tables = self._riders() if self.pending else ([], [])
-        if not self.running and not riders:
+        chunks = self._chunks() if self.pending else []
+        if not self.running and not chunks:
             return
         for r in self.running:
             if not r.table.append_token():
@@ -652,31 +685,35 @@ class PagedKernelEngine:
         live = list(self.running)
         tables = [r.table for r in live]
         last_ids = [r.last_id for r in live]
-        prompts = [r.prompt_ids for r in riders]
         R = len(live)
-        if self.graphs is not None and self.graphs.fits(tables, prompts):
-            logits = self.graphs(last_ids, tables, prompts, p_tables)
-        elif riders:
+        if self.graphs is not None and self.graphs.fits(tables, chunks):
+            logits = self.graphs(last_ids, tables, chunks)
+        elif chunks:
             last = torch.tensor(last_ids, dtype=torch.long, device=DEVICE).reshape(R, 1)
             seq_lens = torch.tensor([t.length for t in tables], dtype=torch.int32, device=DEVICE)
             bt = _block_tables_tensor(tables) if tables else torch.zeros(0, 1, dtype=torch.int32, device=DEVICE)
-            chunk = [torch.tensor(x, dtype=torch.long, device=DEVICE) for x in chunk_inputs(prompts, p_tables)]
-            logits = _mixed_forward(self.kv, last, seq_lens, bt, *chunk, self.attn)
+            c = [torch.tensor(x, dtype=dt, device=DEVICE) for x, dt in zip(chunk_inputs(chunks), CHUNK_DTYPES)]
+            logits = _mixed_forward(self.kv, last, seq_lens, bt, *c, self.attn)
         else:
             last = torch.tensor(last_ids, dtype=torch.long, device=DEVICE)[:, None]
             logits = decode_logits(self.kv, last, tables, self.attn)
-        # every sequence of a rider draws its first token from its prompt's row
-        seqs = live + [s for r in riders for s in (r, *r.siblings)]
-        if len(seqs) > logits.shape[0]:
-            logits = logits[torch.tensor(list(range(R)) + [R + i for i, r in enumerate(riders)
-                                                           for _ in range(1 + len(r.siblings))], device=logits.device)]
+        # a prompt's first token comes from its final chunk's row, one draw per sequence of its group
+        final = [j for j, (r, start, n) in enumerate(chunks) if start + n == len(r.prompt_ids)]
+        starting = [chunks[j][0] for j in final]
+        seqs = live + [s for r in starting for s in (r, *r.siblings)]
+        if chunks:
+            logits = logits[torch.tensor(list(range(R)) + [R + j for j in final for _ in range(1 + len(chunks[j][0].siblings))],
+                                         dtype=torch.long, device=logits.device)]
         # logits may be the graph's static output: sample() consumes it before the next replay
         nxt, lp = sample(logits, seqs)
         # one sync for both: float64 holds every token id and every fp32 logprob exactly
         ids, lps = torch.stack((nxt.double(), lp.double())).tolist()
-        if riders:
-            self.mixed_log.append((R, sum(map(len, prompts)), len(riders)))
-            self._start(riders, p_tables, ids[R:], lps[R:])
+        if chunks:
+            for r, _, n in chunks:
+                r.prefilled += n
+            self.pending = [(r, need) for r, need in self.pending if r.prefilled < len(r.prompt_ids)]
+            self.mixed_log.append((R, sum(n for _, _, n in chunks), len(chunks), len(final)))
+            self._start(starting, [r.table for r in starting], ids[R:], lps[R:])
         for r, tid, lpi in zip(live, ids[:R], lps[:R]):
             tid = int(tid)
             r.output_ids.append(tid)

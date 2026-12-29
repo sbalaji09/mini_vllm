@@ -57,6 +57,7 @@ PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
 VLLM_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule",)
 MIXED_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_rule_mixed",
                        "paged_kernel_graphs_packed_gqa_mixed_m1")
+BUDGET_SWEEP = ("paged_kernel_graphs_packed_gqa_mixed_m1_b128", "paged_kernel_graphs_packed_gqa_mixed_m1_b512")
 JOBS = {
     "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL, reps=3)],
     "closed": [dict(workload="dolly15k", n=1000, B=32, cap=128,
@@ -136,6 +137,19 @@ JOBS = {
                      engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1")),
                 dict(workload="dolly15k", n=300, B=128, cap=128, reps=3, rates=(10.0, 20.0, 30.0, 36.0, 40.0),
                      engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_rule_mixed"))],
+    # Stage 3b (bench/chunked_prefill_prediction.md): prompts split across steps through K6. Closed
+    # loop at both B with min_admit=1 and the rule; at B=128 also budgets 128 and 512 (closed, and open
+    # at 36 req/s, near capacity) for the TTFT-vs-throughput curve; open loop m1 vs the default.
+    "split": [dict(workload="dolly15k", n=1000, B=32, cap=128, reps=3, engines=MIXED_ROUND_ENGINES),
+              dict(workload="dolly15k", n=1000, B=128, cap=128, reps=3, engines=MIXED_ROUND_ENGINES + BUDGET_SWEEP),
+              dict(workload="dolly15k", n=300, B=32, cap=128, reps=3, rates=(4.0, 8.0, 12.0, 14.0, 16.0),
+                   engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1")),
+              dict(workload="dolly15k", n=300, B=128, cap=128, reps=3, rates=(10.0, 20.0, 30.0, 40.0),
+                   engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1")),
+              dict(workload="dolly15k", n=300, B=128, cap=128, reps=3, rates=(36.0,),
+                   engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1") + BUDGET_SWEEP)],
+    "smoke_split": [dict(workload="dolly15k", n=128, B=b, cap=128, reps=1, engines=MIXED_ROUND_ENGINES)
+                    for b in (32, 128)],
     "smoke_mixed": [dict(workload="dolly15k", n=128, B=b, cap=128, reps=1, engines=MIXED_ROUND_ENGINES)
                     for b in (32, 128)]
                    + [dict(workload="dolly15k", n=60, B=32, cap=128, reps=1, rates=(8.0,),

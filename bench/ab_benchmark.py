@@ -64,12 +64,17 @@ KERNEL_VARIANTS = {
                                             "packed_prefill": True, "gqa_attention": True},
     # waiting for 8 / 16 free slots before admitting: fewer, larger prefill forwards (each pays a
     # fixed host floor), at the cost of slots idling meanwhile
-    # whole prompts of at most 256 tokens ride on decode steps (one CUDA graph per batch and chunk
-    # bucket); longer ones are prefilled as before. _m1 admits whenever a slot frees.
+    # prompts ride on decode steps, up to mixed_budget prompt tokens per step, split where the budget
+    # ends (K6; one CUDA graph per batch and chunk bucket). _m1 admits whenever a slot frees. Until
+    # stage 3b these names ran whole prompts of <= 256 tokens only (bench_mixed_20261229T020640Z.json).
     "paged_kernel_graphs_packed_gqa_rule_mixed": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": None,
                                                   "packed_prefill": True, "gqa_attention": True, "mixed_budget": 256},
     "paged_kernel_graphs_packed_gqa_mixed_m1": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 1,
                                                 "packed_prefill": True, "gqa_attention": True, "mixed_budget": 256},
+    "paged_kernel_graphs_packed_gqa_mixed_m1_b128": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 1,
+                                                     "packed_prefill": True, "gqa_attention": True, "mixed_budget": 128},
+    "paged_kernel_graphs_packed_gqa_mixed_m1_b512": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 1,
+                                                     "packed_prefill": True, "gqa_attention": True, "mixed_budget": 512},
     "paged_kernel_graphs_packed_gqa_min8": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 8,
                                             "packed_prefill": True, "gqa_attention": True},
     "paged_kernel_graphs_packed_gqa_min16": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 16,
