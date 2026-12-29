@@ -199,3 +199,53 @@ prompts, mean of 3 reps.
 **What decides 3b.** The replay already shows that splitting adds 10-14 points over whole prompts
 at B=128. 3b goes ahead if 3a's B=32 result (the only gain clearly above noise) lands inside its
 range, which supports the cost model that splitting's prediction also rests on.
+
+## Stage 3a result (2026-12-29): inside the range at B=32 with min_admit = 1, above it elsewhere
+
+The round ran in 52.3 GPU-min from a clean tree at 5e4ad32
+([round](results/bench_mixed_20261229T020640Z.json)). It ran closed loop with 1000 Dolly
+prompts, 3 reps, the variants interleaved within each rep, and every change is computed against
+the default in the same rep. Output tokens agree to within 1.0%.
+
+| | predicted | measured (mean ± std of 3 reps) | |
+|---|---|---|---|
+| tok/s, B=32, min_admit = 1 | +7.3% (+5.8 to +7.7) | **+7.3 ± 0.1%** | inside |
+| tok/s, B=32, the rule (4) | +4.1% (+2.6 to +4.4) | +5.0 ± 0.3% | above |
+| tok/s, B=128, the rule (8) | +1.8% (−0.5 to +2.7) | +3.2 ± 0.9% (per rep +4.3, +2.8, +2.6) | above |
+| tok/s, B=128, min_admit = 1 | −0.0% / +0.6% (replay) | +1.7 ± 1.2% | above |
+| P99 TPOT, B=128, rule, closed loop | +3% (0 to +6%) | +2.9% (45.8 vs 44.5 ms) | inside |
+
+No falsifier fired. Mixed is not slower at B=128, B=32 with min_admit = 1 is inside its range,
+and the GPU suite measured graph replay bit-identical to eager. The misses are all on the high
+side, by 0.6-1.1 points. The replay was pessimistic in the smoke too (B=128 on 128 prompts:
+replayed −13.9%, measured −7.7%). Why was not measured.
+
+The engine ran the schedule the replay assumed (replay in brackets):
+- B=128, rule: 761 steps (763), 331 mixed steps (318), 69 packed forwards (68).
+- B=32, min_admit = 1: 2,692 steps (2,687), 754 mixed steps (736), 111 packed forwards (103).
+- In-run prefill (admit_s) halved: 9.6 → 5.0 s at B=128 and 12.4 → 5.8 s at B=32.
+- The decode phase, which now includes the riders' prefill, grew 16.7 → 20.5 s and 50.0 → 52.5 s.
+
+Costs:
+- The mixed graphs take +0.25 GB of peak memory at B=32 and +1.7 GB at B=128.
+- Engine setup goes from 1.2 to 6 s at B=32 and from 2.9 to 18 s at B=128, outside the timed
+  run.
+
+**Open loop** (N=300 per rate, 3 reps, Poisson; the predicted-best variant per B). The
+closed-loop replay could not show this:
+
+| B, rate (req/s) | tok/s change | P99 TPOT, mixed vs default | P99 TTFT, mixed vs default |
+|---|---|---|---|
+| 32, 4 / 8 / 12 / 14 / 16 | −0.3 / +0.2 / −0.2 / +0.1 / +5.2% | 20.1 vs 25.1 / 23.3 vs 35.0 / 26.3 vs 35.6 / 27.7 vs 35.4 / 26.5 vs 34.5 ms | 0.08 vs 0.10 / 0.09 vs 0.14 / 0.19 vs 0.68 / 0.42 vs 1.00 / 0.94 vs 1.77 s |
+| 128, 10 / 20 / 30 / 36 / 40 | −0.7 / +1.8 / +1.5 / +3.3 / +5.1% | 24.7 vs 40.7 / 33.0 vs 58.7 / 41.5 vs 66.2 / 45.7 vs 68.8 / 48.3 vs 70.7 ms | 0.09 vs 0.11 / 0.12 vs 0.15 / 0.18 vs 0.56 / 0.27 vs 0.98 / 0.52 vs 1.15 s |
+
+Below capacity, P99 TPOT drops 20-33% at B=32 and 32-44% at B=128, and P99 TTFT drops by up to
+3.6x, at the same throughput. Under open load most admissions are one or two short prompts. Today
+each pays a ~47 ms prefill forward that stalls every running row; riding, it costs a few ms on
+that step. The pre-registered TPOT gate (≥ 25%) was set on the closed-loop replay, where the drop
+was 13% for splitting, and closed loop is still +3% here. The open-loop drop is a different
+measurement and is reported as one, not as that gate passing.
+
+**3b.** 3a's decisive figure (B=32, min_admit = 1) landed inside its range, and the cost model
+erred conservative. The replay puts splitting 9-12 points above whole prompts at B=128 (+12.5% to
++15.3% against +0.9% to +2.7% replayed; +3.2% measured).
