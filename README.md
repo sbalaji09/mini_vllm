@@ -768,6 +768,24 @@ at 61 to 81% of the L4's bandwidth (the small k and v projections at about a thi
 step spends 1.3 to 4.8 ms outside the graph's GPU work (both profiles); how much of either is recoverable is not
 measured.
 
+**Chunked prefill: the gate.** Before building anything I measured what a prompt token costs on a
+decode step: one CUDA-graphed forward over B real decode rows plus C prompt tokens, through the
+model's own GEMMs and MLP. I ran it twice; the runs agree within 4% per point
+([run 1](bench/results/bench_mixed_step_20261228T220704Z.json),
+[run 2](bench/results/bench_mixed_step_20261228T220926Z.json)). The first ~64 tokens are nearly free,
+because the step is still limited by weight reads. From ~128 tokens on, each one costs 38 to 69 µs,
+against 88 µs (B=128) and 117 µs (B=32) per prompt token in today's prefill forwards. I replayed the
+logged admissions through that cost curve ([prediction and result](bench/chunked_prefill_prediction.md),
+`python bench/min_admit_sim.py --chunked`). The two gates I pre-registered came out differently:
+
+| gate (B=128, 256-token budget) | rule | replayed | verdict |
+|---|---|---|---|
+| throughput | ≥ +5% tok/s | +12.5% to +15.3% | pass |
+| P99 TPOT | ≥ 25% lower | 13% lower (41.6 → 36.2 ms) | missed |
+
+A 512-token budget raises P99 TPOT by 40%, and once each step pays for its padded graph bucket it
+keeps only +5.2% tok/s. These are predictions from a replay, not engine measurements.
+
 **Tried, not shipped: fused q/k/v and gate/up GEMMs.** A profile of the default engine's graphed
 decode step, with each projection timed on its own
 ([profile](bench/results/bench_profile_default_20261227T053152Z.json)), put the layer GEMMs at

@@ -160,9 +160,19 @@ Flat modules at the repo root (no package, no HTTP API yet):
   logprobs matched the old path, bench_tests_20261228T182001Z.json). The buffers persist, so padding
   rows are reset to the scratch block every call (tests/test_kernel_engine.py::test_cuda_graph_padding_rows_after_shrink). About 1.9 ms of host work per B=128 step remains (sample,
   bookkeeping loop, append_token; bench_decode_host_20261228T181719Z.json: 23.96 ms lean step, 22.04 ms replay).
-- Batch size: the default engine runs 3,012 tok/s at B=128 and 1,302 at B=32
-  (bench_vllm_20261227T062955Z.json); scheduler.py gets slower as B grows. At B=128 prefill is 35%
+- origin/main holds PRs #1-#12. #11: the default at 75.5% / 85.3% of vLLM, prefill CUDA graphs and
+  fused GEMMs tried and not shipped (their code is on the unmerged prefill-graphs and
+  fused-gemms-tried branches). #12: the lean decode host side, now the only host path.
+- Batch size: since #12 the default engine runs 3,150 tok/s at B=128 and 1,321 at B=32 (mean of 3
+  reps; P99 TPOT 45.0 / 26.0 ms; in-run prefill 9.7 / 12.9 s, decode step 23.1 / 18.4 ms;
+  bench_host_ab_20261228T183259Z.json, variant `_lean`). Ratios to vLLM predate #12 (3,012 and 1,302
+  in bench_vllm_20261227T062955Z.json); scheduler.py gets slower as B grows. At B=128 prefill is 36%
   of the run.
+- Chunked prefill gate (bench/chunked_prefill_prediction.md): a prompt token costs 33-69 us on a
+  decode step (bench_mixed_step_20261228T220704Z.json, T220926Z) against 88 / 117 us in today's
+  prefill forwards, so a 256-token budget replays to +12.5-15.3% tok/s at B=128 (throughput gate: go)
+  but only -13% P99 TPOT (TPOT gate, 25%: missed). Budget 512 raises P99 TPOT. Replay:
+  `python bench/min_admit_sim.py --chunked <mixed_step JSON>`.
 - Headline (bench_p99, B=32, Poisson, same kernel engine; `paged_kernel_static` = admit only into
   an empty engine): about 1.25x static's throughput at the pre-registered P99 budget (3x unloaded,
   8.5 s; the rule reads 1.29x), which there equals the capacity ratio (733 vs 908 tok/s saturated,
