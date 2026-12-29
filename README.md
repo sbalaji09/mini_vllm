@@ -800,9 +800,10 @@ tokens that sit in prompts over 256 tokens still go through packed prefill, at 8
 the GPU:
 - B=32 with `min_admit=1`: +7.3% tok/s, at the predicted +7.3% (range +5.8% to +7.7%).
 - B=128 under the min_admit rule: +3.2%, above the predicted range (−0.5% to +2.7%).
-- Closed-loop P99 TPOT rose 3%, as predicted.
+- Closed-loop P99 TPOT rose, as predicted: 10% at B=32 with `min_admit=1` (25.4 → 28.0 ms) and 3%
+  at B=128 (44.5 → 45.8 ms).
 
-Under open load the result is different. Below capacity, P99 TPOT fell 20-33% at B=32 and 32-44%
+Under open load the result is different. Below capacity, P99 TPOT fell 20-33% at B=32 and 34-44%
 at B=128, and P99 TTFT fell by up to 3.6x, at unchanged throughput. Each lone short admission
 used to cost a ~47 ms prefill forward that stalled every running row; riding, it adds a few ms to
 one step. The costs are 0.25 GB (B=32) and 1.7 GB (B=128) of peak memory for the extra graphs,

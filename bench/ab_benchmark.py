@@ -209,7 +209,8 @@ def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, tem
             used = kv.allocator.num_blocks - kv.allocator.num_free()
             phases["peak_kv_blocks_used"] = max(phases["peak_kv_blocks_used"], used)
         eng._retire()
-        stamp()
+        # prompts that rode on this step's decode got their first token here
+        admitted += stamp()
         phases["admit_s"] += t1 - t
         phases["decode_retire_s"] += time.perf_counter() - t1
         phases["steps"] += 1

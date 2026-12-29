@@ -46,8 +46,8 @@ class LoRA:
     def _require_idle_engine(self):
         # A sequence in flight would continue on K/V computed with the old weights.
         e = self.engine
-        if e is not None and (e.waiting or e.running):
-            raise RuntimeError(f"weight write with {len(e.waiting)} waiting and {len(e.running)} running "
+        if e is not None and (e.waiting or e.running or e.pending):
+            raise RuntimeError(f"weight write with {len(e.waiting) + len(e.pending)} waiting and {len(e.running)} running "
                                "requests in flight; finish them (engine.run()) first")
 
     @torch.no_grad()

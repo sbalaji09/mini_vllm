@@ -476,7 +476,7 @@ class PagedKernelEngine:
         self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len, self.attn, chunks) if cuda_graphs else None
         # admitted prompts waiting to ride on a decode step, each with the blocks admission set aside for it
         self.pending = []
-        # one (prompt tokens, riders) per mixed step
+        # one (decode rows, prompt tokens, riders) per mixed step
         self.mixed_log = []
         self.waiting, self.running, self.completed = [], [], []
         self._ids = itertools.count()
@@ -675,7 +675,7 @@ class PagedKernelEngine:
         # one sync for both: float64 holds every token id and every fp32 logprob exactly
         ids, lps = torch.stack((nxt.double(), lp.double())).tolist()
         if riders:
-            self.mixed_log.append((sum(map(len, prompts)), len(riders)))
+            self.mixed_log.append((R, sum(map(len, prompts)), len(riders)))
             self._start(riders, p_tables, ids[R:], lps[R:])
         for r, tid, lpi in zip(live, ids[:R], lps[:R]):
             tid = int(tid)

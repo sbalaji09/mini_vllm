@@ -198,6 +198,24 @@ def test_cuda_graph_engine_vs_eager(measure):
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
 
 
+def test_mixed_engine_vs_unmixed(measure):
+    """The default engine with and without mixed steps (mixed_budget=256), both on CUDA graphs:
+    riders go through the padded mixed graphs, siblings excepted, so a padding or row-indexing bug
+    in the graphed path shows up here. Batch shapes differ between the two, so tokens may diverge
+    only at bf16 ties; every KV block must come back."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts = _dolly(T2B_PROMPTS)
+    plain = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, min_admit=1), prompts)
+    eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, min_admit=1, mixed_budget=256)
+    free0 = eng.kv.allocator.num_free()
+    mixed = _greedy(eng, prompts)
+    assert eng.kv.allocator.num_free() == free0, "KV blocks leaked"
+    assert eng.mixed_log and eng.mixed_log[0][0] == 0, eng.mixed_log[:3]   # riders on an empty batch first
+    assert max(n for _, _, n in eng.mixed_log) >= 2 and any(rows for rows, _, _ in eng.mixed_log)
+    _summarize_divergence(measure, _divergence_report(prompts, plain, mixed),
+                          n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP, mixed_steps=len(eng.mixed_log))
+
+
 @pytest.mark.parametrize("kernel", ["k3", "k5"])
 @pytest.mark.parametrize("rows", [8, 6])   # 8 fills the 8-row bucket exactly; 6 is padded to it
 def test_cuda_graph_logits_vs_eager(rows, kernel, measure):
