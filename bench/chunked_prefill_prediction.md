@@ -133,3 +133,69 @@ the dense bound, at both step-cost ends, for both budgets. The TPOT rule does no
 TPOT. The gain is a replay, not an end-to-end run. It assumes the mixed step is CUDA-graphed per C
 bucket and that host work per step stays at today's. The engine benchmark in step 3 is what tests
 it.
+
+## Stage 3a pre-registration: whole prompts only (2026-12-28, before any engine code)
+
+**Mode.** A prompt of at most 256 tokens takes a slot at admission and waits. Each step runs the
+decode rows plus the FIFO prefix of waiting prompts that fits whole into 256 tokens. Those prompts
+are packed under a block-diagonal causal mask and padded to a C bucket (32, 64, 128, 256), each
+bucket its own CUDA graph. They take their first token from that step. A longer prompt goes through
+today's packed prefill in the step it is admitted. No prompt is split, so the chunk needs no
+paged attention (no K6).
+
+Replay: `python bench/min_admit_sim.py --chunked --whole <mixed_step JSON>`, each figure constant /
+row-scaled step. The dense_sdpa curve is charged at the padded bucket. 88% of prompts are 256 tokens
+or shorter, but they hold only 54% of the prompt tokens (59,549 of 110,213). The shortest prompt is
+33 tokens, so the 16-prompt cap per step never binds.
+
+| | run 1 curve | run 2 curve | splitting, budget 256 (run 1) |
+|---|---|---|---|
+| B=128, min_admit = 8 (the rule) | +0.9% / +2.5% | +1.0% / +2.7% | +12.5% / +15.1% |
+| B=128, min_admit = 1 | −0.0% / +0.6% | −0.0% / +0.6% | |
+| B=32, min_admit = 4 (the rule) | +3.8% / +4.1% | +4.1% / +4.4% | +14.4% / +14.1% |
+| B=32, min_admit = 1 | +7.4% / +7.0% | +7.7% / +7.3% | |
+| P99 TPOT, B=128, rule (41.6 ms simulated today) | 43.2 / 42.7 ms | 43.1 / 42.7 ms | 36.2 / 35.0 ms |
+| P99 TPOT, B=32, min_admit=1 (24.6 ms simulated today) | 28.0 / 28.0 ms | 27.9 / 27.9 ms | 23.7 / 23.6 ms |
+
+**How much of the +12.5% whole prompts keep:** at B=128 under the rule, 7-21% of it (+0.9% to
++2.7%). At B=32, about half of splitting's +14% with min_admit = 1.
+
+Why so little at B=128 (replay, run 1):
+- The long prompts are 46% of the prompt tokens. They still go through packed forwards that cost
+  82 µs per token: 4.6 s in 68 forwards, against 9.2 s for today's whole prefill.
+- The riders add 3.6 s of mixed-step cost. That includes bucket padding: 71,680 padded tokens for
+  59,549 real ones.
+- Waiting riders hold slots, which lowers the mean decode rows from 113.5 to 108.5, so decode
+  takes 0.8 s longer.
+- Splitting runs the long prompts on decode steps too, at about 50 µs per token. That is where its
+  gain comes from.
+
+**What the replay leaves out, which sets the low end:**
+- Host work per mixed step to build the chunk's inputs (ids, positions, segments, slots for up to
+  256 tokens): assume 0.2-0.5 ms over 318 mixed steps at B=128 and 736 at B=32.
+- Masked SDPA, which can't use the flash kernel, instead of the measured is_causal SDPA: assume up
+  to +0.5 ms per mixed step.
+
+At B=128 those cost up to 0.3 s (−1.2%). At B=32, up to 0.7 s (−1.2%).
+
+**Prediction:**
+
+| | point | range |
+|---|---|---|
+| tok/s, B=128, mixed under the min_admit rule | +1.8% | −0.5% to +2.7% |
+| tok/s, B=32, mixed with min_admit = 1 | +7.3% | +5.8% to +7.7% |
+| tok/s, B=32, mixed under the rule | +4.1% | +2.6% to +4.4% |
+| P99 TPOT, B=128, rule | +3% | 0 to +6% (no TPOT win) |
+
+Each is measured as the same-round change against today's default engine, closed loop, 1000 Dolly
+prompts, mean of 3 reps.
+
+**Falsifiers:**
+- At B=128, the mixed engine runs more than 1% slower than the default. The cost model or the host
+  allowance is wrong.
+- At B=32, min_admit = 1 lands outside +5.8% to +7.7%.
+- A mixed step's graph replay is not bit-identical to the same step run eager.
+
+**What decides 3b.** The replay already shows that splitting adds 10-14 points over whole prompts
+at B=128. 3b goes ahead if 3a's B=32 result (the only gain clearly above noise) lands inside its
+range, which supports the cost model that splitting's prediction also rests on.

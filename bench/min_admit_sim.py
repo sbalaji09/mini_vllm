@@ -1,7 +1,7 @@
 """Predict what min_admit does to the kernel engine's closed-loop run, on CPU, before measuring it.
 
     python bench/min_admit_sim.py [bench/results/bench_vllm_<stamp>.json]
-    python bench/min_admit_sim.py --chunked [bench/results/bench_mixed_step_<stamp>.json]   (see below)
+    python bench/min_admit_sim.py --chunked [--whole] [bench/results/bench_mixed_step_<stamp>.json]   (see below)
 
 Replays PagedKernelEngine's schedule: B slots; the requests in submission order with the output
 lengths the recorded run produced; each step admits FIFO into free slots when nothing runs or at
@@ -192,6 +192,65 @@ def simulate_chunked(prompts, outs, B, budget):
     return steps, first_at, finished_at
 
 
+# Whole prompts only (stage 3a, `--chunked --whole`): no prompt is split, so the chunk needs no paged
+# attention, only a block-diagonal mask over itself. A prompt of at most `budget` tokens takes a slot
+# at admission and waits in `pend`; each step runs the decode rows plus the FIFO prefix of `pend` that
+# fits whole into the budget (at most MAX_RIDERS prompts), padded up to the next C bucket, one CUDA
+# graph each. A longer prompt goes through today's packed prefill in the step it is admitted, before
+# that step's decode. Admission follows min_admit as today (1 = whenever a slot frees).
+C_BUCKETS = (32, 64, 128, 256)
+MAX_RIDERS = 16
+
+
+def simulate_whole(prompts, outs, B, budget, min_admit):
+    queue, pend, running = list(range(len(prompts))), [], {}
+    steps, first_at, finished_at = [], {}, {}
+    step = 0
+
+    def start(i):
+        first_at[i] = step
+        if outs[i] <= 1:
+            finished_at[i] = step
+        else:
+            running[i] = outs[i] - 1
+
+    while queue or pend or running:
+        free = B - len(running) - len(pend)
+        forwards = []
+        if queue and free and (not (running or pend) or free >= min(min_admit, len(queue))):
+            take, queue = queue[:free], queue[free:]
+            long = [i for i in take if prompts[i] > budget]
+            pend += [i for i in take if prompts[i] <= budget]
+            forwards = [sum(g) for g in packed([prompts[i] for i in long])]
+            for i in long:   # prefilled before this step's decode, which then includes them
+                start(i)
+        riders, c = [], 0
+        while pend and len(riders) < MAX_RIDERS and c + prompts[pend[0]] <= budget:
+            c += prompts[pend[0]]
+            riders.append(pend.pop(0))
+        rows = len(running)
+        for i in list(running):
+            running[i] -= 1
+            if running[i] == 0:
+                del running[i]
+                finished_at[i] = step
+        for i in riders:
+            start(i)
+        steps.append((next((x for x in C_BUCKETS if x >= c), c) if c else 0, rows, forwards))
+        step += 1
+    return steps, first_at, finished_at
+
+
+def clock_whole(steps, extra, F, c1, step_s, B, scale_rows):
+    t, out = 0.0, []
+    for c, rows, forwards in steps:
+        t += sum(max(F, c1 * x) for x in forwards)
+        dec = step_s * ((SWEEP_A + SWEEP_B * rows) / (SWEEP_A + SWEEP_B * B) if scale_rows else 1.0)
+        t += (dec if rows or c else 0.0) + (interp(extra, c) if c else 0.0)
+        out.append(t)
+    return out
+
+
 def interp(curve, c):
     xs = sorted(curve)
     if c >= xs[-1]:
@@ -230,7 +289,7 @@ def summarize(t, first_at, finished_at, outs, toks):
     return t[-1], toks / t[-1], p99([t[first_at[i]] for i in first_at]), p99(tpot), statistics.median(tpot)
 
 
-def chunked_main(curve_path):
+def chunked_main(curve_path, whole=False):
     doc = json.load(open(TODAY[0]))
     measured = measured_curves(curve_path) if curve_path else None
     print(TODAY[0], TODAY[1], "| curve:", curve_path or f"prior, {PRIOR_US} us per prompt token", "\n")
@@ -267,13 +326,25 @@ def chunked_main(curve_path):
                 print(f"| {B} | chunked {budget}, {name} | {len(steps)} | {fmt(res, 0, '{:.1f}')} | "
                       f"{fmt(res, 1, '{:,.0f}')} | {chg} | {fmt(res, 2, '{:.1f}')} | {fmt(res, 4, '{:.1f}')} | "
                       f"{fmt(res, 3, '{:.1f}')} |")
+        if measured is not None and whole:
+            ext = measured[B]["dense_sdpa"]
+            for m in (1, max(4, B // 16)):
+                steps, first_at, fin = simulate_whole(prompts, outs, B, 256, m)
+                res = {sc: summarize(clock_whole(steps, ext, F, c1, step_s, B, sc), first_at, fin, outs, toks)
+                       for sc in (False, True)}
+                chg = " / ".join(f"{res[x][1] / base[x][1] - 1:+.1%}" for x in sorted(res))
+                n_fw = sum(len(f) for _, _, f in steps)
+                riding = sum(1 for c, _, _ in steps if c)
+                print(f"| {B} | whole prompts <= 256, min_admit={m}, dense_sdpa ({riding} mixed steps, {n_fw} "
+                      f"packed forwards) | {len(steps)} | {fmt(res, 0, '{:.1f}')} | {fmt(res, 1, '{:,.0f}')} | {chg} | "
+                      f"{fmt(res, 2, '{:.1f}')} | {fmt(res, 4, '{:.1f}')} | {fmt(res, 3, '{:.1f}')} |")
     print("\nEach pair: constant decode-step cost / step cost scaled by running rows. Simulated TPOT is per "
           "request, (finish - first) / (tokens - 1), as the harness computes it.")
 
 
 if __name__ == "__main__":
     if "--chunked" in sys.argv:
-        rest = [a for a in sys.argv[1:] if a != "--chunked"]
-        chunked_main(rest[0] if rest else None)
+        rest = [a for a in sys.argv[1:] if a not in ("--chunked", "--whole")]
+        chunked_main(rest[0] if rest else None, whole="--whole" in sys.argv)
     else:
         main()
