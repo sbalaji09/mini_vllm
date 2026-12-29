@@ -55,6 +55,8 @@ PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
 # paged_gather is left out of the N=1000 run: at ~85 tok/s one rep alone costs ~16 GPU-min,
 # and its README claim was made on the legacy config, which runs it 3 times.
 VLLM_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule",)
+MIXED_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_rule_mixed",
+                       "paged_kernel_graphs_packed_gqa_mixed_m1")
 JOBS = {
     "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL, reps=3)],
     "closed": [dict(workload="dolly15k", n=1000, B=32, cap=128,
@@ -124,6 +126,20 @@ JOBS = {
                        engines=("paged_kernel_static", "paged_kernel_graphs_bp_min4"), reps=1),
                   dict(workload="dolly15k", n=100, B=32, cap=128,
                        engines=("paged_kernel_static", "paged_kernel_graphs_bp_min4"), reps=1, rates=(6.0,))],
+    # Stage 3a (bench/chunked_prefill_prediction.md): whole prompts of <= 256 tokens ride on decode
+    # steps. Closed loop against the default in the same round; open loop with the variant the replay
+    # predicts best at each B (min_admit=1 at B=32, the rule at B=128). Rates straddle the default's
+    # closed-loop capacity: about 15.7 req/s at B=32, 37.6 at B=128 (bench_host_ab_20261228T183259Z.json).
+    "mixed": [dict(workload="dolly15k", n=1000, B=b, cap=128, reps=3, engines=MIXED_ROUND_ENGINES)
+              for b in (32, 128)]
+             + [dict(workload="dolly15k", n=300, B=32, cap=128, reps=3, rates=(4.0, 8.0, 12.0, 14.0, 16.0),
+                     engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1")),
+                dict(workload="dolly15k", n=300, B=128, cap=128, reps=3, rates=(10.0, 20.0, 30.0, 36.0, 40.0),
+                     engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_rule_mixed"))],
+    "smoke_mixed": [dict(workload="dolly15k", n=128, B=b, cap=128, reps=1, engines=MIXED_ROUND_ENGINES)
+                    for b in (32, 128)]
+                   + [dict(workload="dolly15k", n=60, B=32, cap=128, reps=1, rates=(8.0,),
+                           engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1"))],
     # min_admit sweep on the default engine (bench/min_admit_prediction.md), closed loop, 1000 Dolly
     "admit": [dict(workload="dolly15k", n=1000, B=128, cap=128, reps=3,
                    engines=("paged_kernel_graphs_packed_gqa", "paged_kernel_graphs_packed_gqa_min8",
