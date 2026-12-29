@@ -3,6 +3,7 @@
     python bench/min_admit_sim.py [bench/results/bench_vllm_<stamp>.json]
     python bench/min_admit_sim.py --chunked [--whole] [bench/results/bench_mixed_step_<stamp>.json]   (see below)
     python bench/min_admit_sim.py --split bench/results/bench_mixed_step_<stamp>.json                (stage 3b)
+    python bench/min_admit_sim.py --smoke bench/results/bench_smoke_split_<stamp>.json <mixed_step JSON>   (3b smoke gate)
 
 Replays PagedKernelEngine's schedule: B slots; the requests in submission order with the output
 lengths the recorded run produced; each step admits FIFO into free slots when nothing runs or at
@@ -385,8 +386,52 @@ def split_main(curve_path):
     print("\nEach pair: constant decode-step cost / step cost scaled by running rows.")
 
 
+SMOKE_VARIANTS = {"paged_kernel_graphs_packed_gqa_rule_mixed": None, "paged_kernel_graphs_packed_gqa_mixed_m1": 1}
+
+
+def smoke_main(smoke_path, curve_path):
+    """Stage 3b's smoke gate: each split variant's measured tok/s change on the smoke's own requests
+    against the replay of exactly those requests; pass if measured >= replayed - 2 points."""
+    today = json.load(open(TODAY[0]))
+    ext = measured_curves(curve_path)
+    doc = json.load(open(smoke_path))
+    ok = True
+    print(smoke_path, "| curve:", curve_path, "\n")
+    print("| B | variant | replayed (constant / row-scaled) | measured | gate |")
+    print("|---|---|---|---|---|")
+    for b in doc["benches"]:
+        if b["config"]["rates_req_s"] != [None]:
+            continue
+        B = b["config"]["max_batch_size"]
+        ref = [r for bb in today["benches"] if bb["config"]["max_batch_size"] == B for r in bb["runs"] if r["engine"] == TODAY[1]]
+        F, c1 = fit_forward_cost([f for r in ref for f in r["phases"]["prefill_forwards"]])
+        step_s = statistics.mean(r["phases"]["decode_retire_s"] / r["phases"]["steps"] for r in ref)
+        runs = {r["engine"]: r for r in b["runs"]}
+        base_run = runs["paged_kernel_graphs_packed_gqa_rule"]
+        rec = base_run["records"]
+        prompts, outs = [r["prompt_tokens"] for r in rec], [r["tokens"] for r in rec]
+        toks = sum(outs)
+        st, adm, fin = simulate(prompts, outs, B, max(4, B // 16))
+        base = {sc: summarize(clock(st, F, c1, step_s, B, sc), adm, fin, outs, toks) for sc in (False, True)}
+        for e, m in SMOKE_VARIANTS.items():
+            m = max(4, B // 16) if m is None else m
+            st, fa, fi = simulate_chunked(prompts, outs, B, 256, m, MAX_RIDERS)
+            res = {sc: summarize(clock_chunked(st, ext[B]["dense_sdpa"], step_s, B, sc, C_BUCKETS), fa, fi, outs, toks)
+                   for sc in (False, True)}
+            replayed = [res[sc][1] / base[sc][1] - 1 for sc in (False, True)]
+            measured = runs[e]["summary"]["throughput_tok_s"] / base_run["summary"]["throughput_tok_s"] - 1
+            passed = measured >= min(replayed) - 0.02
+            ok &= passed
+            print(f"| {B} | {e} (min_admit={m}) | {replayed[0]:+.1%} / {replayed[1]:+.1%} | {measured:+.1%} | "
+                  f"{'pass' if passed else 'FAIL'} |")
+    print("\nsmoke gate:", "PASS" if ok else "FAIL")
+    return ok
+
+
 if __name__ == "__main__":
-    if "--split" in sys.argv:
+    if "--smoke" in sys.argv:
+        sys.exit(0 if smoke_main(*[a for a in sys.argv[1:] if a != "--smoke"]) else 1)
+    elif "--split" in sys.argv:
         split_main([a for a in sys.argv[1:] if a != "--split"][0])
     elif "--chunked" in sys.argv:
         rest = [a for a in sys.argv[1:] if a not in ("--chunked", "--whole")]
