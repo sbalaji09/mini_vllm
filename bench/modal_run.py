@@ -54,7 +54,8 @@ PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
 # Sizes come from the smoke run's measured speeds, to stay inside a ~2 GPU-hour budget.
 # paged_gather is left out of the N=1000 run: at ~85 tok/s one rep alone costs ~16 GPU-min,
 # and its README claim was made on the legacy config, which runs it 3 times.
-VLLM_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule",)
+# the default, and prompts split across decode steps through K6 (stage 3b, min_admit=1)
+VLLM_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1")
 MIXED_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_rule_mixed",
                        "paged_kernel_graphs_packed_gqa_mixed_m1")
 BUDGET_SWEEP = ("paged_kernel_graphs_packed_gqa_mixed_m1_b128", "paged_kernel_graphs_packed_gqa_mixed_m1_b512")
