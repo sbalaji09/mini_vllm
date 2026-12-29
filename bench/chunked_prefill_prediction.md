@@ -254,3 +254,65 @@ measurement and is reported as one, not as that gate passing.
 **3b.** 3a's decisive figure (B=32, min_admit = 1) landed inside its range, and the cost model
 erred conservative. The replay puts splitting 9-12 points above whole prompts at B=128 (+12.5% to
 +15.3% against +0.9% to +2.7% replayed; +3.2% measured).
+
+## Stage 3b pre-registration: prompts split across steps (2026-12-29, before any K6 code or GPU run)
+
+**Mode.**
+- Every admitted prompt waits in `pending`, with its blocks reserved at admission.
+- Each step runs the decode rows plus up to 256 prompt tokens, FIFO over `pending`, at most
+  MAX_RIDERS = 16 prompts per step. The last prompt taken is split where the budget ends, and
+  later steps carry the rest.
+- A chunk's queries attend to the prompt's K/V already in the pool and to their own chunk, which
+  the step writes before attention. K6 does this: a paged, causal, multi-token version of K5.
+- Only a prompt's final chunk yields its first token.
+- The packed-prefill path and 3a's whole-prompt masked SDPA are gone from mixed mode. Each step's
+  prompt tokens are padded to the next C bucket (32, 64, 128, 256), one CUDA graph per (batch
+  bucket, C bucket).
+
+Replay: `python bench/min_admit_sim.py --split <mixed_step JSON>`. It charges each step at the
+padded bucket on the dense_sdpa curve. Figures are run 1 curve; run 2 is within 0.6 points.
+Constant / row-scaled step.
+
+| | 3b, min_admit = 1 | 3b, the rule | 3a measured |
+|---|---|---|---|
+| tok/s, B=128 | +10.3% / +12.6% | +8.5% / +12.1% | +1.7% (m1), +3.2% (rule) |
+| tok/s, B=32 | +12.1% / +11.8% | +8.0% / +8.6% | +7.3% (m1), +5.0% (rule) |
+| P99 TPOT, B=128, closed loop (replayed today 41.6 ms) | 36.2 / 35.6 ms | 36.2 / 34.2 ms | |
+| P99 TPOT, B=32, closed loop (replayed today 24.6 ms) | 24.8 / 24.5 ms | 23.9 / 23.6 ms | |
+
+**Calibration from 3a.** The same replay was pessimistic by 0 to 1.5 points: measured minus
+replayed was −0.1 (B=32, m1), +1.0 (B=32, rule), +1.5 (B=128, rule) and +1.4 (B=128, m1). So the
+high end of each range adds 1.5 points.
+
+**New in 3b, not in the replay, which sets the low end:**
+- K6's attention over earlier chunks' K/V. Chunking leaves total causal attention at ΣL²/2 =
+  16.0 M entries per run. At SDPA's measured 3.5-14.6 ns per entry that is 0.06-0.23 s, and a K6
+  at up to 3x SDPA's per-entry cost is ≤ 0.7 s: −2.5% at B=128, −1.3% at B=32.
+
+**Prediction** (closed loop, 1000 Dolly prompts, 3 reps; change against the default engine in the
+same rep):
+
+| | point | range |
+|---|---|---|
+| tok/s, B=128, split, min_admit = 1 | +11.5% | +7.8% to +14.3% |
+| tok/s, B=128, split, the rule (8) | +10.5% | +6.0% to +13.9% |
+| tok/s, B=32, split, min_admit = 1 | +12.3% | +10.5% to +14.2% |
+| tok/s, B=32, split, the rule (4) | +8.5% | +6.7% to +10.7% |
+| P99 TPOT, B=128, min_admit = 1, against the default | −13% | −18% to −8% |
+| P99 TPOT, B=32, min_admit = 1, against the default | 0% | −5% to +5% |
+
+**Smoke gate (before the 55-min round).** The smoke runs the same variants closed loop on 128
+prompts at B=32 and B=128. I replay that exact workload, the smoke's own records, with this
+model. The round continues only if every variant's measured change is at least the replayed
+change minus 2 points. In 3a, measured beat replayed by +0.3 to +6.2 points on the smoke, so a
+measured change more than 2 points under the replay means the engine is doing something the
+model doesn't.
+
+**Falsifiers:**
+- B=128 with min_admit = 1 below +7.8%.
+- K6's error against fp32 attention larger than bf16 SDPA's on the same gathered cache.
+- Any seeded bug that passes its test.
+
+**Condition 3.** If min_admit = 1 measures best at both B=32 and B=128, which the replay
+predicts, I propose making mixed mode the default and deleting the min_admit rule. I won't do it
+without showing the numbers.

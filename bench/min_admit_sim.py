@@ -2,6 +2,7 @@
 
     python bench/min_admit_sim.py [bench/results/bench_vllm_<stamp>.json]
     python bench/min_admit_sim.py --chunked [--whole] [bench/results/bench_mixed_step_<stamp>.json]   (see below)
+    python bench/min_admit_sim.py --split bench/results/bench_mixed_step_<stamp>.json                (stage 3b)
 
 Replays PagedKernelEngine's schedule: B slots; the requests in submission order with the output
 lengths the recorded run produced; each step admits FIFO into free slots when nothing runs or at
@@ -161,16 +162,20 @@ BUDGETS = (256, 512)
 PRIOR_US = (40, 55, 70)
 
 
-def simulate_chunked(prompts, outs, B, budget):
+def simulate_chunked(prompts, outs, B, budget, min_admit=1, max_segments=None):
+    """min_admit and max_segments (prompts per step, MAX_RIDERS in the engine) as in the engine
+    (stage 3b); the defaults are the gate's original schedule."""
     queue, pref, running = list(range(len(prompts))), [], {}
     steps, first_at, finished_at = [], {}, {}
     step = 0
     while queue or pref or running:
-        while queue and len(pref) + len(running) < B:
-            i = queue.pop(0)
-            pref.append([i, prompts[i]])
-        rows, left, done = len(running), budget, []
-        while pref and left:
+        free = B - len(pref) - len(running)
+        if queue and free and (not (pref or running) or free >= min(min_admit, len(queue))):
+            take, queue = queue[:free], queue[free:]
+            pref += [[i, prompts[i]] for i in take]
+        rows, left, done, segs = len(running), budget, [], 0
+        while pref and left and (max_segments is None or segs < max_segments):
+            segs += 1
             take = min(left, pref[0][1])
             pref[0][1] -= take
             left -= take
@@ -263,9 +268,12 @@ def interp(curve, c):
     return curve[lo] + (curve[hi] - curve[lo]) * (c - lo) / (hi - lo)
 
 
-def clock_chunked(steps, extra, step_s, B, scale_rows):
+def clock_chunked(steps, extra, step_s, B, scale_rows, buckets=None):
+    """buckets: charge each step's prompt tokens at the next bucket up, as its padded graph runs."""
     t, out = 0.0, []
     for c, rows in steps:
+        if buckets and c:
+            c = next(b for b in buckets if b >= c)
         dec = step_s * ((SWEEP_A + SWEEP_B * rows) / (SWEEP_A + SWEEP_B * B) if scale_rows else 1.0)
         t += dec + interp(extra, c)
         out.append(t)
@@ -342,8 +350,45 @@ def chunked_main(curve_path, whole=False):
           "request, (finish - first) / (tokens - 1), as the harness computes it.")
 
 
+def split_main(curve_path):
+    """Stage 3b: prompts split across steps (K6), budget 256, every chunk padded to its C bucket,
+    at most MAX_RIDERS prompts per step, min_admit = 1 and the rule, against the replayed unchunked
+    default and against whole prompts only (3a)."""
+    doc = json.load(open(TODAY[0]))
+    measured = measured_curves(curve_path)
+    print(TODAY[0], TODAY[1], "| curve:", curve_path, "\n")
+    print("| B | schedule | steps | run s | tok/s change vs unchunked | P99 TTFT s | TPOT p50 ms | TPOT p99 ms |")
+    print("|---|---|---|---|---|---|---|---|")
+    for b in doc["benches"]:
+        B = b["config"]["max_batch_size"]
+        runs = [r for r in b["runs"] if r["engine"] == TODAY[1]]
+        rec = runs[0]["records"]
+        prompts, outs = [r["prompt_tokens"] for r in rec], [r["tokens"] for r in rec]
+        toks = statistics.mean(r["summary"]["output_tokens"] for r in runs)
+        F, c1 = fit_forward_cost([f for r in runs for f in r["phases"]["prefill_forwards"]])
+        step_s = statistics.mean(r["phases"]["decode_retire_s"] / r["phases"]["steps"] for r in runs)
+        steps, adm, fin = simulate(prompts, outs, B, max(4, B // 16))
+        base = {sc: summarize(clock(steps, F, c1, step_s, B, sc), adm, fin, outs, toks) for sc in (False, True)}
+        ext = measured[B]["dense_sdpa"]
+        rows = []
+        for m in (1, max(4, B // 16)):
+            st, fa, fi = simulate_whole(prompts, outs, B, 256, m)
+            rows.append((f"whole prompts (3a), min_admit={m}", len(st),
+                         {sc: summarize(clock_whole(st, ext, F, c1, step_s, B, sc), fa, fi, outs, toks) for sc in (False, True)}))
+            st, fa, fi = simulate_chunked(prompts, outs, B, 256, m, MAX_RIDERS)
+            rows.append((f"split (3b), min_admit={m}", len(st),
+                         {sc: summarize(clock_chunked(st, ext, step_s, B, sc, C_BUCKETS), fa, fi, outs, toks) for sc in (False, True)}))
+        for name, n, res in rows:
+            f = lambda k, fm: " / ".join(fm.format(res[x][k] * (1e3 if k > 2 else 1)) for x in sorted(res))
+            chg = " / ".join(f"{res[x][1] / base[x][1] - 1:+.1%}" for x in sorted(res))
+            print(f"| {B} | {name} | {n} | {f(0, '{:.1f}')} | {chg} | {f(2, '{:.1f}')} | {f(4, '{:.1f}')} | {f(3, '{:.1f}')} |")
+    print("\nEach pair: constant decode-step cost / step cost scaled by running rows.")
+
+
 if __name__ == "__main__":
-    if "--chunked" in sys.argv:
+    if "--split" in sys.argv:
+        split_main([a for a in sys.argv[1:] if a != "--split"][0])
+    elif "--chunked" in sys.argv:
         rest = [a for a in sys.argv[1:] if a not in ("--chunked", "--whole")]
         chunked_main(rest[0] if rest else None, whole="--whole" in sys.argv)
     else:
