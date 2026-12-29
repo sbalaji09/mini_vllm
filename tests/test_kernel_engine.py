@@ -265,6 +265,47 @@ def test_cuda_graph_padding_rows_after_shrink():
         assert torch.equal(k[retired], k0) and torch.equal(v[retired], v0)
 
 
+@pytest.mark.parametrize("rows", [0, 5])
+def test_mixed_graph_vs_eager(rows):
+    """One mixed step (decode rows plus two whole prompts riding) replayed from its graph and run
+    eager on the same padded inputs, on two identically filled pools: same kernels at the same
+    shapes, so logits and every K/V the step writes must be bit-identical. rows=0: prompts ride
+    with no decode rows (a one-row bucket of padding)."""
+    import paged_kernel_engine as pke
+    pools = [pke._new_pool(num_blocks=512) for _ in range(2)]
+    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048, attn=pke.paged_decode_gqa,
+                              chunk_buckets=(64, 128))
+    pools[0].allocator.allocate()          # mirror the scratch block so block ids line up
+    prompts = _dolly(rows + 8)
+    riders = [_ids(p)[0].tolist() for p in prompts[rows:]]
+    riders = [r for r in riders if len(r) <= 60][:2]
+    assert len(riders) == 2 and sum(map(len, riders)) > 64, [len(r) for r in riders]   # the 128 bucket, padded
+    tables, p_tables, last = [[], []], [[], []], []
+    with torch.no_grad():
+        for p in prompts[:rows]:
+            out = pke.model(input_ids=_ids(p), use_cache=True)
+            for side in (0, 1):
+                tables[side].append(pke.scatter_prompt(pools[side], out.past_key_values))
+            last.append(out.logits[0, -1].argmax().item())
+        for side in (0, 1):
+            for t in tables[side]:
+                assert t.append_token()
+            for r in riders:
+                p_tables[side].append(pools[side].new_table())
+                assert p_tables[side][-1].reserve(len(r))
+        key = graphs.fill(last, tables[0], riders, p_tables[0])
+        Rb = key[0]
+        dev = [h.cuda() for h in (*graphs.host[Rb], *graphs.host[key])]
+        e = pke._mixed_forward(pools[0], *dev, pke.paged_decode_gqa)
+        e = torch.cat((e[:rows], e[Rb:Rb + 2]))
+        g = graphs(last, tables[1], riders, p_tables[1])
+        assert torch.equal(e, g)
+        written = torch.tensor([b for t in tables[0] + p_tables[0] for b in t.block_ids], device="cuda")
+        for side_k, side_v in zip(zip(pools[0].k_pool, pools[1].k_pool), zip(pools[0].v_pool, pools[1].v_pool)):
+            assert torch.equal(side_k[0][written], side_k[1][written])
+            assert torch.equal(side_v[0][written], side_v[1][written])
+
+
 # bench/results/bench_tests_20261218T054115Z.json measured 0.0 (bit-identical) for 6 rows padded
 # to 8 on K3. That isn't guaranteed: cuBLAS may pick a different GEMM kernel at another row count or
 # GPU, and on K5 bench_tests_20261225T061425Z.json measured 0.125: an RMSNorm gives the real rows a

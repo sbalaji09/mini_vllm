@@ -64,6 +64,12 @@ KERNEL_VARIANTS = {
                                             "packed_prefill": True, "gqa_attention": True},
     # waiting for 8 / 16 free slots before admitting: fewer, larger prefill forwards (each pays a
     # fixed host floor), at the cost of slots idling meanwhile
+    # whole prompts of at most 256 tokens ride on decode steps (one CUDA graph per batch and chunk
+    # bucket); longer ones are prefilled as before. _m1 admits whenever a slot frees.
+    "paged_kernel_graphs_packed_gqa_rule_mixed": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": None,
+                                                  "packed_prefill": True, "gqa_attention": True, "mixed_budget": 256},
+    "paged_kernel_graphs_packed_gqa_mixed_m1": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 1,
+                                                "packed_prefill": True, "gqa_attention": True, "mixed_budget": 256},
     "paged_kernel_graphs_packed_gqa_min8": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 8,
                                             "packed_prefill": True, "gqa_attention": True},
     "paged_kernel_graphs_packed_gqa_min16": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 16,
@@ -173,7 +179,9 @@ def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, tem
         seen_done = len(eng.completed)
         return new_first
 
-    while nxt < n or eng.waiting or eng.running:
+    # prompts admitted into a mixed-step engine but not yet prefilled hold slots too
+    pending = lambda: getattr(eng, "pending", ())
+    while nxt < n or eng.waiting or eng.running or pending():
         now = time.perf_counter() - t0
         while nxt < n and arrivals[nxt] <= now:
             if share and group_size > 1:
@@ -185,7 +193,7 @@ def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, tem
                 sampling = {"temperature": temperature, "seed": nxt} if temperature else {}
                 idx_of[eng.submit(prompts[nxt], max_new_tokens=cap, **sampling).id] = nxt
                 nxt += 1
-        if not eng.waiting and not eng.running:
+        if not eng.waiting and not eng.running and not pending():
             t = time.perf_counter()
             time.sleep(max(0.0, arrivals[nxt] - now))
             phases["idle_s"] += time.perf_counter() - t
@@ -212,6 +220,10 @@ def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, tem
         phases["prefill_tokens_run"] = sum(x[0] for x in log)
         phases["prefill_tokens_real"] = sum(x[1] for x in log)
         phases["prefill_forwards"] = [list(x) for x in log]
+    mixed = getattr(eng, "mixed_log", None)
+    if mixed:
+        # prompts that rode on decode steps: their prefill is inside decode_retire_s
+        phases["mixed_steps"] = [list(x) for x in mixed]
     return recs, phases
 
 
