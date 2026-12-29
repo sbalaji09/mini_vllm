@@ -214,12 +214,16 @@ the default in the same rep. Output tokens agree to within 1.0%.
 | tok/s, B=128, the rule (8) | +1.8% (−0.5 to +2.7) | +3.2 ± 0.9% (per rep +4.3, +2.8, +2.6) | above |
 | tok/s, B=128, min_admit = 1 | −0.0% / +0.6% (replay) | +1.7 ± 1.2% | above |
 | P99 TPOT, B=128, rule, closed loop | +3% (0 to +6%) | +2.9% (45.8 vs 44.5 ms) | inside |
-| P99 TPOT, B=32, min_admit = 1, closed loop | 28.0 ms replayed (24.6 today) | 28.0 vs 25.4 ms (+10%) | |
+| P99 TPOT, B=32, min_admit = 1, closed loop | 28.0 ms replayed, +14% over the replayed 24.6 (not pre-registered as a range) | 28.0 vs 25.4 ms (+10%) | no range to judge |
 
 No falsifier fired. Mixed is not slower at B=128, B=32 with min_admit = 1 is inside its range,
 and the GPU suite measured graph replay bit-identical to eager. The misses are all on the high
 side, by 0.6-1.1 points. The replay was pessimistic in the smoke too (B=128 on 128 prompts:
 replayed −13.9%, measured −7.7%). Why was not measured.
+
+In that file `phases.admitted`, `admitting_steps` and the 2-tuple `mixed_steps` of the mixed runs come
+from the harness before a fix: riders, who get their first token inside the decode step, were not
+counted as admitted. No number here or in the README reads those fields.
 
 The engine ran the schedule the replay assumed (replay in brackets):
 - B=128, rule: 761 steps (763), 331 mixed steps (318), 69 packed forwards (68).
