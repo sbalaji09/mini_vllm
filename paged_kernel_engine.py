@@ -472,7 +472,7 @@ class PagedKernelEngine:
         self.kv = _new_pool(num_blocks)
         # The graphs reserve one scratch block from the pool for padding rows.
         self.mixed_budget = mixed_budget
-        chunks = () if mixed_budget is None else tuple(sorted({min(b, mixed_budget) for b in (32, 64, 128, 256, 512, 1024)} | {mixed_budget}))
+        chunks = () if mixed_budget is None else (*(b for b in (32, 64, 128, 256, 512, 1024) if b < mixed_budget), mixed_budget)
         self.graphs = DecodeGraphs(self.kv, max_batch_size, max_seq_len, self.attn, chunks) if cuda_graphs else None
         # admitted prompts waiting to ride on a decode step, each with the blocks admission set aside for it
         self.pending = []

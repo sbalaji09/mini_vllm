@@ -618,6 +618,28 @@ def vllm_section(path, doc):
     return "\n".join(lines)
 
 
+def mixed_section(path, doc, base="paged_kernel_graphs_packed_gqa_rule"):
+    """bench_table, then each mixed variant against the default engine in the same rep (same
+    arrivals): tok/s change, P99 TPOT and P99 TTFT, mean ± std over reps."""
+    lines = [bench_table(path, doc)]
+    for b in doc["benches"]:
+        c, g = b["config"], group(b["runs"])
+        for rate in sorted({k[0] for k in g}, key=lambda x: -1 if x is None else x):
+            ref = {r["rep"]: r["summary"] for r in g.get((rate, base), [])}
+            for e in c["engines"]:
+                if e == base or (rate, e) not in g:
+                    continue
+                reps = [(r["summary"], ref[r["rep"]]) for r in g[(rate, e)] if r["rep"] in ref]
+                tp = [100 * (x["throughput_tok_s"] / y["throughput_tok_s"] - 1) for x, y in reps]
+                tpot = [(1e3 * x["tpot_s"]["p99"], 1e3 * y["tpot_s"]["p99"]) for x, y in reps]
+                ttft = [(x["ttft_s"]["p99"], y["ttft_s"]["p99"]) for x, y in reps]
+                load = "closed loop" if rate is None else f"{rate} req/s"
+                lines.append(f"B={c['max_batch_size']}, {load}, `{e}` vs `{base}`: tok/s {fmt(tp, 1)}% · "
+                             f"P99 TPOT {fmt([a for a, _ in tpot])} vs {fmt([b for _, b in tpot])} ms · "
+                             f"P99 TTFT {fmt([a for a, _ in ttft], 2)} vs {fmt([b for _, b in ttft], 2)} s  ")
+    return "\n".join(lines) + "\n"
+
+
 def main():
     for title, prefix, render in [
         ("Legacy configuration", "bench_legacy", bench_table),
@@ -632,6 +654,7 @@ def main():
         ("First-token mismatch: where it comes from", "bench_first_token", first_token_section),
         ("Continuous vs static at a fixed P99 latency (same engine)", "bench_p99", p99_section),
         ("Kernel engine vs vLLM", "bench_vllm", vllm_section),
+        ("Whole prompts riding on decode steps (stage 3a)", "bench_mixed", mixed_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("Greedy sampler: K4 kernel vs the torch path", "bench_sampler_microbench", sampler_section),
