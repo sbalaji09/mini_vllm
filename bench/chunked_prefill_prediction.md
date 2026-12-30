@@ -316,3 +316,68 @@ model doesn't.
 **Condition 3.** If min_admit = 1 measures best at both B=32 and B=128, which the replay
 predicts, I propose making mixed mode the default and deleting the min_admit rule. I won't do it
 without showing the numbers.
+
+## Stage 3b result (2026-12-29): every figure inside its range
+
+The round ran in 59.8 GPU-min from a clean tree at a34c35a ([round](results/bench_split_20261229T233634Z.json)).
+Closed loop: 1000 Dolly prompts, 3 reps, variants interleaved, every change against the default in
+the same rep. Output tokens agree to within 0.7%. Before it:
+- [The smoke](results/bench_smoke_split_20261229T223552Z.json) passed its gate (`min_admit_sim.py --smoke`).
+- [The GPU suite](results/bench_tests_20261229T222855Z.json) passed 45 of 45.
+- [The K6 seeded bugs](results/bench_k6_seeded_bugs_20261229T222958Z.json) and
+  [the CPU seeded bugs](results/tests_cpu_mixed_seeded_bugs_20261229T223329Z.json) all failed by
+  assertion.
+
+| | predicted | measured (mean ± std; per rep) | |
+|---|---|---|---|
+| tok/s, B=128, min_admit = 1 | +11.5% (+7.8 to +14.3) | **+11.0 ± 1.6%** (+12.9, +10.0, +10.0) | inside |
+| tok/s, B=128, the rule (8) | +10.5% (+6.0 to +13.9) | **+12.1 ± 1.3%** (+13.5, +11.3, +11.4) | inside |
+| tok/s, B=32, min_admit = 1 | +12.3% (+10.5 to +14.2) | **+12.0 ± 1.0%** (+12.9, +12.3, +10.9) | inside |
+| tok/s, B=32, the rule (4) | +8.5% (+6.7 to +10.7) | +8.8 ± 0.8% | inside |
+| P99 TPOT, B=128, m1 | −13% (−18 to −8) | −17.6% (37.5 vs 45.5 ms) | inside |
+| P99 TPOT, B=32, m1 | 0% (−5 to +5) | −5.0% (24.6 vs 25.9 ms) | inside, at the edge |
+
+The engine took exactly the steps the replay assumed: 764 against 763 (B=128, m1), 787 against 787
+(B=128, rule), 2,701 against 2,701 (B=32, m1). Against whole prompts only (3a's round, a different
+round on the same GPU type), splitting adds 8.9-9.3 points at B=128 (rule: +3.2% to +12.1%) and
+3.8-4.7 at B=32. That is the long prompts' 82 µs per token in packed prefill, the cost the replay
+attributed it to.
+
+**Condition 3 (min_admit = 1 everywhere?): not met.**
+- B=32: min_admit = 1 is best, +12.0% against +8.8%.
+- B=128: the rule beat it in every rep, by 0.6-1.4 points.
+- So the rule stays, and mixed mode is not proposed as the default on these numbers.
+
+**Chunk budget at B=128, min_admit = 1.**
+
+| budget | closed-loop tok/s | closed P99 TPOT | open, 36 req/s: tok/s / P99 TPOT / P99 TTFT |
+|---|---|---|---|
+| default (no mixed steps) | — | 45.5 ms | — / 67.8 ms / 0.91 s |
+| 128 | −3.5% | 30.1 ms | +0.9% / 29.9 ms / 0.85 s |
+| 256 | +11.0% | 37.5 ms | +3.9% / 33.9 ms / 0.20 s |
+| 512 | +3.9% | 52.3 ms | +3.9% / 41.4 ms / 0.16 s |
+
+- 128 tokens per step is too few: the prompts back up, which costs throughput and TTFT.
+- 512 pads every bucket up to compute-bound sizes, which costs TPOT.
+- 256 sits at the knee, as the gate's replay put it.
+
+**Open loop, min_admit = 1 against the default** (N=300 per rate, 3 reps). P99 TPOT:
+- B=128 (10 / 20 / 30 / 40 req/s): 22.4 vs 39.4, 27.2 vs 56.4, 31.1 vs 64.5, 35.6 vs 72.6 ms,
+  which is −43% to −52%. P99 TTFT is 0.12 vs 0.11 s at 10 req/s and 0.23 vs 1.23 s at 40.
+- B=32 (4 / 8 / 12 / 14 / 16 req/s): −30% to −41%.
+- Throughput changes by −0.7% to +8.0%.
+
+**The TPOT gate, again.** Closed loop, the measured P99 TPOT drop is 17.6% (m1) and 21.5% (rule),
+against the 25% rule: missed, as the gate's replay said (13%). Under open load it is 43-52% at
+B=128. That is a different measurement and is reported as one.
+
+**Costs:**
+- Peak memory: +0.08 GB at B=32, +1.6 GB at B=128 (more for budget 512).
+- Engine setup: 5.6 s and 15-18 s at startup.
+
+**The vLLM round was cut short.** It put both engines and vLLM in one file. The engine side
+finished, and vLLM shipped finished at B=32. Then Modal stopped the app: the local client's
+heartbeat failed, and the function call was cancelled. The job writes its file only at the end,
+so nothing was committed and no ratio to vLLM is claimed. It used about 20 GPU-min of 3b's
+120-minute cap. 3b's total came to about 86 GPU-min, and a rerun (~31) would have left almost no
+margin, so it was dropped.

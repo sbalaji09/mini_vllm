@@ -173,11 +173,15 @@ Flat modules at the repo root (no package, no HTTP API yet):
   prefill forwards, so a 256-token budget replays to +12.5-15.3% tok/s at B=128 (throughput gate: go)
   but only -13% P99 TPOT (TPOT gate, 25%: missed). Budget 512 raises P99 TPOT. Replay:
   `python bench/min_admit_sim.py --chunked <mixed_step JSON>`.
-- Stage 3a, whole prompts riding (`mixed_budget=256`, off by default): prompts <= 256 tokens ride
-  whole on graphed decode steps under a block-diagonal mask; longer ones are prefilled as before.
-  +7.3% tok/s at B=32 (min_admit=1), +3.2% at B=128 (rule), at +10% / +3% closed-loop P99 TPOT;
-  open-loop P99 TPOT -20 to -44% below capacity; +0.25 / +1.7 GB peak memory (bench_mixed_20261229T020640Z.json). Splitting long
-  prompts (K6, stage 3b) is where the replay puts the rest of the gain.
+- Chunked prefill, stage 3b (`mixed_budget=256`, off by default): every prompt takes its slot and
+  blocks at admission, then rides on graphed decode steps, up to 256 prompt tokens per step FIFO,
+  split where the budget ends; chunk attention goes through K6 (paged_attention.paged_prefill_gqa,
+  K5 for multi-token causal queries; CPU twin _paged_prefill_torch). +12.1% / +11.0% tok/s at
+  B=128 (rule / min_admit=1), +8.8% / +12.0% at B=32, closed-loop P99 TPOT -21.5% at B=128;
+  open-loop P99 TPOT -43 to -52% at B=128; +1.6 GB peak memory at B=128
+  (bench_split_20261229T233634Z.json). min_admit=1 is best at B=32 only, so the rule stays. Stage 3a
+  (whole prompts only, bench_mixed_20261229T020640Z.json) was replaced by it. No committed vLLM ratio
+  for the split engine yet: the Dec 29 vLLM round was cancelled by Modal mid-run.
 - Headline (bench_p99, B=32, Poisson, same kernel engine; `paged_kernel_static` = admit only into
   an empty engine): about 1.25x static's throughput at the pre-registered P99 budget (3x unloaded,
   8.5 s; the rule reads 1.29x), which there equals the capacity ratio (733 vs 908 tok/s saturated,

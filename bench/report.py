@@ -655,6 +655,7 @@ def main():
         ("Continuous vs static at a fixed P99 latency (same engine)", "bench_p99", p99_section),
         ("Kernel engine vs vLLM", "bench_vllm", vllm_section),
         ("Whole prompts riding on decode steps (stage 3a)", "bench_mixed", mixed_section),
+        ("Prompts split across decode steps through K6 (stage 3b)", "bench_split", mixed_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("Greedy sampler: K4 kernel vs the torch path", "bench_sampler_microbench", sampler_section),
