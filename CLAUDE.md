@@ -180,7 +180,7 @@ Flat modules at the repo root (no package, no HTTP API yet):
   B=128 (rule / min_admit=1), +8.8% / +12.0% at B=32, closed-loop P99 TPOT -21.5% at B=128;
   open-loop P99 TPOT -43 to -52% at B=128; +1.6 GB peak memory at B=128
   (bench_split_20261229T233634Z.json). min_admit=1 is best at B=32 only, so the rule stays. Stage 3a
-   (whole prompts only, bench_mixed_20261229T020640Z.json) was replaced by it. vLLM ratio
+  (whole prompts only, bench_mixed_20261229T020640Z.json) was replaced by it. vLLM ratio
   for the split engine: 85% / 101% of vLLM shipped at B=32 / B=128 (default: 77% / 90%), same round
   (bench_vllm_20261230T201758Z.json). The vLLM job writes each side as it finishes; launch it with
   `modal run --detach`.
