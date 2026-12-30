@@ -554,11 +554,22 @@ admissions into the decode step.
 
 ## Against real vLLM
 
-My engine reaches **75.5% of vLLM's throughput at B=32 and 85.3% at B=128**, as it ships by
-default: K5 decode attention, packed prefill and `min_admit = max(4, B // 16)`. Both sides ran in
-one round on Modal L4s doing the same per-token work (26.3 GPU-minutes,
-[file](bench/results/bench_vllm_20261227T062955Z.json)): 1,302.1 and 3,012.0 tok/s against vLLM
-shipped's 1,724.9 and 3,532.0. Against vLLM with my KV budget (matched), it is 78% and 83%; this
+With prompts split across decode steps (`mixed_budget=256`, stage 3b below), my engine reaches
+**85% of vLLM's throughput at B=32 and 101% at B=128**. In the same round the default without it
+reached 77% and 90% (Dec 30, 27.4 GPU-minutes, [file](bench/results/bench_vllm_20261230T201758Z.json)).
+- Split engine: 1,464.6 and 3,596.5 tok/s, against vLLM shipped's 1,732.9 and 3,544.6. Per rep it is
+  83-86% and 101-102% of shipped, and 84-86% and 99-102% of matched.
+- Output tokens agree within 0.9%.
+- Every ratio landed inside the range I pre-registered from earlier rounds
+  ([prediction](bench/vllm_split_prediction.md)).
+- At B=128 the split engine and vLLM are within run-to-run spread: vLLM shipped's std is 1.1%.
+- The job now writes each side's result as it finishes and runs detached. An earlier attempt was
+  cancelled by a client disconnect and left no file.
+
+The rest of this section is the history up to the Dec 27 round. There the engine reached
+**75.5% at B=32 and 85.3% at B=128**: K5 decode attention, packed prefill and
+`min_admit = max(4, B // 16)`, with 1,302.1 and 3,012.0 tok/s against vLLM shipped's 1,724.9 and
+3,532.0 ([file](bench/results/bench_vllm_20261227T062955Z.json)). Against vLLM with my KV budget (matched), it is 78% and 83%; this
 round the two vLLM configurations came out 3.5% apart at B=32 (shipped faster) and 2.9% at B=128
 (matched faster). The move from 79% at B=128 in the Dec 25 round is partly the admission threshold
 (8 now, 4 then; +6.6% tok/s in its own same-round sweep) and partly vLLM shipped running 2.7%
@@ -572,7 +583,7 @@ so the Dec 25 host was faster. Every ratio here is within one round for that rea
 sides run in separate containers (different images), possibly on different hosts, and the host
 CPU is not reported. Read each ratio as good to a few percent.
 
-Six rounds, each with its file:
+Seven rounds, each with its file:
 
 | round | what changed | B=32 | B=128 |
 |---|---|---|---|
@@ -582,6 +593,7 @@ Six rounds, each with its file:
 | [Dec 23](bench/results/bench_vllm_20261223T194204Z.json) | packed prefill (same round, old padded prefill: 58%, 51%) | 66% | 66% |
 | [Dec 25](bench/results/bench_vllm_20261225T055049Z.json) | decode attention through K5 (same round, K3: 68%, 68%) | 75% | 79% |
 | [Dec 27](bench/results/bench_vllm_20261227T062955Z.json) | the default with `min_admit = max(4, B // 16)` (same round, fused q/k/v and gate/up GEMMs: 75.7%, 85.1%) | 75.5% | 85.3% |
+| [Dec 30](bench/results/bench_vllm_20261230T201758Z.json) | prompts split across decode steps through K6, `mixed_budget=256` (same round, the default without it: 77%, 90%) | 85% | 101% |
 
 Matching the work changed two things at once (adding vLLM's logprob, dropping its
 detokenization). Together they moved vLLM shipped by −0.6% at B=32 and +1.3% at B=128, inside
@@ -847,8 +859,8 @@ Splitting adds 8.9-9.3 points over whole prompts at B=128, comparing across the 
 - **The min_admit rule.** `min_admit=1` was best at B=32 but not at B=128, where the rule won every
   rep, so the rule stays.
 - **Costs.** +0.08 / +1.6 GB of peak memory and 5-18 s of extra graph capture.
-- **Against vLLM.** The round that would put this engine next to vLLM was cut short (see the
-  prediction file), so there is no committed ratio for it.
+- **Against vLLM.** In the Dec 30 round this engine reached 85% of vLLM shipped at B=32 and 101% at
+  B=128 (above).
 
 **Tried, not shipped: fused q/k/v and gate/up GEMMs.** A profile of the default engine's graphed
 decode step, with each projection timed on its own
@@ -1277,106 +1289,99 @@ Continuous P99 latency at 3 req/s (the budget unit): 2.84 s.
 
 ### Kernel engine vs vLLM
 
-vLLM 0.35.0 on NVIDIA L4 (torch 2.14.0+cu130), engine-side torch 2.12.0+cu130. GPU-minutes for the whole job, both containers: 26.3.
+vLLM 0.35.0 on NVIDIA L4 (torch 2.14.0+cu130), engine-side torch 2.12.0+cu130. GPU-minutes for the whole job, both containers: 27.4.
 
 | B | engine | engine tok/s | vLLM shipped | vLLM matched | engine ÷ shipped | engine ÷ matched | output tokens: engine / shipped / matched |
 |---|---|---|---|---|---|---|---|
-| 32 | paged_kernel_graphs_packed_gqa_rule | 1302.1 ± 8.8 | 1724.9 ± 7.1 | 1666.4 ± 39.8 | 75% | 78% | 83,994 / 83,793 / 83,776 |
-| 32 | paged_kernel_graphs_packed_gqa_rule_fused | 1305.1 ± 6.3 | 1724.9 ± 7.1 | 1666.4 ± 39.8 | 76% | 78% | 83,983 / 83,793 / 83,776 |
-| 128 | paged_kernel_graphs_packed_gqa_rule | 3012.0 ± 8.7 | 3532.0 ± 16.8 | 3634.6 ± 14.4 | 85% | 83% | 83,765 / 84,083 / 83,919 |
-| 128 | paged_kernel_graphs_packed_gqa_rule_fused | 3006.7 ± 6.7 | 3532.0 ± 16.8 | 3634.6 ± 14.4 | 85% | 83% | 83,895 / 84,083 / 83,919 |
+| 32 | paged_kernel_graphs_packed_gqa_rule | 1342.3 ± 3.8 | 1732.9 ± 25.1 | 1721.9 ± 20.4 | 77% | 78% | 83,994 / 83,810 / 83,746 |
+| 32 | paged_kernel_graphs_packed_gqa_rule_mixed | 1464.6 ± 5.1 | 1732.9 ± 25.1 | 1721.9 ± 20.4 | 85% | 85% | 84,600 / 83,810 / 83,746 |
+| 128 | paged_kernel_graphs_packed_gqa_rule | 3180.3 ± 20.4 | 3544.6 ± 39.5 | 3568.8 ± 29.1 | 90% | 89% | 83,765 / 83,775 / 83,440 |
+| 128 | paged_kernel_graphs_packed_gqa_rule_mixed | 3596.5 ± 20.8 | 3544.6 ± 39.5 | 3568.8 ± 29.1 | 101% | 101% | 83,869 / 83,775 / 83,440 |
 
 | B | side | run (s) | of which admission + prefill (s) | engine steps | ms per step | TPOT p50 (ms) | prefill-only pass (s) | prompt tokens served from prefix cache |
 |---|---|---|---|---|---|---|---|---|
-| 32 | paged_kernel_graphs_packed_gqa_rule | 64.5 | 12.9 | 2,760 | 23.4 | 22.8 | 9.7 | 0 |
-| 32 | paged_kernel_graphs_packed_gqa_rule_fused | 64.4 | 13.0 | 2,762 | 23.3 | 22.7 | 9.5 | 0 |
-| 32 | vllm_shipped | 48.6 | mixed into steps | 2,714 | 17.9 | 17.6 | 7.3 | 0 |
-| 32 | vllm_matched | 50.3 | mixed into steps | 2,714 | 18.5 | 17.9 | 7.4 | 0 |
-| 128 | paged_kernel_graphs_packed_gqa_rule | 27.8 | 9.6 | 729 | 38.1 | 37.4 | 9.6 | 0 |
-| 128 | paged_kernel_graphs_packed_gqa_rule_fused | 27.9 | 9.7 | 729 | 38.3 | 37.5 | 9.6 | 0 |
-| 128 | vllm_shipped | 23.8 | mixed into steps | 735 | 32.4 | 32.5 | 7.6 | 0 |
-| 128 | vllm_matched | 23.1 | mixed into steps | 736 | 31.4 | 32.1 | 7.0 | 0 |
+| 32 | paged_kernel_graphs_packed_gqa_rule | 62.6 | 12.6 | 2,760 | 22.7 | 22.1 | 9.7 | 0 |
+| 32 | paged_kernel_graphs_packed_gqa_rule_mixed | 57.8 | 0.7 | 2,853 | 20.2 | 20.1 | 13.1 | 0 |
+| 32 | vllm_shipped | 48.4 | mixed into steps | 2,715 | 17.8 | 17.5 | 7.3 | 0 |
+| 32 | vllm_matched | 48.6 | mixed into steps | 2,713 | 17.9 | 17.6 | 7.3 | 0 |
+| 128 | paged_kernel_graphs_packed_gqa_rule | 26.3 | 9.6 | 729 | 36.1 | 35.2 | 9.4 | 0 |
+| 128 | paged_kernel_graphs_packed_gqa_rule_mixed | 23.3 | 0.6 | 787 | 29.6 | 30.9 | 13.0 | 0 |
+| 128 | vllm_shipped | 23.6 | mixed into steps | 734 | 32.2 | 32.2 | 7.2 | 0 |
+| 128 | vllm_matched | 23.4 | mixed into steps | 733 | 31.9 | 32.3 | 7.2 | 0 |
 
-Gap split, assuming vLLM's in-run prefill costs what its prefill-only pass does (unmeasured; the error could go either way): B=32, paged_kernel_graphs_packed_gqa_rule: gap 15.9 s = prefill 5.5 s (35%) + decode 10.4 s (65%); B=32, paged_kernel_graphs_packed_gqa_rule_fused: gap 15.8 s = prefill 5.6 s (36%) + decode 10.1 s (64%); B=32: vLLM decode ≈ 15.2 ms per step; B=128, paged_kernel_graphs_packed_gqa_rule: gap 4.0 s = prefill 2.0 s (50%) + decode 2.0 s (50%); B=128, paged_kernel_graphs_packed_gqa_rule_fused: gap 4.1 s = prefill 2.1 s (51%) + decode 2.0 s (49%); B=128: vLLM decode ≈ 22.0 ms per step.
+Gap split, assuming vLLM's in-run prefill costs what its prefill-only pass does (unmeasured; the error could go either way): B=32, paged_kernel_graphs_packed_gqa_rule: gap 14.2 s = prefill 5.3 s (37%) + decode 8.9 s (63%); B=32, paged_kernel_graphs_packed_gqa_rule_mixed: gap 9.4 s (prefill rides decode steps, not separable); B=32: vLLM decode ≈ 15.1 ms per step; B=128, paged_kernel_graphs_packed_gqa_rule: gap 2.7 s = prefill 2.4 s (90%) + decode 0.3 s (10%); B=128, paged_kernel_graphs_packed_gqa_rule_mixed: gap -0.3 s (prefill rides decode steps, not separable); B=128: vLLM decode ≈ 22.5 ms per step.
 
 Prefill cost per token (rep 0; tokens run are the engine's logged counts, or its admission rule replayed over the requests each step admitted in files without them):
 
 | B | pass | side | admissions | forwards | prefill tokens | × real | prefill s | µs per prefill token |
 |---|---|---|---|---|---|---|---|---|
-| 32 | run | paged_kernel_graphs_packed_gqa_rule (logged) | 217 | 218 | 110,213 | 1.00 | 12.9 | 117 |
-| 32 | run | paged_kernel_graphs_packed_gqa_rule_fused (logged) | 214 | 215 | 110,213 | 1.00 | 12.9 | 117 |
+| 32 | run | paged_kernel_graphs_packed_gqa_rule (logged) | 217 | 218 | 110,213 | 1.00 | 12.5 | 114 |
+| 32 | run | paged_kernel_graphs_packed_gqa_rule_mixed | – | – | 110,213 | 1.00 | rides decode steps | – |
 | 32 | prefill-only | paged_kernel_graphs_packed_gqa_rule (logged) | 32 | 72 | 110,213 | 1.00 | 9.7 | 88 |
-| 32 | prefill-only | paged_kernel_graphs_packed_gqa_rule_fused (logged) | 32 | 72 | 110,213 | 1.00 | 9.5 | 86 |
-| 32 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 7.3 | 67 |
-| 128 | run | paged_kernel_graphs_packed_gqa_rule (logged) | 86 | 99 | 110,213 | 1.00 | 9.6 | 87 |
-| 128 | run | paged_kernel_graphs_packed_gqa_rule_fused (logged) | 90 | 103 | 110,213 | 1.00 | 9.7 | 88 |
-| 128 | prefill-only | paged_kernel_graphs_packed_gqa_rule (logged) | 8 | 61 | 110,213 | 1.00 | 9.5 | 87 |
-| 128 | prefill-only | paged_kernel_graphs_packed_gqa_rule_fused (logged) | 8 | 61 | 110,213 | 1.00 | 9.6 | 87 |
-| 128 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 7.6 | 69 |
+| 32 | prefill-only | paged_kernel_graphs_packed_gqa_rule_mixed | – | – | 110,213 | 1.00 | rides decode steps | – |
+| 32 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 7.3 | 66 |
+| 128 | run | paged_kernel_graphs_packed_gqa_rule (logged) | 86 | 99 | 110,213 | 1.00 | 9.7 | 88 |
+| 128 | run | paged_kernel_graphs_packed_gqa_rule_mixed | – | – | 110,213 | 1.00 | rides decode steps | – |
+| 128 | prefill-only | paged_kernel_graphs_packed_gqa_rule (logged) | 8 | 61 | 110,213 | 1.00 | 9.4 | 86 |
+| 128 | prefill-only | paged_kernel_graphs_packed_gqa_rule_mixed | – | – | 110,213 | 1.00 | rides decode steps | – |
+| 128 | prefill-only | vllm_shipped (unpadded) | – | – | 110,213 | 1.00 | 7.2 | 65 |
 
 Cost of one prefill forward by tokens run (every in-run rep), from the engine's prefill log:
 
 | B | engine | tokens run per forward | forwards | median ms per forward | median µs per token run |
 |---|---|---|---|---|---|
-| 32 | paged_kernel_graphs_packed_gqa_rule | 1–256 | 168 | 47.3 | 257 |
-| 32 | paged_kernel_graphs_packed_gqa_rule | 257–512 | 231 | 47.8 | 139 |
-| 32 | paged_kernel_graphs_packed_gqa_rule | 513–1024 | 204 | 52.9 | 79 |
-| 32 | paged_kernel_graphs_packed_gqa_rule | 1025–2048 | 51 | 101.7 | 80 |
-| 32 | paged_kernel_graphs_packed_gqa_rule_fused | 1–256 | 177 | 47.9 | 260 |
-| 32 | paged_kernel_graphs_packed_gqa_rule_fused | 257–512 | 207 | 48.3 | 136 |
-| 32 | paged_kernel_graphs_packed_gqa_rule_fused | 513–1024 | 192 | 53.3 | 81 |
-| 32 | paged_kernel_graphs_packed_gqa_rule_fused | 1025–2048 | 69 | 101.6 | 81 |
-| 128 | paged_kernel_graphs_packed_gqa_rule | 257–512 | 27 | 47.0 | 111 |
-| 128 | paged_kernel_graphs_packed_gqa_rule | 513–1024 | 126 | 64.8 | 80 |
-| 128 | paged_kernel_graphs_packed_gqa_rule | 1025–2048 | 144 | 121.3 | 81 |
-| 128 | paged_kernel_graphs_packed_gqa_rule_fused | 257–512 | 33 | 47.5 | 107 |
-| 128 | paged_kernel_graphs_packed_gqa_rule_fused | 513–1024 | 138 | 58.2 | 80 |
-| 128 | paged_kernel_graphs_packed_gqa_rule_fused | 1025–2048 | 138 | 122.5 | 82 |
+| 32 | paged_kernel_graphs_packed_gqa_rule | 1–256 | 168 | 46.9 | 250 |
+| 32 | paged_kernel_graphs_packed_gqa_rule | 257–512 | 231 | 47.2 | 135 |
+| 32 | paged_kernel_graphs_packed_gqa_rule | 513–1024 | 204 | 52.8 | 79 |
+| 32 | paged_kernel_graphs_packed_gqa_rule | 1025–2048 | 51 | 100.4 | 80 |
+| 128 | paged_kernel_graphs_packed_gqa_rule | 257–512 | 27 | 47.6 | 111 |
+| 128 | paged_kernel_graphs_packed_gqa_rule | 513–1024 | 126 | 64.4 | 78 |
+| 128 | paged_kernel_graphs_packed_gqa_rule | 1025–2048 | 144 | 120.8 | 81 |
 
 vLLM settings (requested, then as vLLM resolved them):
 
 - `vllm_shipped_B32`: `{"model": "Qwen/Qwen2.5-1.5B-Instruct", "dtype": "bfloat16", "max_num_seqs": 32, "seed": 0}` → `{"max_num_batched_tokens": 8192, "enable_chunked_prefill": true, "enable_prefix_caching": true, "block_size": 64, "num_gpu_blocks": 9824, "gpu_memory_utilization": null, "cudagraph_mode": "FULL_AND_PIECEWISE", "compilation_mode": "3", "max_model_len": 32768}`, sampling `{"temperature": 0.0, "logprobs": 0, "detokenize": false}`
-- `vllm_matched_B32`: `{"model": "Qwen/Qwen2.5-1.5B-Instruct", "dtype": "bfloat16", "max_num_seqs": 32, "seed": 0, "enable_prefix_caching": false, "block_size": 16, "num_gpu_blocks_override": 2248, "max_model_len": 2048}` → `{"max_num_batched_tokens": 8192, "enable_chunked_prefill": true, "enable_prefix_caching": false, "block_size": 16, "num_gpu_blocks": 2248, "gpu_memory_utilization": null, "cudagraph_mode": "FULL_AND_PIECEWISE", "compilation_mode": "3", "max_model_len": 2048}`, sampling `{"temperature": 0.0, "logprobs": 0, "detokenize": false}`
 - `vllm_shipped_B128`: `{"model": "Qwen/Qwen2.5-1.5B-Instruct", "dtype": "bfloat16", "max_num_seqs": 128, "seed": 0}` → `{"max_num_batched_tokens": 8192, "enable_chunked_prefill": true, "enable_prefix_caching": true, "block_size": 64, "num_gpu_blocks": 9696, "gpu_memory_utilization": null, "cudagraph_mode": "FULL_AND_PIECEWISE", "compilation_mode": "3", "max_model_len": 32768}`, sampling `{"temperature": 0.0, "logprobs": 0, "detokenize": false}`
+- `vllm_matched_B32`: `{"model": "Qwen/Qwen2.5-1.5B-Instruct", "dtype": "bfloat16", "max_num_seqs": 32, "seed": 0, "enable_prefix_caching": false, "block_size": 16, "num_gpu_blocks_override": 2248, "max_model_len": 2048}` → `{"max_num_batched_tokens": 8192, "enable_chunked_prefill": true, "enable_prefix_caching": false, "block_size": 16, "num_gpu_blocks": 2248, "gpu_memory_utilization": null, "cudagraph_mode": "FULL_AND_PIECEWISE", "compilation_mode": "3", "max_model_len": 2048}`, sampling `{"temperature": 0.0, "logprobs": 0, "detokenize": false}`
 - `vllm_matched_B128`: `{"model": "Qwen/Qwen2.5-1.5B-Instruct", "dtype": "bfloat16", "max_num_seqs": 128, "seed": 0, "enable_prefix_caching": false, "block_size": 16, "num_gpu_blocks_override": 8968, "max_model_len": 2048}` → `{"max_num_batched_tokens": 8192, "enable_chunked_prefill": true, "enable_prefix_caching": false, "block_size": 16, "num_gpu_blocks": 8968, "gpu_memory_utilization": null, "cudagraph_mode": "FULL_AND_PIECEWISE", "compilation_mode": "3", "max_model_len": 2048}`, sampling `{"temperature": 0.0, "logprobs": 0, "detokenize": false}`
 
 Every run of both sides, including the prefill-only passes (max_new_tokens=1). Peak MB is not comparable across sides: the engine's is torch.cuda.max_memory_allocated(), vLLM's is the driver's device-wide usage after the pass (its model runs in another process).
 
-Source: [`bench/results/bench_vllm_20261227T062955Z.json`](bench/results/bench_vllm_20261227T062955Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `aa33145`
+Source: [`bench/results/bench_vllm_20261230T201758Z.json`](bench/results/bench_vllm_20261230T201758Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `0e888d8`
 
 | engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
 |---|---|---|---|---|---|---|---|---|---|
-| paged_kernel_graphs_packed_gqa_rule | 1302.1 ± 8.8 | 15.50 ± 0.10 | 31.79 ± 0.30 | 57.85 ± 0.40 | 63.89 ± 0.43 | 64.51 ± 0.44 | 29.84 ± 0.29 | 61.86 ± 0.41 | 4613 ± 49 |
-| paged_kernel_graphs_packed_gqa_rule_fused | 1305.1 ± 6.3 | 15.54 ± 0.08 | 31.88 ± 0.17 | 57.75 ± 0.29 | 63.73 ± 0.31 | 64.35 ± 0.31 | 29.91 ± 0.15 | 61.70 ± 0.30 | 4633 ± 15 |
-| vllm_shipped | 1724.9 ± 7.1 | 20.59 ± 0.09 | 24.20 ± 0.17 | 43.51 ± 0.20 | 48.07 ± 0.21 | 48.58 ± 0.21 | 22.88 ± 0.15 | 46.38 ± 0.21 | 22441 ± 0 |
-| vllm_matched | 1666.4 ± 39.8 | 19.89 ± 0.50 | 25.40 ± 1.05 | 45.19 ± 1.21 | 49.77 ± 1.31 | 50.30 ± 1.28 | 23.88 ± 0.88 | 48.04 ± 1.29 | 5446 ± 0 |
+| paged_kernel_graphs_packed_gqa_rule | 1342.3 ± 3.8 | 15.98 ± 0.04 | 30.87 ± 0.13 | 56.11 ± 0.17 | 61.97 ± 0.17 | 62.58 ± 0.17 | 28.97 ± 0.13 | 60.00 ± 0.18 | 4640 ± 0 |
+| paged_kernel_graphs_packed_gqa_rule_mixed | 1464.6 ± 5.1 | 17.31 ± 0.06 | 28.27 ± 0.04 | 51.60 ± 0.16 | 57.11 ± 0.20 | 57.77 ± 0.20 | 26.46 ± 0.04 | 55.15 ± 0.19 | 4718 ± 0 |
+| vllm_shipped | 1732.9 ± 25.1 | 20.68 ± 0.30 | 24.16 ± 0.54 | 43.32 ± 0.67 | 47.86 ± 0.70 | 48.37 ± 0.70 | 22.83 ± 0.53 | 46.18 ± 0.69 | 22447 ± 0 |
+| vllm_matched | 1721.9 ± 20.4 | 20.56 ± 0.26 | 24.14 ± 0.63 | 43.50 ± 0.63 | 48.09 ± 0.59 | 48.64 ± 0.61 | 22.82 ± 0.61 | 46.34 ± 0.59 | 5432 ± 34 |
 
-Source: [`bench/results/bench_vllm_20261227T062955Z.json`](bench/results/bench_vllm_20261227T062955Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=1, 1 reps, bfloat16, greedy, NVIDIA L4, git `aa33145`
-
-| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
-|---|---|---|---|---|---|---|---|---|---|
-| paged_kernel_graphs_packed_gqa_rule | 103.3 | 103.25 | 4.80 | 8.82 | 9.55 | 9.68 | 4.80 | 9.55 | 4534 |
-| paged_kernel_graphs_packed_gqa_rule_fused | 105.3 | 105.33 | 4.62 | 8.63 | 9.36 | 9.49 | 4.62 | 9.36 | 4534 |
-| vllm_shipped | 136.2 | 136.23 | 3.76 | 6.68 | 7.23 | 7.34 | 3.76 | 7.23 | 23119 |
-| vllm_matched | 134.4 | 134.36 | 3.82 | 6.78 | 7.33 | 7.44 | 3.82 | 7.33 | 6123 |
-
-Source: [`bench/results/bench_vllm_20261227T062955Z.json`](bench/results/bench_vllm_20261227T062955Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `aa33145`
+Source: [`bench/results/bench_vllm_20261230T201758Z.json`](bench/results/bench_vllm_20261230T201758Z.json) · workload `dolly15k`, N=1000, B=32, max_new_tokens=1, 1 reps, bfloat16, greedy, NVIDIA L4, git `0e888d8`
 
 | engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
 |---|---|---|---|---|---|---|---|---|---|
-| paged_kernel_graphs_packed_gqa_rule | 3012.0 ± 8.7 | 35.96 ± 0.10 | 14.50 ± 0.05 | 25.66 ± 0.08 | 27.69 ± 0.08 | 27.81 ± 0.08 | 11.44 ± 0.05 | 24.72 ± 0.07 | 8019 ± 0 |
-| paged_kernel_graphs_packed_gqa_rule_fused | 3006.7 ± 6.7 | 35.84 ± 0.08 | 14.63 ± 0.01 | 25.77 ± 0.05 | 27.72 ± 0.06 | 27.90 ± 0.06 | 11.44 ± 0.01 | 24.88 ± 0.04 | 8019 ± 0 |
-| vllm_shipped | 3532.0 ± 16.8 | 42.01 ± 0.26 | 12.55 ± 0.31 | 22.04 ± 0.13 | 23.62 ± 0.14 | 23.81 ± 0.15 | 9.82 ± 0.44 | 21.35 ± 0.13 | 22748 ± 0 |
-| vllm_matched | 3634.6 ± 14.4 | 43.31 ± 0.39 | 12.14 ± 0.15 | 21.30 ± 0.22 | 22.88 ± 0.23 | 23.09 ± 0.20 | 9.50 ± 0.10 | 20.65 ± 0.25 | 9106 ± 0 |
+| paged_kernel_graphs_packed_gqa_rule | 103.3 | 103.30 | 4.73 | 8.80 | 9.54 | 9.68 | 4.73 | 9.54 | 4534 |
+| paged_kernel_graphs_packed_gqa_rule_mixed | 76.2 | 76.17 | 6.23 | 11.38 | 12.92 | 13.13 | 6.23 | 12.92 | 4585 |
+| vllm_shipped | 136.8 | 136.79 | 3.74 | 6.66 | 7.20 | 7.31 | 3.74 | 7.20 | 23125 |
+| vllm_matched | 136.4 | 136.40 | 3.78 | 6.38 | 7.31 | 7.33 | 3.78 | 7.31 | 6236 |
 
-Source: [`bench/results/bench_vllm_20261227T062955Z.json`](bench/results/bench_vllm_20261227T062955Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=1, 1 reps, bfloat16, greedy, NVIDIA L4, git `aa33145`
+Source: [`bench/results/bench_vllm_20261230T201758Z.json`](bench/results/bench_vllm_20261230T201758Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=128, 3 reps, bfloat16, greedy, NVIDIA L4, git `0e888d8`
 
 | engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
 |---|---|---|---|---|---|---|---|---|---|
-| paged_kernel_graphs_packed_gqa_rule | 104.7 | 104.67 | 4.63 | 9.55 | 9.55 | 9.55 | 4.63 | 9.55 | 7549 |
-| paged_kernel_graphs_packed_gqa_rule_fused | 104.3 | 104.34 | 4.65 | 9.58 | 9.58 | 9.58 | 4.65 | 9.58 | 7549 |
-| vllm_shipped | 131.1 | 131.10 | 4.24 | 6.93 | 7.63 | 7.63 | 4.24 | 7.63 | 22748 |
-| vllm_matched | 142.3 | 142.35 | 3.63 | 6.60 | 7.03 | 7.03 | 3.63 | 7.03 | 9106 |
+| paged_kernel_graphs_packed_gqa_rule | 3180.3 ± 20.4 | 37.97 ± 0.24 | 13.77 ± 0.05 | 24.29 ± 0.14 | 26.22 ± 0.17 | 26.34 ± 0.17 | 10.89 ± 0.03 | 23.41 ± 0.13 | 8019 ± 0 |
+| paged_kernel_graphs_packed_gqa_rule_mixed | 3596.5 ± 20.8 | 42.88 ± 0.25 | 12.11 ± 0.08 | 21.17 ± 0.13 | 23.11 ± 0.13 | 23.32 ± 0.14 | 9.77 ± 0.06 | 20.43 ± 0.12 | 9617 ± 0 |
+| vllm_shipped | 3544.6 ± 39.5 | 42.31 ± 0.76 | 12.66 ± 0.45 | 21.84 ± 0.44 | 23.44 ± 0.48 | 23.64 ± 0.43 | 10.06 ± 0.47 | 21.17 ± 0.44 | 22751 ± 0 |
+| vllm_matched | 3568.8 ± 29.1 | 42.77 ± 0.35 | 12.32 ± 0.29 | 21.57 ± 0.19 | 23.15 ± 0.19 | 23.38 ± 0.19 | 9.72 ± 0.29 | 20.90 ± 0.20 | 9109 ± 0 |
+
+Source: [`bench/results/bench_vllm_20261230T201758Z.json`](bench/results/bench_vllm_20261230T201758Z.json) · workload `dolly15k`, N=1000, B=128, max_new_tokens=1, 1 reps, bfloat16, greedy, NVIDIA L4, git `0e888d8`
+
+| engine | output tok/s | req/s | latency p50 (s) | p90 | p99 | max | TTFT p50 (s) | TTFT p99 | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| paged_kernel_graphs_packed_gqa_rule | 105.9 | 105.91 | 4.60 | 9.44 | 9.44 | 9.44 | 4.60 | 9.44 | 7549 |
+| paged_kernel_graphs_packed_gqa_rule_mixed | 77.2 | 77.20 | 6.17 | 11.25 | 12.75 | 12.95 | 6.17 | 12.75 | 9072 |
+| vllm_shipped | 139.7 | 139.72 | 3.70 | 6.73 | 7.16 | 7.16 | 3.70 | 7.16 | 22751 |
+| vllm_matched | 139.5 | 139.48 | 3.69 | 6.74 | 7.17 | 7.17 | 3.69 | 7.17 | 9109 |
 
 
 ### Whole prompts riding on decode steps (stage 3a)

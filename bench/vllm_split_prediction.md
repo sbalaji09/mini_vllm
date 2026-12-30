@@ -44,3 +44,25 @@ The last row re-measures 3b's result in a new round, with the 3b round's mean ±
   efficiency, and I'd report it as such.
 
 **Budget:** smoke about 8 GPU-min, round about 25 GPU-min, within the 35 allotted.
+
+## Result (2026-12-30): every ratio inside its range
+
+The round ran in 27.4 GPU-min, detached, from a clean tree at 0e888d8
+([round](results/bench_vllm_20261230T201758Z.json)). Each side was written as it finished:
+[engine](results/bench_vllm_part_engine_20261230T200253Z.json),
+[shipped](results/bench_vllm_part_vllm_shipped_20261230T201029Z.json),
+[matched](results/bench_vllm_part_vllm_matched_20261230T201758Z.json).
+[The smoke](results/bench_smoke_vllm_20261230T052543Z.json) took 10.6 more GPU-min, about 38 in all.
+
+| | predicted | measured (mean; per rep) |
+|---|---|---|
+| default ÷ shipped, B=32 / B=128 | 77% (73-81) / 89% (85-93) | 77% (76.5-78.3) / 90% (89.1-90.2) |
+| default ÷ matched | 79% (75-83) / 87% (83-91) | 78% / 89% |
+| split ÷ shipped | 83% (79-87) / 100% (96-104) | **85%** (83.3-85.8) / **101%** (100.7-102.1) |
+| split ÷ matched | 86% (82-90) / 97% (93-101) | 85% / 101% (99.4-102.2), at the range's top |
+| split ÷ default, same round | +8.8% (+7.5 to +10.1) / +12.1% (+10.8 to +13.4) | +9.1% / +13.1% |
+
+Output tokens: the split engine produced 84,600 and 83,869, against vLLM shipped's 83,810 and
+83,775 (within 0.9%), so the falsifier did not fire. vLLM shipped ran 0.5% faster at B=32 and
+0.4% faster at B=128 than on Dec 27, and the default 3.1% and 5.6% faster (the lean host side
+plus host drift).
