@@ -498,7 +498,9 @@ def _prefill_lines(doc):
         for e, rs in ((e, rs) for (rate, e), rs in group(b["runs"]).items()):
             r = rs[0]
             real = sum(x["prompt_tokens"] for x in r["records"])
-            if "phases" in r:
+            if "phases" in r and "mixed_steps" in r["phases"]:
+                lines.append(f"| {c['max_batch_size']} | {kind} | {e} | – | – | {real:,} | 1.00 | rides decode steps | – |")
+            elif "phases" in r:
                 ph = r["phases"]
                 if "prefill_forwards" in ph:
                     run, fw, how = ph["prefill_tokens_run"], len(ph["prefill_forwards"]), "logged"
@@ -556,6 +558,10 @@ def _gap_split(full, prefill):
         for e in _mine(b["config"]["engines"]):
             mine = g[(None, e)]
             gap = span(mine) - span(ship)
+            if "mixed_steps" in mine[0]["phases"]:
+                # its prefill rides decode steps, like vLLM's: no in-run prefill time to split off
+                out.append(f"B={B}, {e}: gap {gap:.1f} s (prefill rides decode steps, not separable)")
+                continue
             pf = statistics.mean(r["phases"]["admit_s"] for r in mine) - vpf
             out.append(f"B={B}, {e}: gap {gap:.1f} s = prefill {pf:.1f} s ({100 * pf / gap:.0f}%) + decode {gap - pf:.1f} s "
                        f"({100 * (gap - pf) / gap:.0f}%)")

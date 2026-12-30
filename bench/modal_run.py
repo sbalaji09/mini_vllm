@@ -54,8 +54,8 @@ PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
 # Sizes come from the smoke run's measured speeds, to stay inside a ~2 GPU-hour budget.
 # paged_gather is left out of the N=1000 run: at ~85 tok/s one rep alone costs ~16 GPU-min,
 # and its README claim was made on the legacy config, which runs it 3 times.
-# the default, and prompts split across decode steps through K6 (stage 3b, min_admit=1)
-VLLM_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1")
+# the default, and prompts split across decode steps through K6 (stage 3b, the min_admit rule)
+VLLM_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_rule_mixed")
 MIXED_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_rule_mixed",
                        "paged_kernel_graphs_packed_gqa_mixed_m1")
 BUDGET_SWEEP = ("paged_kernel_graphs_packed_gqa_mixed_m1_b128", "paged_kernel_graphs_packed_gqa_mixed_m1_b512")
@@ -235,12 +235,12 @@ def run_job(job: str, specs: list):
 
 
 @app.function(gpu="L4", image=vllm_image, volumes={"/root/.cache/huggingface": hf_cache}, timeout=2 * 3600)
-def run_vllm(specs: list, ids: list):
+def run_vllm(specs: list, ids: list, configs: tuple):
     t_start = time.time()
     sys.path.insert(0, "/root/mini_vllm/bench")
     import vllm_baseline
     from results_io import env_info
-    out = vllm_baseline.run(specs, ids)
+    out = vllm_baseline.run(specs, ids, configs)
     hf_cache.commit()
     return {**out, "env": env_info(), "container_s": time.time() - t_start}
 
@@ -270,8 +270,18 @@ def main(job: str = "smoke"):
         specs = [dict(specs[0], ckpt_dir=f"/ckpt/{job}-{git['sha'][:12]}")]
     out = run_job.remote(job, specs)
     if job in ("vllm", "smoke_vllm"):
-        # after the engine, not beside it: vLLM needs the token ids the engine's harness built
-        merge_vllm(out, run_vllm.remote(specs, out.pop("prompt_ids")))
+        # After the engine, not beside it: vLLM needs the token ids the engine's harness built.
+        # Each side is its own call and is written as it finishes (bench_<job>_part_<side>_*.json,
+        # which report.py's bench_<job>_<digits> glob skips), so a run cut short keeps what it
+        # finished; launch with `modal run --detach` so a local disconnect doesn't stop the app.
+        import vllm_baseline
+        ids = out.pop("prompt_ids")
+        print(f"wrote {write_result(f'bench_{job}_part_engine', out, git=git)}", flush=True)
+        parts = []
+        for cfg in ("vllm_shipped", "vllm_matched"):
+            parts.append(run_vllm.remote(specs, ids, (cfg,)))
+            print(f"wrote {write_result(f'bench_{job}_part_{cfg}', parts[-1], git=git)}", flush=True)
+        merge_vllm(out, vllm_baseline.combine(parts))
         out["container_s"] += out["vllm"]["container_s"]
     out["local_wall_s"] = time.time() - t
     traces = out.get("profile", {}).pop("traces_gz_b64", {})
