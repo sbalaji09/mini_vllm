@@ -1,0 +1,84 @@
+{
+ "name": "bench_host_seeded_bugs",
+ "written_utc": "20270101T032921Z",
+ "git": {
+  "sha": "030deff75f1fca44f2d80977a19db994a48550bb",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "runs": {
+  "none (clean)": {
+   "pytest_exit": 0,
+   "summary": "6 passed, 17 deselected in 37.18s",
+   "failed": []
+  },
+  "block table one block short": {
+   "pytest_exit": 1,
+   "summary": "5 failed, 1 passed, 17 deselected in 17.06s",
+   "failed": [
+    [
+     "test_cuda_graph_logits_vs_eager[8-k3]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[8-k5]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[6-k3]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[6-k5]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_long_prompt_alone_through_mixed_graphs",
+     "AssertionError: divergences that are not bf16 ties: [{'prompt': 0, 'a_len': 31, 'b_len': 32, 'first_divergence': 18, 'a_token': 431, 'b_token': 19858, 'a_logit': 11.0625, 'b_logit': 9.0625, 'ref_logit_gap': 2.0, 'tie_bound': 0.125, 'ref_top1': 320}]"
+    ]
+   ]
+  },
+  "last-token ids reversed": {
+   "pytest_exit": 1,
+   "summary": "4 failed, 2 passed, 17 deselected in 17.59s",
+   "failed": [
+    [
+     "test_cuda_graph_logits_vs_eager[8-k3]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[8-k5]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[6-k3]",
+     "assert 0 == 16"
+    ],
+    [
+     "test_cuda_graph_logits_vs_eager[6-k5]",
+     "assert 0 == 16"
+    ]
+   ]
+  },
+  "padding rows keep stale block tables": {
+   "pytest_exit": 1,
+   "summary": "1 failed, 5 passed, 17 deselected in 16.83s",
+   "failed": [
+    [
+     "test_cuda_graph_padding_rows_after_shrink",
+     "AssertionError: assert (False)"
+    ]
+   ]
+  },
+  "fill doesn't wait for the last call's input copies": {
+   "pytest_exit": 1,
+   "summary": "1 failed, 5 passed, 17 deselected in 16.31s",
+   "failed": [
+    [
+     "test_long_prompt_alone_through_mixed_graphs",
+     "AssertionError: divergences that are not bf16 ties: [{'prompt': 0, 'a_len': 32, 'b_len': 9, 'first_divergence': 0, 'a_token': 16, 'b_token': 220, 'a_logit': 21.5, 'b_logit': 12.8125, 'ref_logit_gap': 8.6875, 'tie_bound': 0.25, 'ref_top1': 16}]"
+    ]
+   ]
+  }
+ }
+}

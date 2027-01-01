@@ -14,9 +14,10 @@ def test_default_min_admit_is_the_measured_best_at_both_measured_batch_sizes():
 
 def _engine_with_free_slots(free, B=128):
     """B=128 engine (min_admit 8 by default) with B - free fake rows running, each reserving no
-    further KV blocks, and _prefill recording what it would prefill."""
+    further KV blocks, and _prefill recording what it would prefill (the separate prefill path, so
+    admissions are visible there; the rule is the same with mixed steps)."""
     from paged_kernel_engine import PagedKernelEngine
-    eng = PagedKernelEngine(max_batch_size=B, num_blocks=256, cuda_graphs=False)
+    eng = PagedKernelEngine(max_batch_size=B, num_blocks=256, cuda_graphs=False, mixed_budget=None)
     eng.running = [SimpleNamespace(table=SimpleNamespace(length=16, block_ids=[0]), max_new_tokens=1,
                                    output_ids=[0]) for _ in range(B - free)]
     eng.prefilled = []

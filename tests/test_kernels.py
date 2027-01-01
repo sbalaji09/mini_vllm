@@ -296,3 +296,93 @@ def test_sampler_mixed_batch_matches_its_parts():
     assert torch.equal(ids[greedy], k_ids[greedy]) and torch.equal(lps[greedy], k_lps[greedy])
     alone_ids, alone_lps = pke.sample(logits[sampled], [reqs()[i] for i in sampled])
     assert torch.equal(ids[sampled], alone_ids) and torch.equal(lps[sampled], alone_lps)
+
+
+# K6: K5 for a prompt chunk's causal queries. Segments (start, len) put chunks at position 0 and
+# after earlier chunks, on and off block edges (15/16/17, 33), within one tile and across many
+# (256 tokens after 100), and late in a long sequence.
+K6_SEGMENTS = [(0, 1), (0, 16), (0, 17), (15, 1), (16, 16), (33, 40), (100, 256), (500, 7), (1000, 128), (2000, 48)]
+
+
+def _k6_case(dtype, segments=K6_SEGMENTS, seed=0):
+    hq, hkv, d, blk = 12, 2, 128, 16
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    nb = [math.ceil((s + n) / blk) for s, n in segments]
+    num_blocks = sum(nb) + 8
+    perm = torch.randperm(num_blocks, device="cuda", generator=g).to(torch.int32)
+    bt = torch.zeros(len(segments), max(nb), dtype=torch.int32, device="cuda")
+    cur = 0
+    for i, n in enumerate(nb):
+        bt[i, :n] = perm[cur:cur + n]
+        cur += n
+    k_pool = torch.randn(num_blocks, hkv, blk, d, device="cuda", generator=g).to(dtype)
+    v_pool = torch.randn(num_blocks, hkv, blk, d, device="cuda", generator=g).to(dtype)
+    lens = [n for _, n in segments]
+    q = torch.randn(sum(lens), hq, d, device="cuda", generator=g).to(dtype)
+    i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device="cuda")
+    offs = [sum(lens[:i]) for i in range(len(lens))]
+    return q, k_pool, v_pool, bt, i32([s for s, _ in segments]), i32(lens), i32(offs), hkv, d ** -0.5
+
+
+def _k6_reference(q, k_pool, v_pool, bt, starts, lens, offs, hkv, scale, sdpa_bf16=False):
+    """Each segment's queries against its gathered K/V, causal at an offset: in fp32 (the
+    reference) or as PyTorch's own bf16 SDPA on the same inputs."""
+    import torch.nn.functional as F
+    T, hq, d = q.shape
+    out = torch.zeros(T, hq, d, device="cuda", dtype=torch.bfloat16 if sdpa_bf16 else torch.float32)
+    for i in range(bt.shape[0]):
+        s, n, o = int(starts[i]), int(lens[i]), int(offs[i])
+        L = s + n
+        ids = bt[i, :math.ceil(L / k_pool.shape[2])].long()
+        k = k_pool[ids].permute(1, 0, 2, 3).reshape(hkv, -1, d)[:, :L].repeat_interleave(hq // hkv, 0)
+        v = v_pool[ids].permute(1, 0, 2, 3).reshape(hkv, -1, d)[:, :L].repeat_interleave(hq // hkv, 0)
+        causal = torch.arange(L, device="cuda")[None, :] <= (s + torch.arange(n, device="cuda"))[:, None]
+        qs = q[o:o + n].transpose(0, 1)
+        if sdpa_bf16:
+            out[o:o + n] = F.scaled_dot_product_attention(qs[None], k[None], v[None], attn_mask=causal,
+                                                          scale=scale)[0].transpose(0, 1)
+        else:
+            sc = torch.einsum("htd,hld->htl", qs.float(), k.float()) * scale
+            p = torch.softmax(sc.masked_fill(~causal[None], float("-inf")), -1)
+            out[o:o + n] = torch.einsum("htl,hld->thd", p, v.float())
+    return out
+
+
+def test_k6_prefill_fp32(measure):
+    from paged_attention import paged_prefill_gqa
+    case = _k6_case(torch.float32)
+    got = paged_prefill_gqa(*case)
+    ref = _k6_reference(*case)
+    measure.update(_err(got, ref), dtype="float32", atol=1e-3)
+    assert torch.allclose(got, ref, atol=1e-3)
+
+
+def test_k6_prefill_bf16_vs_fp32_reference(measure):
+    """K6 rounds p to bf16 before P @ V, as K5 does; its reference is PyTorch's bf16 SDPA on the same
+    gathered inputs, which it must match within K3's BF16_VS_SDPA_FACTOR."""
+    from paged_attention import paged_prefill_gqa
+    q, k_pool, v_pool, *rest = _k6_case(torch.bfloat16)
+    ref = _k6_reference(q.float(), k_pool.float(), v_pool.float(), *rest)
+    got = paged_prefill_gqa(q, k_pool, v_pool, *rest)
+    sdpa = _k6_reference(q, k_pool, v_pool, *rest, sdpa_bf16=True)
+    kernel_err, sdpa_err = _err(got, ref), _err(sdpa, ref)
+    measure.update(kernel=kernel_err, sdpa_bf16=sdpa_err)
+    assert got.dtype == torch.bfloat16
+    assert torch.isfinite(got.float()).all()
+    for key in ("max_abs", "mean_abs"):
+        assert kernel_err[key] <= BF16_VS_SDPA_FACTOR * sdpa_err[key], key
+
+
+def test_k6_padding_tokens_and_segments():
+    """A graph's padding: tokens outside every segment come out 0, an empty segment touches nothing,
+    and the real tokens' output is bit-identical to the unpadded call's."""
+    from paged_attention import paged_prefill_gqa
+    q, k_pool, v_pool, bt, starts, lens, offs, hkv, scale = _k6_case(torch.bfloat16)
+    plain = paged_prefill_gqa(q, k_pool, v_pool, bt, starts, lens, offs, hkv, scale)
+    T = q.shape[0]
+    qp = torch.cat((q, torch.randn(9, *q.shape[1:], device="cuda").to(q.dtype)))
+    pad = lambda x, v: torch.cat((x, torch.tensor([v], dtype=x.dtype, device="cuda")))
+    got = paged_prefill_gqa(qp, k_pool, v_pool, torch.cat((bt, bt[:1])), pad(starts, 0), pad(lens, 0), pad(offs, T),
+                            hkv, scale)
+    assert torch.equal(got[:T], plain)
+    assert not got[T:].any()

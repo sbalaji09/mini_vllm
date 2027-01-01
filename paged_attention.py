@@ -382,6 +382,95 @@ def paged_decode_gqa(q, k_pool, v_pool, block_tables, seq_lens, n_kv_heads, scal
     return o
 
 
+# K6: K5 for multi-token causal queries, the attention of a prompt chunk riding on a decode step.
+# A segment is one prompt's chunk: q_len query tokens at positions q_start .. q_start + q_len - 1
+# of a sequence whose K/V for positions 0 .. q_start + q_len - 1 is in the pool (the earlier
+# chunks', and this chunk's own, written before the kernel runs). One program per (segment, KV
+# head, BLOCK_M query tokens): its BLOCK_M x GROUP query rows score each K/V tile once with tensor-
+# core dots, as K5's GROUP rows do, under the causal mask key position <= query position.
+@triton.jit
+def paged_prefill_gqa_kernel(q_ptr, k_pool_ptr, v_pool_ptr, o_ptr, bt_ptr, start_ptr, len_ptr, qoff_ptr, scale,
+                             stride_qt, stride_qh, stride_qd,
+                             stride_ot, stride_oh, stride_od,
+                             stride_btr,
+                             stride_blk, stride_h, stride_t, stride_d,
+                             GROUP: tl.constexpr, BLOCK_G: tl.constexpr, BLOCK_M: tl.constexpr,
+                             BLOCK_SIZE: tl.constexpr, TILE_BLOCKS: tl.constexpr, HEAD_DIM: tl.constexpr,
+                             FP32_DOT: tl.constexpr):
+    seg = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    m_tile = tl.program_id(2)
+    q_len = tl.load(len_ptr + seg)
+    if m_tile * BLOCK_M < q_len:
+        q_start = tl.load(start_ptr + seg)
+        q_off = tl.load(qoff_ptr + seg)
+        rows = tl.arange(0, BLOCK_M * BLOCK_G)
+        t = m_tile * BLOCK_M + rows // BLOCK_G           # query token within the chunk
+        g = rows % BLOCK_G
+        valid = (g < GROUP) & (t < q_len)
+        heads = kv_head * GROUP + g
+        offs_d = tl.arange(0, HEAD_DIM)
+        q = tl.load(q_ptr + (q_off + t)[:, None] * stride_qt + heads[:, None] * stride_qh + offs_d[None, :] * stride_qd,
+                    mask=valid[:, None], other=0.0)                  # [BLOCK_M * BLOCK_G, D]
+        if FP32_DOT:
+            q = q.to(tl.float32)
+        q_pos = q_start + t
+        kv_end = q_start + tl.minimum(q_len, (m_tile + 1) * BLOCK_M)   # this tile's last query sees keys < kv_end
+        bt_row = bt_ptr + seg * stride_btr
+        TILE: tl.constexpr = TILE_BLOCKS * BLOCK_SIZE
+        offs_t = tl.arange(0, TILE)
+        m = tl.full([BLOCK_M * BLOCK_G], -float("inf"), tl.float32)
+        l = tl.zeros([BLOCK_M * BLOCK_G], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M * BLOCK_G, HEAD_DIM], dtype=tl.float32)
+        for start in range(0, kv_end, TILE):
+            tok = start + offs_t
+            mask_t = tok < kv_end
+            phys = tl.load(bt_row + tok // BLOCK_SIZE, mask=mask_t, other=0)
+            kv_rows = phys[:, None] * stride_blk + kv_head * stride_h + (tok % BLOCK_SIZE)[:, None] * stride_t \
+                + offs_d[None, :] * stride_d
+            k = tl.load(k_pool_ptr + kv_rows, mask=mask_t[:, None], other=0.0)   # [TILE, D]
+            v = tl.load(v_pool_ptr + kv_rows, mask=mask_t[:, None], other=0.0)
+            if FP32_DOT:
+                scores = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee") * scale
+            else:
+                scores = tl.dot(q, tl.trans(k)) * scale
+            # every row keeps key 0 (q_pos >= 0), so no row is all -inf
+            scores = tl.where(mask_t[None, :] & (tok[None, :] <= q_pos[:, None]), scores, -float("inf"))
+            m_new = tl.maximum(m, tl.max(scores, axis=1))
+            p = tl.exp(scores - m_new[:, None])
+            corr = tl.exp(m - m_new)
+            l = l * corr + tl.sum(p, axis=1)
+            if FP32_DOT:
+                acc = acc * corr[:, None] + tl.dot(p, v.to(tl.float32), input_precision="ieee")
+            else:
+                acc = acc * corr[:, None] + tl.dot(p.to(v.dtype), v)
+            m = m_new
+        o = acc / l[:, None]
+        tl.store(o_ptr + (q_off + t)[:, None] * stride_ot + heads[:, None] * stride_oh + offs_d[None, :] * stride_od, o,
+                 mask=valid[:, None])
+
+
+def paged_prefill_gqa(q, k_pool, v_pool, block_tables, q_start, q_len, q_off, n_kv_heads, scale, tile_blocks=2):
+    """q [T, n_q_heads, D]: the step's prompt tokens back to back. Segment s is q[q_off[s] : q_off[s] +
+    q_len[s]], positions q_start[s] onward of the sequence with block table block_tables[s]; a segment
+    of length 0 is padding. Returns [T, n_q_heads, D]; rows outside every segment are 0."""
+    T, n_q_heads, head_dim = q.shape
+    group = n_q_heads // n_kv_heads
+    fp32 = q.dtype == torch.float32
+    block_m = 8 if fp32 else 16     # fp32 tiles of 16 tokens x 8 head slots do not fit in shared memory
+    o = torch.zeros_like(q)
+    paged_prefill_gqa_kernel[(block_tables.shape[0], n_kv_heads, triton.cdiv(T, block_m))](
+        q, k_pool, v_pool, o, block_tables, q_start, q_len, q_off, scale,
+        q.stride(0), q.stride(1), q.stride(2),
+        o.stride(0), o.stride(1), o.stride(2),
+        block_tables.stride(0),
+        k_pool.stride(0), k_pool.stride(1), k_pool.stride(2), k_pool.stride(3),
+        GROUP=group, BLOCK_G=triton.next_power_of_2(group), BLOCK_M=block_m, BLOCK_SIZE=k_pool.shape[2],
+        TILE_BLOCKS=tile_blocks, HEAD_DIM=head_dim, FP32_DOT=fp32, num_stages=1, num_warps=8,
+    )
+    return o
+
+
 # K4: per row of logits, the argmax and its log-softmax value, in one pass over the row. The
 # sampler needs both every step for every greedy row; doing it in torch materializes an fp32 copy
 # of [rows, vocab] and a log_softmax of it. Here each program streams one row in BLOCK-wide

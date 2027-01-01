@@ -54,7 +54,8 @@ def engine_first_token(prompts, **engine_kw):
 
     pke.sample = spy
     try:
-        eng = pke.PagedKernelEngine(**engine_kw)
+        # the separate prefill path: each sample() call is one prefill's first tokens
+        eng = pke.PagedKernelEngine(**{"mixed_budget": None, **engine_kw})
         reqs = [eng.submit(p, max_new_tokens=1) for p in prompts]
         eng.run()
     finally:
@@ -178,7 +179,9 @@ def entropy_curve(prompts, group, cap, micro_batch, width, top):
     from engine import model
     from kv_cache import BLOCK_SIZE
     B = min(128, group * len(prompts))
-    eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * -(-(max(map(len, prompts)) + cap) // BLOCK_SIZE) + 2)
+    # the separate prefill path this study measures (with mixed steps, the default, no _prefill runs)
+    eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * -(-(max(map(len, prompts)) + cap) // BLOCK_SIZE) + 2,
+                                mixed_budget=None)
     prefill_sizes, real_prefill = [], eng._prefill
     eng._prefill = lambda g: (prefill_sizes.append(len(g)), real_prefill(g))[1]
     groups = [eng.submit_group(p, group, max_new_tokens=cap, temperature=1.0, seed=i) for i, p in enumerate(prompts)]

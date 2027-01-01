@@ -109,17 +109,22 @@ def test_packed_prefill_matches_single_prompt_prefill(measure):
     assert logit_worst < 5e-4, logit_worst
 
 
-@pytest.mark.parametrize("kw", [{"prefill_batch_tokens": None, "min_admit": 1}, {},
-                                {"prefill_batch_tokens": 8192, "packed_prefill": False}],
-                         ids=["serial", "default_packed", "padded"])
+@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": None, "min_admit": 1, "mixed_budget": None},
+                                {"mixed_budget": None},
+                                {"prefill_batch_tokens": 8192, "packed_prefill": False, "mixed_budget": None}],
+                         ids=["default_mixed", "serial", "packed", "padded"])
 @pytest.mark.parametrize("batch", [1, 4])
 def test_kernel_engine_matches_generate(reference, batch, kw):
     """paged_kernel_engine on CPU runs decode attention through _paged_decode_torch (Triton has
-    no CPU backend); everything else (admission, prefill, K/V writes, stopping) is the GPU code."""
+    no CPU backend); everything else (admission, prefill, K/V writes, stopping) is the GPU code.
+    The default rides prompts on decode steps; the others prefill each admission separately."""
     from paged_kernel_engine import PagedKernelEngine
     got, eng = _run(PagedKernelEngine, batch, num_blocks=512, **kw)
     assert got == reference
     assert eng.kv.allocator.num_free() == 512, "KV blocks leaked"
+    if "mixed_budget" not in kw:
+        assert eng.mixed_budget == 256 and eng.mixed_log and not eng.prefill_log
+        return
     run, real = (sum(x) for x in list(zip(*eng.prefill_log))[:2])
     if batch > 1 and kw.get("prefill_batch_tokens", 2048):
         assert len(eng.prefill_log) == 1   # all four admitted together share one forward
@@ -153,8 +158,9 @@ def test_paged_decode_torch_matches_dense_attention():
         assert torch.allclose(got[r], ref, atol=1e-5), (r, (got[r] - ref).abs().max())
 
 
-@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": 8192, "min_admit": 4, "packed_prefill": False}],
-                         ids=["default_packed", "padded_min4"])
+@pytest.mark.parametrize("kw", [{}, {"mixed_budget": None},
+                                {"prefill_batch_tokens": 8192, "min_admit": 4, "packed_prefill": False, "mixed_budget": None}],
+                         ids=["default_mixed", "packed", "padded_min4"])
 @pytest.mark.parametrize("p", [47, 48])
 def test_admission_reserves_each_sequences_whole_answer(p, kw):
     """Two groups of 4 samples, cap 16. A 47- or 48-token prompt has 2 or 3 full blocks shared
@@ -178,14 +184,15 @@ def test_admission_reserves_each_sequences_whole_answer(p, kw):
     assert run(2 * one_group - 1) == run(64)
 
 
+@pytest.mark.parametrize("kw", [{}, {"mixed_budget": None}], ids=["default_mixed", "separate_prefill"])
 @pytest.mark.parametrize("px", [46, 47])
-def test_admission_keeps_blocks_running_rows_may_still_grow_into(px):
+def test_admission_keeps_blocks_running_rows_may_still_grow_into(px, kw):
     """X (cap 16) is running when Y (32 tokens, cap 16: 3 blocks) arrives. X can still grow into
     a 4th block. With 6 blocks, admitting Y would leave X short later; Y must wait for X."""
     from paged_kernel_engine import PagedKernelEngine
 
     def run(num_blocks):
-        eng = PagedKernelEngine(max_batch_size=2, num_blocks=num_blocks)
+        eng = PagedKernelEngine(max_batch_size=2, num_blocks=num_blocks, **kw)
         x = eng.submit("x", max_new_tokens=16)
         x.prompt_ids = list(range(1000, 1000 + px))
         eng.step()
@@ -198,9 +205,10 @@ def test_admission_keeps_blocks_running_rows_may_still_grow_into(px):
     assert run(6) == run(64)
 
 
-def test_request_that_can_never_fit_raises_and_is_dropped():
+@pytest.mark.parametrize("kw", [{}, {"mixed_budget": None}], ids=["default_mixed", "separate_prefill"])
+def test_request_that_can_never_fit_raises_and_is_dropped(kw):
     from paged_kernel_engine import PagedKernelEngine
-    eng = PagedKernelEngine(max_batch_size=2, num_blocks=4)
+    eng = PagedKernelEngine(max_batch_size=2, num_blocks=4, **kw)
     eng.submit("x", max_new_tokens=64)
     with pytest.raises(RuntimeError, match="can never fit"):
         eng.run()
@@ -209,12 +217,13 @@ def test_request_that_can_never_fit_raises_and_is_dropped():
     assert len(ok.output_ids) == 2
 
 
+@pytest.mark.parametrize("kw", [{}, {"mixed_budget": None}], ids=["default_mixed", "separate_prefill"])
 @pytest.mark.parametrize("p", [32, 31])
-def test_max_new_tokens_one_on_a_block_boundary(p):
+def test_max_new_tokens_one_on_a_block_boundary(p, kw):
     """One new token needs no decode step, so no block beyond the prompt's (round-2 review: the
     extra decode step that max_new_tokens=1 used to run crashed on a full last block)."""
     from paged_kernel_engine import PagedKernelEngine
-    eng = PagedKernelEngine(max_batch_size=2, num_blocks=2)
+    eng = PagedKernelEngine(max_batch_size=2, num_blocks=2, **kw)
     r = eng.submit("x", max_new_tokens=1)
     r.prompt_ids = list(range(1000, 1000 + p))
     eng.run()
@@ -231,8 +240,11 @@ def test_zero_new_tokens_is_rejected():
 
 HAMLET = ("Summarize the plot of Hamlet in one paragraph, covering every act, the main characters, and "
           "the ending, and explain why the play is still performed today.")
-MIXED_PROMPTS = ["Hi.", "Name three primary colors.", "What is 2+2?", TARGET, HAMLET + " " + HAMLET,
-                 HAMLET, OTHERS[2]]
+# The second prompt has its own system message: every other prompt opens with the same ~30-token
+# chat-template prefix, so a chunk reading another prompt's first blocks would see identical K/V.
+MIXED_PROMPTS = ["Hi.", [{"role": "system", "content": "Answer in French."},
+                         {"role": "user", "content": "Name three primary colors."}],
+                 "What is 2+2?", TARGET, HAMLET + " " + HAMLET, HAMLET, OTHERS[2]]
 
 
 def _mixed_run(**kw):
@@ -247,24 +259,27 @@ def _mixed_run(**kw):
 
 
 def test_mixed_steps_match_separate_prefill(measure):
-    """Prompts of at most mixed_budget tokens ride whole on decode steps, packed under a
-    block-diagonal mask; the rest are prefilled as before. In fp32 every request's tokens must equal
-    the engine without mixed steps, and its logprobs must agree to fp32 noise. The schedule is
-    checked too, so the comparison covers what it claims: two prompts sharing one chunk (a mask
-    that crosses prompts, or positions that don't restart, would change the second), riders on a
-    step that also has decode rows, a group (submit_group) riding, and a long prompt through the
-    old prefill path; also a sampled request (seeded) and one that finishes on its first token."""
-    ref, _ = _mixed_run()
-    got, eng = _mixed_run(mixed_budget=72)
+    """Prompts ride on decode steps, 40 prompt tokens per step, FIFO, the last prompt of a step split
+    where the budget ends; a chunk attends through _paged_prefill_torch (K6's CPU twin) to its
+    prompt's K/V in the pool. In fp32 every request's tokens must equal the engine without mixed
+    steps, and its logprobs must agree to fp32 noise. The schedule is checked too, so the comparison
+    covers what it claims: the ~95-token prompt split into chunks starting at 0, 40 and 80 (mid-
+    block), steps holding several chunks, non-final chunks (which must not emit a token), chunks
+    sharing steps with decode rows, a group (submit_group), a sampled request (seeded) and one that
+    finishes on its first token."""
+    ref, _ = _mixed_run(mixed_budget=None)
+    got, eng = _mixed_run(mixed_budget=40)
     lens = [len(r.prompt_ids) for r in got]
-    assert lens[0] + lens[1] <= 72 < lens[4], lens
-    assert max(n for _, _, n in eng.mixed_log) >= 2, eng.mixed_log
-    assert any(rows for rows, _, _ in eng.mixed_log), eng.mixed_log
-    assert len(eng.mixed_log) >= 4 and eng.prefill_log, (eng.mixed_log, eng.prefill_log)
+    assert lens[4] > 80, lens
+    assert not eng.prefill_log
+    assert any(chunks > final for _, _, chunks, final in eng.mixed_log), eng.mixed_log
+    assert max(chunks for _, _, chunks, _ in eng.mixed_log) >= 2, eng.mixed_log
+    assert any(rows for rows, _, _, _ in eng.mixed_log), eng.mixed_log
     assert len(got[-1].output_ids) == 1
     worst = max(abs(a - b) for x, y in zip(ref, got) for a, b in zip(x.logprobs, y.logprobs))
-    # Measured on these 11 sequences: 3.2e-5 max abs (fp32). Seeded bugs (a mask crossing
-    # prompts, positions running on across prompts, logits read one token early) change tokens.
+    # Measured on these 11 sequences: 2.5e-5 max abs (fp32). Seeded bugs (a chunk after the first
+    # at the wrong position, attending before its K/V is written, a non-final chunk emitting a
+    # token, logits read one token early) change tokens.
     measure.update(mixed_steps=eng.mixed_log, max_abs_logprob_diff=worst)
     assert [r.output_ids for r in got] == [r.output_ids for r in ref]
     assert worst < 1e-4, worst

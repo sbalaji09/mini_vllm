@@ -498,7 +498,12 @@ def _prefill_lines(doc):
         for e, rs in ((e, rs) for (rate, e), rs in group(b["runs"]).items()):
             r = rs[0]
             real = sum(x["prompt_tokens"] for x in r["records"])
-            if "phases" in r:
+            if "phases" in r and "mixed_steps" in r["phases"]:
+                # prefill rides decode steps: in-run it is not separable; a prefill-only pass is all prefill
+                t = r["summary"]["span_s"] if kind == "prefill-only" else None
+                lines.append(f"| {c['max_batch_size']} | {kind} | {e} (rides decode steps) | – | {len(r['phases']['mixed_steps'])} steps | "
+                             f"{real:,} | 1.00 | " + (f"{t:.1f} | {1e6 * t / real:.0f} |" if t else "– | – |"))
+            elif "phases" in r:
                 ph = r["phases"]
                 if "prefill_forwards" in ph:
                     run, fw, how = ph["prefill_tokens_run"], len(ph["prefill_forwards"]), "logged"
@@ -556,6 +561,10 @@ def _gap_split(full, prefill):
         for e in _mine(b["config"]["engines"]):
             mine = g[(None, e)]
             gap = span(mine) - span(ship)
+            if "mixed_steps" in mine[0]["phases"]:
+                # its prefill rides decode steps, like vLLM's: no in-run prefill time to split off
+                out.append(f"B={B}, {e}: gap {gap:.1f} s (prefill rides decode steps, not separable)")
+                continue
             pf = statistics.mean(r["phases"]["admit_s"] for r in mine) - vpf
             out.append(f"B={B}, {e}: gap {gap:.1f} s = prefill {pf:.1f} s ({100 * pf / gap:.0f}%) + decode {gap - pf:.1f} s "
                        f"({100 * (gap - pf) / gap:.0f}%)")
@@ -655,6 +664,7 @@ def main():
         ("Continuous vs static at a fixed P99 latency (same engine)", "bench_p99", p99_section),
         ("Kernel engine vs vLLM", "bench_vllm", vllm_section),
         ("Whole prompts riding on decode steps (stage 3a)", "bench_mixed", mixed_section),
+        ("Prompts split across decode steps through K6 (stage 3b)", "bench_split", mixed_section),
         ("Kernel engine profile", "bench_profile", profile_section),
         ("Kernel microbenchmark", "bench_microbench", microbench_section),
         ("Greedy sampler: K4 kernel vs the torch path", "bench_sampler_microbench", sampler_section),

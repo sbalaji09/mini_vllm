@@ -58,18 +58,25 @@ KERNEL_VARIANTS = {
     # ...with decode attention through K5 (one program per sequence and KV head)
     "paged_kernel_graphs_packed_gqa": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 4,
                                        "packed_prefill": True, "gqa_attention": True},
-    # the default configuration as it is now: min_admit None takes default_min_admit(B) (8 at
-    # B=128); paged_kernel_graphs_packed_gqa above pins 4, as the results measured with it did
+    # the default before mixed steps (separate packed prefill forwards): min_admit None takes
+    # default_min_admit(B) (8 at B=128); paged_kernel_graphs_packed_gqa above pins 4, as the results
+    # measured with it did
     "paged_kernel_graphs_packed_gqa_rule": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": None,
                                             "packed_prefill": True, "gqa_attention": True},
     # waiting for 8 / 16 free slots before admitting: fewer, larger prefill forwards (each pays a
     # fixed host floor), at the cost of slots idling meanwhile
-    # whole prompts of at most 256 tokens ride on decode steps (one CUDA graph per batch and chunk
-    # bucket); longer ones are prefilled as before. _m1 admits whenever a slot frees.
+    # prompts ride on decode steps, up to mixed_budget prompt tokens per step, split where the budget
+    # ends (K6; one CUDA graph per batch and chunk bucket). _rule_mixed is the default since Dec 31.
+    # _m1 admits whenever a slot frees. Until stage 3b these names ran whole prompts of <= 256
+    # tokens only (bench_mixed_20261229T020640Z.json).
     "paged_kernel_graphs_packed_gqa_rule_mixed": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": None,
                                                   "packed_prefill": True, "gqa_attention": True, "mixed_budget": 256},
     "paged_kernel_graphs_packed_gqa_mixed_m1": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 1,
                                                 "packed_prefill": True, "gqa_attention": True, "mixed_budget": 256},
+    "paged_kernel_graphs_packed_gqa_mixed_m1_b128": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 1,
+                                                     "packed_prefill": True, "gqa_attention": True, "mixed_budget": 128},
+    "paged_kernel_graphs_packed_gqa_mixed_m1_b512": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 1,
+                                                     "packed_prefill": True, "gqa_attention": True, "mixed_budget": 512},
     "paged_kernel_graphs_packed_gqa_min8": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 8,
                                             "packed_prefill": True, "gqa_attention": True},
     "paged_kernel_graphs_packed_gqa_min16": {"cuda_graphs": True, "prefill_batch_tokens": 2048, "min_admit": 16,
@@ -199,7 +206,7 @@ def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, tem
             phases["idle_s"] += time.perf_counter() - t
             continue
         t = time.perf_counter()
-        if not (static and eng.running):
+        if not (static and (eng.running or pending())):
             eng._admit()
         admitted = stamp()
         t1 = time.perf_counter()

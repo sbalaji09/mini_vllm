@@ -346,8 +346,9 @@ def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, s
     prompts_all = ab.load_prompts(workload, max(batch_sizes))
     for kernel in kernels:
         for B in batch_sizes:
+            # the decode step alone: admission prefills every row before the first step
             eng = pke.PagedKernelEngine(max_batch_size=B, num_blocks=B * 60, cuda_graphs=True,
-                                        gqa_attention=kernel == "k5")
+                                        gqa_attention=kernel == "k5", mixed_budget=None)
             for p in prompts_all[:B]:
                 eng.submit(p, max_new_tokens=512)   # no row reaches the cap while profiling
             eng._admit()
@@ -379,7 +380,7 @@ def graph_breakdown(batch_sizes=(128, 32), workload="dolly15k", warm_steps=40, s
             torch.cuda.empty_cache()
     pke.EOS_IDS = eos
     return {"config": {"batch_sizes": list(batch_sizes), "kernels": list(kernels), "workload": workload, "warm_steps": warm_steps,
-                       "profiled_steps": steps, "engine": "PagedKernelEngine defaults (CUDA graphs, packed prefill)"},
+                       "profiled_steps": steps, "engine": "PagedKernelEngine, CUDA graphs, packed prefill (mixed_budget=None)"},
             "graph_breakdown": out}
 
 

@@ -140,6 +140,16 @@ async def _run_config(name, B, specs, ids):
     return {"args": args, "sampling": SAMPLING, "resolved": resolved}, out
 
 
+def combine(parts):
+    """run() results for one configuration each (one container each, each carrying its env and
+    container_s), merged into the one result run() would return for all of them: per spec, the
+    runs in part order; settings of every part; the first part's env; container_s summed."""
+    return {"version": parts[0]["version"], "env": parts[0]["env"],
+            "settings": {k: v for p in parts for k, v in p["settings"].items()},
+            "runs": [[r for p in parts for r in p["runs"][i]] for i in range(len(parts[0]["runs"]))],
+            "container_s": sum(p["container_s"] for p in parts)}
+
+
 def run(specs, ids, configs=("vllm_shipped", "vllm_matched")):
     """specs: ab_benchmark.bench() kwargs (only B, cap, reps are read); ids: the harness's
     prompt token ids. Returns, per spec index, the vLLM runs and the settings that made them."""

@@ -54,9 +54,11 @@ PREFILL_VARIANTS = ("paged_kernel_graphs", "paged_kernel_graphs_bp",
 # Sizes come from the smoke run's measured speeds, to stay inside a ~2 GPU-hour budget.
 # paged_gather is left out of the N=1000 run: at ~85 tok/s one rep alone costs ~16 GPU-min,
 # and its README claim was made on the legacy config, which runs it 3 times.
-VLLM_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule",)
+# the default, and prompts split across decode steps through K6 (stage 3b, the min_admit rule)
+VLLM_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_rule_mixed")
 MIXED_ROUND_ENGINES = ("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_rule_mixed",
                        "paged_kernel_graphs_packed_gqa_mixed_m1")
+BUDGET_SWEEP = ("paged_kernel_graphs_packed_gqa_mixed_m1_b128", "paged_kernel_graphs_packed_gqa_mixed_m1_b512")
 JOBS = {
     "legacy": [dict(workload="legacy", n=100, B=16, cap=128, engines=ALL, reps=3)],
     "closed": [dict(workload="dolly15k", n=1000, B=32, cap=128,
@@ -136,6 +138,19 @@ JOBS = {
                      engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1")),
                 dict(workload="dolly15k", n=300, B=128, cap=128, reps=3, rates=(10.0, 20.0, 30.0, 36.0, 40.0),
                      engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_rule_mixed"))],
+    # Stage 3b (bench/chunked_prefill_prediction.md): prompts split across steps through K6. Closed
+    # loop at both B with min_admit=1 and the rule; at B=128 also budgets 128 and 512 (closed, and open
+    # at 36 req/s, near capacity) for the TTFT-vs-throughput curve; open loop m1 vs the default.
+    "split": [dict(workload="dolly15k", n=1000, B=32, cap=128, reps=3, engines=MIXED_ROUND_ENGINES),
+              dict(workload="dolly15k", n=1000, B=128, cap=128, reps=3, engines=MIXED_ROUND_ENGINES + BUDGET_SWEEP),
+              dict(workload="dolly15k", n=300, B=32, cap=128, reps=3, rates=(4.0, 8.0, 12.0, 14.0, 16.0),
+                   engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1")),
+              dict(workload="dolly15k", n=300, B=128, cap=128, reps=3, rates=(10.0, 20.0, 30.0, 40.0),
+                   engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1")),
+              dict(workload="dolly15k", n=300, B=128, cap=128, reps=3, rates=(36.0,),
+                   engines=("paged_kernel_graphs_packed_gqa_rule", "paged_kernel_graphs_packed_gqa_mixed_m1") + BUDGET_SWEEP)],
+    "smoke_split": [dict(workload="dolly15k", n=128, B=b, cap=128, reps=1, engines=MIXED_ROUND_ENGINES)
+                    for b in (32, 128)],
     "smoke_mixed": [dict(workload="dolly15k", n=128, B=b, cap=128, reps=1, engines=MIXED_ROUND_ENGINES)
                     for b in (32, 128)]
                    + [dict(workload="dolly15k", n=60, B=32, cap=128, reps=1, rates=(8.0,),
@@ -220,12 +235,12 @@ def run_job(job: str, specs: list):
 
 
 @app.function(gpu="L4", image=vllm_image, volumes={"/root/.cache/huggingface": hf_cache}, timeout=2 * 3600)
-def run_vllm(specs: list, ids: list):
+def run_vllm(specs: list, ids: list, configs: tuple):
     t_start = time.time()
     sys.path.insert(0, "/root/mini_vllm/bench")
     import vllm_baseline
     from results_io import env_info
-    out = vllm_baseline.run(specs, ids)
+    out = vllm_baseline.run(specs, ids, configs)
     hf_cache.commit()
     return {**out, "env": env_info(), "container_s": time.time() - t_start}
 
@@ -255,8 +270,19 @@ def main(job: str = "smoke"):
         specs = [dict(specs[0], ckpt_dir=f"/ckpt/{job}-{git['sha'][:12]}")]
     out = run_job.remote(job, specs)
     if job in ("vllm", "smoke_vllm"):
-        # after the engine, not beside it: vLLM needs the token ids the engine's harness built
-        merge_vllm(out, run_vllm.remote(specs, out.pop("prompt_ids")))
+        # After the engine, not beside it: vLLM needs the token ids the engine's harness built.
+        # Each side is its own call and is written as it finishes (bench_<job>_part_<side>_*.json,
+        # which report.py's bench_<job>_<digits> glob skips), so a run cut short keeps what it
+        # finished (the side in flight is lost if the local client dies: its result returns to the
+        # client); launch with `modal run --detach` so a local heartbeat failure doesn't stop the app.
+        import vllm_baseline
+        ids = out.pop("prompt_ids")
+        print(f"wrote {write_result(f'bench_{job}_part_engine', out, git=git)}", flush=True)
+        parts = []
+        for cfg in ("vllm_shipped", "vllm_matched"):
+            parts.append(run_vllm.remote(specs, ids, (cfg,)))
+            print(f"wrote {write_result(f'bench_{job}_part_{cfg}', parts[-1], git=git)}", flush=True)
+        merge_vllm(out, vllm_baseline.combine(parts))
         out["container_s"] += out["vllm"]["container_s"]
     out["local_wall_s"] = time.time() - t
     traces = out.get("profile", {}).pop("traces_gz_b64", {})

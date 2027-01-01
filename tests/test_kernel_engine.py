@@ -200,18 +200,20 @@ def test_cuda_graph_engine_vs_eager(measure):
 
 def test_mixed_engine_vs_unmixed(measure):
     """The default engine with and without mixed steps (mixed_budget=256), both on CUDA graphs:
-    riders go through the padded mixed graphs, siblings excepted, so a padding or row-indexing bug
-    in the graphed path shows up here. Batch shapes differ between the two, so tokens may diverge
+    prompt chunks go through the padded mixed graphs and K6, so a padding, row-indexing or chunk-
+    continuation bug in the graphed path shows up here. Batch shapes differ between the two, so tokens may diverge
     only at bf16 ties; every KV block must come back."""
     from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(T2B_PROMPTS)
-    plain = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, min_admit=1), prompts)
+    plain = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, min_admit=1, mixed_budget=None),
+                    prompts)
     eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, min_admit=1, mixed_budget=256)
     free0 = eng.kv.allocator.num_free()
     mixed = _greedy(eng, prompts)
     assert eng.kv.allocator.num_free() == free0, "KV blocks leaked"
-    assert eng.mixed_log and eng.mixed_log[0][0] == 0, eng.mixed_log[:3]   # riders on an empty batch first
-    assert max(n for _, _, n in eng.mixed_log) >= 2 and any(rows for rows, _, _ in eng.mixed_log)
+    assert eng.mixed_log and eng.mixed_log[0][0] == 0, eng.mixed_log[:3]   # chunks on an empty batch first
+    assert max(n for _, _, n, _ in eng.mixed_log) >= 2 and any(rows for rows, _, _, _ in eng.mixed_log)
+    assert any(n > final for _, _, n, final in eng.mixed_log), eng.mixed_log   # prompts were split
     _summarize_divergence(measure, _divergence_report(prompts, plain, mixed),
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP, mixed_steps=len(eng.mixed_log))
 
@@ -283,12 +285,33 @@ def test_cuda_graph_padding_rows_after_shrink():
         assert torch.equal(k[retired], k0) and torch.equal(v[retired], v0)
 
 
+def test_long_prompt_alone_through_mixed_graphs(measure):
+    """One ~900-token prompt on an idle graphed engine: its first three steps carry only non-final
+    chunks, so nothing is sampled and no .tolist() syncs the stream. Each step's graph inputs must
+    still be copied before the next step refills their pinned host buffers, or a chunk runs with the
+    next chunk's tokens. Against the separate-prefill path, divergence only at bf16 ties."""
+    from paged_kernel_engine import PagedKernelEngine
+    from engine import tok
+    prompt = tok.decode(tok(" ".join(_dolly(40)))["input_ids"][:880])   # ~900 tokens with the chat template
+    out = {}
+    for name, kw in (("plain", {"mixed_budget": None}), ("mixed", {})):
+        eng = PagedKernelEngine(max_batch_size=4, num_blocks=512, **kw)
+        r = eng.submit(prompt, max_new_tokens=32)
+        eng.run()
+        out[name] = r.output_ids
+        if name == "mixed":
+            assert [c for _, _, c, f in eng.mixed_log[:3]] == [1, 1, 1] and not any(f for *_, f in eng.mixed_log[:3])
+    _summarize_divergence(measure, _divergence_report([prompt], [out["plain"]], [out["mixed"]]))
+
+
 @pytest.mark.parametrize("rows", [0, 5])
 def test_mixed_graph_vs_eager(rows):
-    """One mixed step (decode rows plus two whole prompts riding) replayed from its graph and run
-    eager on the same padded inputs, on two identically filled pools: same kernels at the same
-    shapes, so logits and every K/V the step writes must be bit-identical. rows=0: prompts ride
-    with no decode rows (a one-row bucket of padding)."""
+    """Two mixed steps, each replayed from its graph and run eager on the same padded inputs, on two
+    identically filled pools. Step 1 carries the first chunk of two prompts, step 2 the rest (chunks
+    starting mid-block, attending to step 1's K/V through K6). Same kernels at the same shapes, so
+    logits and every K/V a step writes must be bit-identical. rows=0: chunks with no decode rows (a
+    one-row bucket of padding)."""
+    from types import SimpleNamespace
     import paged_kernel_engine as pke
     pools = [pke._new_pool(num_blocks=512) for _ in range(2)]
     graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048, attn=pke.paged_decode_gqa,
@@ -296,9 +319,9 @@ def test_mixed_graph_vs_eager(rows):
     pools[0].allocator.allocate()          # mirror the scratch block so block ids line up
     prompts = _dolly(rows + 8)
     riders = [_ids(p)[0].tolist() for p in prompts[rows:]]
-    riders = [r for r in riders if len(r) <= 60][:2]
-    assert len(riders) == 2 and sum(map(len, riders)) > 64, [len(r) for r in riders]   # the 128 bucket, padded
-    tables, p_tables, last = [[], []], [[], []], []
+    riders = [r for r in riders if 60 <= len(r) <= 120][:2]
+    assert len(riders) == 2, [len(r) for r in riders]
+    tables, req, last = [[], []], [[], []], []
     with torch.no_grad():
         for p in prompts[:rows]:
             out = pke.model(input_ids=_ids(p), use_cache=True)
@@ -306,22 +329,26 @@ def test_mixed_graph_vs_eager(rows):
                 tables[side].append(pke.scatter_prompt(pools[side], out.past_key_values))
             last.append(out.logits[0, -1].argmax().item())
         for side in (0, 1):
-            for t in tables[side]:
-                assert t.append_token()
             for r in riders:
-                p_tables[side].append(pools[side].new_table())
-                assert p_tables[side][-1].reserve(len(r))
-        key = graphs.fill(last, tables[0], riders, p_tables[0])
-        Rb = key[0]
-        dev = [h.cuda() for h in (*graphs.host[Rb], *graphs.host[key])]
-        e = pke._mixed_forward(pools[0], *dev, pke.paged_decode_gqa)
-        e = torch.cat((e[:rows], e[Rb:Rb + 2]))
-        g = graphs(last, tables[1], riders, p_tables[1])
-        assert torch.equal(e, g)
-        written = torch.tensor([b for t in tables[0] + p_tables[0] for b in t.block_ids], device="cuda")
-        for side_k, side_v in zip(zip(pools[0].k_pool, pools[1].k_pool), zip(pools[0].v_pool, pools[1].v_pool)):
-            assert torch.equal(side_k[0][written], side_k[1][written])
-            assert torch.equal(side_v[0][written], side_v[1][written])
+                req[side].append(SimpleNamespace(prompt_ids=r, table=pools[side].new_table()))
+                assert req[side][-1].table.reserve(len(r))
+        cut = (40, 30)                       # step 1: tokens [0, 40) and [0, 30); step 2: the rest
+        for step in (0, 1):
+            for side in (0, 1):
+                for t in tables[side]:
+                    assert t.append_token()
+            chunks = [[(r, 0, c) if step == 0 else (r, c, len(r.prompt_ids) - c) for r, c in zip(req[side], cut)]
+                      for side in (0, 1)]
+            key = graphs.fill(last, tables[0], chunks[0])
+            Rb = key[0]
+            dev = [h.cuda() for h in (*graphs.host[Rb], *graphs.host[key])]
+            e = pke._mixed_forward(pools[0], *dev, pke.paged_decode_gqa)
+            e = torch.cat((e[:rows], e[Rb:Rb + 2]))
+            g = graphs(last, tables[1], chunks[1])
+            assert torch.equal(e, g), step
+            written = torch.tensor([b for t in tables[0] + [r.table for r in req[0]] for b in t.block_ids], device="cuda")
+            for (k0, k1), (v0, v1) in zip(zip(pools[0].k_pool, pools[1].k_pool), zip(pools[0].v_pool, pools[1].v_pool)):
+                assert torch.equal(k0[written], k1[written]) and torch.equal(v0[written], v1[written]), step
 
 
 # bench/results/bench_tests_20261218T054115Z.json measured 0.0 (bit-identical) for 6 rows padded
@@ -492,7 +519,7 @@ def test_prompt_sharing_matches_separate_requests(measure):
 
 
 def test_gqa_attention_engine_vs_k3(measure):
-    """a = the default engine (graphs, packed prefill) on K3, b = the same on K5. In bf16 every
+    """a = the default engine (graphs, prompts riding on decode steps) on K3, b = the same on K5. In bf16 every
     divergence must be a tie; K5 rounds attention probabilities to bf16 as SDPA does."""
     from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(T2B_PROMPTS)
@@ -507,7 +534,7 @@ def test_gqa_attention_engine_vs_k3(measure):
 
 @pytest.mark.parametrize("gqa_attention", [False, True], ids=["k3", "k5"])
 def test_seeded_sampling_reproduces_under_cuda_graphs(gqa_attention, measure):
-    """Same prompts, same seeds, same configuration (graphs, batched prefill): identical tokens
+    """Same prompts, same seeds, same configuration (the default: graphs, mixed steps): identical tokens
     and logprobs. Then the same requests at a different batch size, to measure (not assert)
     how often bf16 batch-shape noise changes a sample."""
     from paged_kernel_engine import PagedKernelEngine
