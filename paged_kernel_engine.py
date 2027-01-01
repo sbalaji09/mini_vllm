@@ -460,7 +460,7 @@ class Req:
 # The configuration every result before batched prefill was measured with: eager decode,
 # one prefill forward per request, admit as soon as a slot frees.
 SERIAL_EAGER = dict(cuda_graphs=False, prefill_batch_tokens=None, min_admit=1, packed_prefill=False,
-                    gqa_attention=False)
+                    gqa_attention=False, mixed_budget=None)
 
 
 def default_min_admit(max_batch_size):
@@ -477,7 +477,7 @@ def default_min_admit(max_batch_size):
 class PagedKernelEngine:
     def __init__(self, max_batch_size=8, num_blocks=2048, cuda_graphs=DEVICE == "cuda",
                  max_seq_len=2048, prefill_batch_tokens=2048, min_admit=None, packed_prefill=True,
-                 gqa_attention=True, mixed_budget=None):
+                 gqa_attention=True, mixed_budget=256):
         """Defaults are the fastest measured configuration; SERIAL_EAGER gives the old one.
         prefill_batch_tokens: token budget for one batched prefill forward (padding included
         unless packed); None prefills each request alone. min_admit: while rows are running, wait until this many
@@ -492,7 +492,10 @@ class PagedKernelEngine:
         blocks at admission, then rides on decode steps: each step runs the decode rows plus up to
         mixed_budget prompt tokens, FIFO over the waiting prompts (at most MAX_RIDERS of them),
         splitting the last one where the budget ends. A prompt takes its first token from the step
-        that runs its last chunk. None turns it off."""
+        that runs its last chunk. None prefills each admission in its own forwards instead (the
+        default before Dec 31; prefill_batch_tokens and packed_prefill apply only then). 256 is the
+        knee of the measured budget sweep (bench_split_20261229T233634Z.json: 128 gave -3.5% tok/s
+        at B=128, 512 +3.9% at a higher P99 TPOT, 256 +11.0%)."""
         self.max_batch_size = max_batch_size
         self.prefill_batch_tokens = prefill_batch_tokens
         self.min_admit = default_min_admit(max_batch_size) if min_admit is None else min_admit

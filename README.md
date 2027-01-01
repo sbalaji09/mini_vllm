@@ -26,11 +26,12 @@ triton 3.7.0, transformers 5.10.2.
 | Same, plus batched prefill and admitting 4 requests at a time (`prefill_batch_tokens=8192, min_admit=4`) | **1,034.1 ± 0.9 tok/s: 2.67× the contiguous engine, 3.47× the old static baseline** (most of that is implementation, not scheduling: on the same engine the capacity gap is about 1.25×), P99 latency 80.5 s. Under Poisson load it never costs latency, and at 9 to 12 req/s it halves P99 time to first token | [closed](bench/results/bench_closed_20261218T075054Z.json), [open](bench/results/bench_open_kernel_20261218T072724Z.json) |
 | Same engine at batch size 128 instead of 32 | **2,018.1 ± 0.5 tok/s, P99 latency 41.5 s.** `scheduler.py` gets slower as B grows (426.6 tok/s at B=32, 324.9 at B=128), so this is 4.7× its best | [sweep](bench/results/bench_batch_sweep_20261218T201545Z.json) |
 | Greedy sampler in one Triton pass (K4: argmax and its logprob per row, no [rows, vocab] fp32 copy) | 2.279 → 0.066 ms at 128 rows, 0.177 → 0.061 ms at 32; argmax identical, logprob within 4.8e-7. In the vLLM comparison the B=128 decode step drops 1.8 to 2.2 ms (33.3 and 33.7 ms in the two old-sampler rounds, 31.4 ms with K4), against the 2.2 ms the microbenchmark predicts; at B=32 the gain is inside host drift | [sampler](bench/results/bench_sampler_microbench_20261222T203632Z.json), [vllm](bench/results/bench_vllm_20261222T191318Z.json) |
-| vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | **75.5% of vLLM's throughput at B=32 and 85.3% at B=128**, as the engine ships by default (78% and 83% of vLLM with my KV budget, which ran 3.4% slower and 2.9% faster than shipped this round). 1,302.1 ± 8.8 vs 1,724.9 ± 7.1 tok/s (vLLM as shipped) and 1,666.4 ± 39.8 (vLLM with my KV budget, no prefix caching) at B=32. 3,012.0 ± 8.7 vs 3,532.0 ± 16.8 and 3,634.6 ± 14.4 at B=128. See [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261227T062955Z.json) |
+| vs real vLLM 0.35.0: same 1000 Dolly prompts as token ids, same L4 type, same round, greedy, cap 128, both sides returning each token's logprob | The default engine **matches vLLM 0.35's throughput at B=128 (101%, within vLLM's 1.1% run-to-run spread) and reaches 85% at B=32, on Qwen2.5-1.5B, one L4, greedy, 128-token cap, the same 1000 Dolly prompts** (vLLM as shipped; 101% and 85% of vLLM with my KV budget too). 3,596.5 vs 3,544.6 tok/s at B=128, 1,464.6 vs 1,732.9 at B=32. The engine before mixed steps, same round: 90% and 77%. See [Against real vLLM](#against-real-vllm) | [vllm](bench/results/bench_vllm_20261230T201758Z.json), [prediction](bench/vllm_split_prediction.md) |
 | Decode attention, K5 vs K3: one program per (sequence, KV head) loads each K/V tile once for its 6 query heads, instead of once per query head; same round | **Throughput +9.6% at B=32 (1,187.6 → 1,302.1 tok/s) and +15.6% at B=128 (2,470.0 → 2,855.1)**, decode step 21.1 → 18.8 ms and 31.0 → 24.6 ms, P99 latency 70.0 → 63.9 s and 33.8 → 29.3 s. Attention per step 4.2 → 1.4 ms (B=32) and 11.4 → 4.1 ms (B=128). Error equal to PyTorch's bf16 SDPA. B=32 landed inside its pre-registered ranges; B=128 missed (attention at 2.1× its bandwidth floor, not the predicted 1.2×) | [vllm](bench/results/bench_vllm_20261225T055049Z.json), [profile](bench/results/bench_profile_graph_20261225T051536Z.json), [prediction](bench/attention_prediction.md) |
 | Admission threshold, `min_admit` 4 vs 8 vs 16 at B=128 and 4 vs 8 at B=32, same round, closed loop | **8 is 6.6% faster at B=128** (2,842.9 → 3,029.3 tok/s, P99 TTFT 26.4 → 24.6 s); 8 at B=32 changes nothing (−0.25%). B=128 at 16 landed inside its pre-registered range; B=128 at 8 and B=32 at 8 came in under theirs by less than 0.1 points. The default is now `max(4, B // 16)`, fitted to pick the best measured setting at both batch sizes (others untested) | [admit](bench/results/bench_admit_20261227T043716Z.json), [prediction](bench/min_admit_prediction.md) |
 | Decode step's host side: graph inputs filled through pinned NumPy buffers instead of rebuilt as Python lists, last tokens kept as ints, one sampler sync, same round | **+2.51% tok/s at B=32 (1,289.0 → 1,321.4) and +5.34% at B=128 (2,990.2 → 3,149.9)**, identical per-request output lengths. The B=128 decode step went from 25.08 to 23.14 ms. Both changes landed inside their pre-registered ranges (+2.2% and +5.4% predicted) | [host A/B](bench/results/bench_host_ab_20261228T183259Z.json), [breakdown](bench/results/bench_decode_host_20261228T181250Z.json), [prediction](bench/decode_host_prediction.md) |
 | Packed prefill: each forward runs its prompts back to back without padding, under a block-diagonal causal mask, vs left-padded batches, same round | Prefill tokens per real token 2.56 → **1.00** (B=32) and 2.44 → **1.00** (B=128). In-run prefill 24.0 → 13.7 s and 22.0 → 12.4 s. **Throughput +14.4% at B=32 (996.1 → 1,139.3 tok/s) and +28.3% at B=128 (1,850.9 → 2,374.9)**, P99 latency 83.6 → 73.0 s and 45.3 → 35.1 s. The throughput gain landed inside its pre-registered range, at the slow end; prefill time and absolute tok/s came in outside theirs, because each forward has a 50 ms floor the model put at 31 ms and this round's host ran slower | [vllm](bench/results/bench_vllm_20261223T194204Z.json), [prediction](bench/prefill_prediction.md) |
+| Chunked prefill, the default since Dec 31: prompts ride on CUDA-graphed decode steps, 256 prompt tokens per step, split where the budget ends, a chunk attending to its earlier chunks through K6 (a paged multi-token Triton kernel derived from K5), same round | **+12.1% tok/s at B=128 (3,153 → 3,533) and +8.8% at B=32 (1,322 → 1,438)**, closed-loop P99 TPOT 45.5 → 35.7 ms at B=128; under Poisson load P99 TPOT 43-52% lower at B=128 at unchanged throughput. Costs: **+1.6 GB peak memory at B=128** (+0.08 GB at B=32) and **15-18 s more CUDA-graph capture at startup** (5-6 s at B=32). Every figure landed inside its pre-registered range; the pre-registered closed-loop TPOT gate (25% lower) was missed | [split](bench/results/bench_split_20261229T233634Z.json), [prediction](bench/chunked_prefill_prediction.md) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1), measured with K3 attention, before K5 became the default | Mean \|Δ\| 0.0128 nats vs a bf16 trainer, 0.0117 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.29% of tokens. The sampled token's rank differs for 1.71% of tokens and the top-1 token for 0.58% (vs the bf16 trainer) | [mismatch](bench/results/bench_mismatch_20261221T051652Z.json) |
 | GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine (K3, left-padded prefill) | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1); not yet shown to plateau after 60 steps. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
@@ -554,9 +555,9 @@ admissions into the decode step.
 
 ## Against real vLLM
 
-With prompts split across decode steps (`mixed_budget=256`, stage 3b below), my engine reaches
-**85% of vLLM's throughput at B=32 and 101% at B=128**. In the same round the default without it
-reached 77% and 90% (Dec 30, 27.4 GPU-minutes, [file](bench/results/bench_vllm_20261230T201758Z.json)).
+With prompts split across decode steps (`mixed_budget=256`, the default since Dec 31; stage 3b
+below), my engine matches vLLM 0.35's throughput at B=128 (101%, within vLLM's 1.1% run-to-run spread) and reaches 85% at B=32, on Qwen2.5-1.5B, one L4, greedy, 128-token cap, the same 1000 Dolly prompts. In the same round the engine before mixed steps reached 90% and 77%
+(Dec 30, 27.4 GPU-minutes, [file](bench/results/bench_vllm_20261230T201758Z.json)).
 - Split engine: 1,464.6 and 3,596.5 tok/s, against vLLM shipped's 1,732.9 and 3,544.6. Per rep it is
   83-86% and 101-102% of shipped, and 84-86% and 99-102% of matched.
 - Output tokens agree within 0.9%.
@@ -613,7 +614,7 @@ kernel time.
 [`bench/vllm_baseline.py`](bench/vllm_baseline.py), in its own Modal image with vLLM pinned
 to 0.35.0 (which pins torch 2.14; the engine stays on 2.12), and no engine module imports it.
 The `vllm` job runs my engine (3 reps per B; the Dec 25 and Dec 27 rounds interleaved two
-variants, now it runs the default `paged_kernel_graphs_packed_gqa_rule` alone) and then vLLM on
+variants; Dec 27 ran `paged_kernel_graphs_packed_gqa_rule` alone, Dec 30 it and the mixed-step default) and then vLLM on
 the same workload:
 
 - the 1000 Dolly prompts as the exact token ids the harness builds (vLLM's own prompt-token
@@ -823,7 +824,7 @@ plus 5-15 s more graph capture at startup.
 ([round](bench/results/bench_mixed_20261229T020640Z.json),
 [prediction and result](bench/chunked_prefill_prediction.md); full tables below.)
 
-**Prompts split across decode steps (stage 3b, `mixed_budget=256`, off by default).** Every prompt
+**Prompts split across decode steps (stage 3b, `mixed_budget=256`, the default since Dec 31).** Every prompt
 now rides on decode steps:
 - It takes its slot and its blocks at admission.
 - Each step runs the decode rows plus up to 256 prompt tokens, FIFO, at most 16 prompts, the last
@@ -858,9 +859,11 @@ Splitting adds 8.9-9.3 points over whole prompts at B=128, comparing across the 
 - **Closed-loop TPOT gate.** At 25%, it is still missed: 21.5% at best.
 - **The min_admit rule.** `min_admit=1` was best at B=32 but not at B=128, where the rule won every
   rep, so the rule stays.
-- **Costs.** +0.08 / +1.6 GB of peak memory and 5-18 s of extra graph capture.
-- **Against vLLM.** In the Dec 30 round this engine reached 85% of vLLM shipped at B=32 and 101% at
-  B=128 (above).
+- **Costs, next to the gain.** +1.6 GB of peak memory at B=128 (+0.08 GB at B=32), mostly one
+  logits buffer per mixed graph, and 15-18 s more CUDA-graph capture at startup at B=128 (5-6 s at
+  B=32), outside every timed number. The old path stays reachable (`mixed_budget=None`, the
+  benchmark variant `paged_kernel_graphs_packed_gqa_rule`).
+- **Against vLLM.** In the Dec 30 round this engine matches vLLM 0.35's throughput at B=128 (101%, within vLLM's 1.1% run-to-run spread) and reaches 85% at B=32, on Qwen2.5-1.5B, one L4, greedy, 128-token cap, the same 1000 Dolly prompts (above).
 
 **Tried, not shipped: fused q/k/v and gate/up GEMMs.** A profile of the default engine's graphed
 decode step, with each projection timed on its own
@@ -974,11 +977,12 @@ in a run by the faster of the two owned paths at its size:
   logits differed by 0 or 0.125.
 - Static batching cannot run above B=32 on the Dolly prompts (full prefill logits). The
   batch-size sweep compares only the continuous engines.
-- Prefill runs eager: every prefill forward costs at least ~47 ms however few tokens it runs,
-  host time only under ~256 tokens. CUDA graphs for it were tried and gained little (see above).
+- By default prompts are prefilled inside CUDA-graphed decode steps, 256 tokens per step. With
+  `mixed_budget=None` (the old path), each admission's prefill runs eager and costs at least ~47 ms
+  however few tokens it runs; CUDA graphs for that path were tried and gained little (see above).
   One GPU.
-- CUDA graphs cover decode only, up to 2048 tokens per sequence (the graphs' fixed block-table
-  width). Longer sequences fall back to eager decode.
+- CUDA graphs cover decode and mixed decode + prompt-chunk steps, up to 2048 tokens per sequence
+  (the graphs' fixed block-table width). Longer sequences fall back to eager steps.
 
 ## Full results
 

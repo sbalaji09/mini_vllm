@@ -499,7 +499,7 @@ def test_prompt_sharing_matches_separate_requests(measure):
 
 
 def test_gqa_attention_engine_vs_k3(measure):
-    """a = the default engine (graphs, packed prefill) on K3, b = the same on K5. In bf16 every
+    """a = the default engine (graphs, prompts riding on decode steps) on K3, b = the same on K5. In bf16 every
     divergence must be a tie; K5 rounds attention probabilities to bf16 as SDPA does."""
     from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(T2B_PROMPTS)
@@ -514,7 +514,7 @@ def test_gqa_attention_engine_vs_k3(measure):
 
 @pytest.mark.parametrize("gqa_attention", [False, True], ids=["k3", "k5"])
 def test_seeded_sampling_reproduces_under_cuda_graphs(gqa_attention, measure):
-    """Same prompts, same seeds, same configuration (graphs, batched prefill): identical tokens
+    """Same prompts, same seeds, same configuration (the default: graphs, mixed steps): identical tokens
     and logprobs. Then the same requests at a different batch size, to measure (not assert)
     how often bf16 batch-shape noise changes a sample."""
     from paged_kernel_engine import PagedKernelEngine

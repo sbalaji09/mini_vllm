@@ -27,7 +27,7 @@ def test_padded_prefill_replay_matches_the_engine():
     # slots free up a few at a time mid-run
     lens = [5, 900, 300, 2000, 40, 1500, 700, 64, 3000, 120, 800, 1100, 16, 2500, 4000, 33]
     eng = PagedKernelEngine(max_batch_size=8, num_blocks=4096, prefill_batch_tokens=8192, min_admit=1,
-                            packed_prefill=False)
+                            packed_prefill=False, mixed_budget=None)
     forwards, records = [], []
     eng._prefill = lambda group: forwards.append([len(r.prompt_ids) for r in group])
     for n in lens:

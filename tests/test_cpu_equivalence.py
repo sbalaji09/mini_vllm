@@ -109,17 +109,22 @@ def test_packed_prefill_matches_single_prompt_prefill(measure):
     assert logit_worst < 5e-4, logit_worst
 
 
-@pytest.mark.parametrize("kw", [{"prefill_batch_tokens": None, "min_admit": 1}, {},
-                                {"prefill_batch_tokens": 8192, "packed_prefill": False}],
-                         ids=["serial", "default_packed", "padded"])
+@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": None, "min_admit": 1, "mixed_budget": None},
+                                {"mixed_budget": None},
+                                {"prefill_batch_tokens": 8192, "packed_prefill": False, "mixed_budget": None}],
+                         ids=["default_mixed", "serial", "packed", "padded"])
 @pytest.mark.parametrize("batch", [1, 4])
 def test_kernel_engine_matches_generate(reference, batch, kw):
     """paged_kernel_engine on CPU runs decode attention through _paged_decode_torch (Triton has
-    no CPU backend); everything else (admission, prefill, K/V writes, stopping) is the GPU code."""
+    no CPU backend); everything else (admission, prefill, K/V writes, stopping) is the GPU code.
+    The default rides prompts on decode steps; the others prefill each admission separately."""
     from paged_kernel_engine import PagedKernelEngine
     got, eng = _run(PagedKernelEngine, batch, num_blocks=512, **kw)
     assert got == reference
     assert eng.kv.allocator.num_free() == 512, "KV blocks leaked"
+    if "mixed_budget" not in kw:
+        assert eng.mixed_budget == 256 and eng.mixed_log and not eng.prefill_log
+        return
     run, real = (sum(x) for x in list(zip(*eng.prefill_log))[:2])
     if batch > 1 and kw.get("prefill_batch_tokens", 2048):
         assert len(eng.prefill_log) == 1   # all four admitted together share one forward
