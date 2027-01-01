@@ -273,7 +273,8 @@ def main(job: str = "smoke"):
         # After the engine, not beside it: vLLM needs the token ids the engine's harness built.
         # Each side is its own call and is written as it finishes (bench_<job>_part_<side>_*.json,
         # which report.py's bench_<job>_<digits> glob skips), so a run cut short keeps what it
-        # finished; launch with `modal run --detach` so a local disconnect doesn't stop the app.
+        # finished (the side in flight is lost if the local client dies: its result returns to the
+        # client); launch with `modal run --detach` so a local heartbeat failure doesn't stop the app.
         import vllm_baseline
         ids = out.pop("prompt_ids")
         print(f"wrote {write_result(f'bench_{job}_part_engine', out, git=git)}", flush=True)

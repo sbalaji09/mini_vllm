@@ -31,7 +31,7 @@ triton 3.7.0, transformers 5.10.2.
 | Admission threshold, `min_admit` 4 vs 8 vs 16 at B=128 and 4 vs 8 at B=32, same round, closed loop | **8 is 6.6% faster at B=128** (2,842.9 → 3,029.3 tok/s, P99 TTFT 26.4 → 24.6 s); 8 at B=32 changes nothing (−0.25%). B=128 at 16 landed inside its pre-registered range; B=128 at 8 and B=32 at 8 came in under theirs by less than 0.1 points. The default is now `max(4, B // 16)`, fitted to pick the best measured setting at both batch sizes (others untested) | [admit](bench/results/bench_admit_20261227T043716Z.json), [prediction](bench/min_admit_prediction.md) |
 | Decode step's host side: graph inputs filled through pinned NumPy buffers instead of rebuilt as Python lists, last tokens kept as ints, one sampler sync, same round | **+2.51% tok/s at B=32 (1,289.0 → 1,321.4) and +5.34% at B=128 (2,990.2 → 3,149.9)**, identical per-request output lengths. The B=128 decode step went from 25.08 to 23.14 ms. Both changes landed inside their pre-registered ranges (+2.2% and +5.4% predicted) | [host A/B](bench/results/bench_host_ab_20261228T183259Z.json), [breakdown](bench/results/bench_decode_host_20261228T181250Z.json), [prediction](bench/decode_host_prediction.md) |
 | Packed prefill: each forward runs its prompts back to back without padding, under a block-diagonal causal mask, vs left-padded batches, same round | Prefill tokens per real token 2.56 → **1.00** (B=32) and 2.44 → **1.00** (B=128). In-run prefill 24.0 → 13.7 s and 22.0 → 12.4 s. **Throughput +14.4% at B=32 (996.1 → 1,139.3 tok/s) and +28.3% at B=128 (1,850.9 → 2,374.9)**, P99 latency 83.6 → 73.0 s and 45.3 → 35.1 s. The throughput gain landed inside its pre-registered range, at the slow end; prefill time and absolute tok/s came in outside theirs, because each forward has a 50 ms floor the model put at 31 ms and this round's host ran slower | [vllm](bench/results/bench_vllm_20261223T194204Z.json), [prediction](bench/prefill_prediction.md) |
-| Chunked prefill, the default since Dec 31: prompts ride on CUDA-graphed decode steps, 256 prompt tokens per step, split where the budget ends, a chunk attending to its earlier chunks through K6 (a paged multi-token Triton kernel derived from K5), same round | **+12.1% tok/s at B=128 (3,153 → 3,533) and +8.8% at B=32 (1,322 → 1,438)**, closed-loop P99 TPOT 45.5 → 35.7 ms at B=128; under Poisson load P99 TPOT 43-52% lower at B=128 at unchanged throughput. Costs: **+1.6 GB peak memory at B=128** (+0.08 GB at B=32) and **15-18 s more CUDA-graph capture at startup** (5-6 s at B=32). Every figure landed inside its pre-registered range; the pre-registered closed-loop TPOT gate (25% lower) was missed | [split](bench/results/bench_split_20261229T233634Z.json), [prediction](bench/chunked_prefill_prediction.md) |
+| Chunked prefill, the default since Dec 31: prompts ride on CUDA-graphed decode steps, 256 prompt tokens per step, split where the budget ends, a chunk attending to its earlier chunks through K6 (a paged multi-token Triton kernel derived from K5), same round | **+12.1% tok/s at B=128 (3,153 → 3,533) and +8.8% at B=32 (1,322 → 1,438)**, closed-loop P99 TPOT 45.5 → 35.7 ms at B=128; under Poisson load (measured with `min_admit=1`) P99 TPOT 43-52% lower at B=128. Costs: **+1.6 GB peak memory at B=128** (+0.08 GB at B=32), **startup CUDA-graph capture of about 16 s instead of 3 s at B=128** (6 s instead of 1 s at B=32), and a **prefill-only pass that takes 35-38% longer** (1000 prompts, one output token: 13.0 vs 9.4 s at B=128, 26-27% lower tok/s), where `mixed_budget=None` is the better setting. Every figure landed inside its pre-registered range; the pre-registered closed-loop TPOT gate (25% lower) was missed | [split](bench/results/bench_split_20261229T233634Z.json), [prediction](bench/chunked_prefill_prediction.md) |
 | GRPO-shaped rollout, 64 GSM8K prompts × 8 samples, B=128: prompt K/V shared across a prompt's samples | 3,700.2 vs 3,445.8 tok/s (+7.4%), prefill time 3.90 to 1.76 s, **peak KV blocks 25% lower** | [sharing](bench/results/bench_rl_sharing_20261218T212357Z.json) |
 | Engine vs trainer logprobs on sampled GSM8K answers (512 × up to 256 tokens, T=1), measured with K3 attention, before K5 became the default | Mean \|Δ\| 0.0128 nats vs a bf16 trainer, 0.0117 vs fp32; ratio outside PPO's [0.8, 1.2] for 0.29% of tokens. The sampled token's rank differs for 1.71% of tokens and the top-1 token for 0.58% (vs the bf16 trainer) | [mismatch](bench/results/bench_mismatch_20261221T051652Z.json) |
 | GRPO on GSM8K, 60 steps × 32 prompts × 8 samples, LoRA, one L4, rollouts through the kernel engine (K3, left-padded prefill) | Held-out (500 test problems, greedy): strict 0.322 → **0.752**, mostly learning the answer format. Answer correctness (last number right) **+6 points**, 0.698 → 0.758, significant on a paired test (62 fixed, 32 broken, McNemar z = 3.1); not yet shown to plateau after 60 steps. Not "75% on GSM8K". 64 GPU-minutes | [grpo](bench/results/bench_grpo_20261219T010259Z.json) |
@@ -560,7 +560,7 @@ below), my engine matches vLLM 0.35's throughput at B=128 (101%, within vLLM's 1
 (Dec 30, 27.4 GPU-minutes, [file](bench/results/bench_vllm_20261230T201758Z.json)).
 - Split engine: 1,464.6 and 3,596.5 tok/s, against vLLM shipped's 1,732.9 and 3,544.6. Per rep it is
   83-86% and 101-102% of shipped, and 84-86% and 99-102% of matched.
-- Output tokens agree within 0.9%.
+- Output tokens agree within 1.0%.
 - Every ratio landed inside the range I pre-registered from earlier rounds
   ([prediction](bench/vllm_split_prediction.md)).
 - At B=128 the split engine and vLLM are within run-to-run spread: vLLM shipped's std is 1.1%.
@@ -839,7 +839,7 @@ against fp32 equals PyTorch's own bf16 SDPA's on the same gathered cache: 0.0090
 vLLM's V1 scheduler does the same thing: decode tokens first, then prompt chunks into the rest of
 its token budget.
 
-Closed loop, against the default in the same rep
+Closed loop, against the old default (separate prefill) in the same rep
 ([round](bench/results/bench_split_20261229T233634Z.json)). Every figure landed inside the range
 I pre-registered from the replay ([prediction and result](bench/chunked_prefill_prediction.md)),
 and the engine took exactly the replayed number of steps:
@@ -855,13 +855,21 @@ Splitting adds 8.9-9.3 points over whole prompts at B=128, comparing across the 
 
 - **Budget.** 256 tokens per step is the knee at B=128: 128 gives −3.5% tok/s, and 512 gives +3.9%
   with a higher P99 TPOT (52.3 ms).
-- **Open load.** P99 TPOT falls 43-52% at B=128 and 30-41% at B=32, at unchanged throughput.
+- **Open load** (measured with `min_admit=1`; the rule has no open-loop run). P99 TPOT falls 43-52%
+  at B=128 and 30-41% at B=32. Throughput is unchanged below capacity and up to 8% higher at 40
+  req/s.
 - **Closed-loop TPOT gate.** At 25%, it is still missed: 21.5% at best.
 - **The min_admit rule.** `min_admit=1` was best at B=32 but not at B=128, where the rule won every
   rep, so the rule stays.
-- **Costs, next to the gain.** +1.6 GB of peak memory at B=128 (+0.08 GB at B=32), mostly one
-  logits buffer per mixed graph, and 15-18 s more CUDA-graph capture at startup at B=128 (5-6 s at
-  B=32), outside every timed number. The old path stays reachable (`mixed_budget=None`, the
+- **Costs, next to the gain.**
+  - Peak memory: +1.6 GB at B=128 (+0.08 GB at B=32), mostly one logits buffer per mixed graph.
+  - Startup: CUDA-graph capture takes about 16 s instead of 3 s at B=128 (6 s instead of 1 s at
+    B=32), outside every timed number.
+  - Prefill-only workloads get slower: a pass of 1000 prompts with one output token each takes
+    13.0 s against 9.4 s at B=128, and 13.1 s against 9.7 s at B=32
+    ([vllm](bench/results/bench_vllm_20261230T201758Z.json)). The likely reason, not profiled: with no
+    decode rows to ride on, steps of 256 prompt tokens run slower than the old packed forwards of
+    up to 2048. So `mixed_budget=None` suits prefill-dominated loads. The old path stays reachable (`mixed_budget=None`, the
   benchmark variant `paged_kernel_graphs_packed_gqa_rule`).
 - **Against vLLM.** In the Dec 30 round this engine matches vLLM 0.35's throughput at B=128 (101%, within vLLM's 1.1% run-to-run spread) and reaches 85% at B=32, on Qwen2.5-1.5B, one L4, greedy, 128-token cap, the same 1000 Dolly prompts (above).
 

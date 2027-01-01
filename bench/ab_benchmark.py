@@ -206,7 +206,7 @@ def drive_continuous(eng, prompts, arrivals, cap, group_size=1, share=False, tem
             phases["idle_s"] += time.perf_counter() - t
             continue
         t = time.perf_counter()
-        if not (static and eng.running):
+        if not (static and (eng.running or pending())):
             eng._admit()
         admitted = stamp()
         t1 = time.perf_counter()

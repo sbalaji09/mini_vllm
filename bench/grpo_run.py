@@ -107,6 +107,8 @@ def run(steps=60, n_prompts=32, group=8, cap=512, lr=2e-5, rank=32, alpha=32, cl
         # error, so drop them; then put the shared model's base weights back for whatever runs
         # next in this process. The original exception propagates.
         engine.waiting.clear()
+        for r, _ in engine.pending:
+            r.table.free_all()   # pending prompts hold the blocks admission reserved for them
         engine.pending.clear()
         engine.running.clear()
         lora.restore()

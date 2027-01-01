@@ -1,5 +1,6 @@
 """Seeded bugs in the decode step's host path (DecodeGraphs.__call__'s input fill), each run on an
-L4 against the graph-vs-eager logits test and the batch-shrink padding-row test. Every bug must fail
+L4 against the graph-vs-eager logits test, the batch-shrink padding-row test and the long-prompt
+mixed-graph test. Every bug must fail
 the tests by assertion; the clean code must pass. (A logprob recorded for the wrong row is caught on CPU by
 tests/test_kernel_engine_rl.py::test_logprobs_match_teacher_forced_recompute.)
 
@@ -28,9 +29,15 @@ MUTATIONS = {
     "padding rows keep stale block tables": (
         "        bn.fill(self.scratch)\n",
         ""),
+    # a step that samples nothing (only non-final prompt chunks) never syncs, so the next fill
+    # overwrites pinned buffers the last step's copies have not read yet
+    "fill doesn't wait for the last call's input copies": (
+        "        self.inputs_copied.synchronize()\n",
+        ""),
 }
 TARGET = "paged_kernel_engine.py"
-TESTS = ["tests/test_kernel_engine.py", "-k", "cuda_graph_logits_vs_eager or padding_rows_after_shrink"]
+TESTS = ["tests/test_kernel_engine.py", "-k",
+         "cuda_graph_logits_vs_eager or padding_rows_after_shrink or long_prompt_alone_through_mixed_graphs"]
 
 
 @app.function(gpu="L4", image=image, timeout=1800, retries=0)

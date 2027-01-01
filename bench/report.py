@@ -499,7 +499,10 @@ def _prefill_lines(doc):
             r = rs[0]
             real = sum(x["prompt_tokens"] for x in r["records"])
             if "phases" in r and "mixed_steps" in r["phases"]:
-                lines.append(f"| {c['max_batch_size']} | {kind} | {e} | – | – | {real:,} | 1.00 | rides decode steps | – |")
+                # prefill rides decode steps: in-run it is not separable; a prefill-only pass is all prefill
+                t = r["summary"]["span_s"] if kind == "prefill-only" else None
+                lines.append(f"| {c['max_batch_size']} | {kind} | {e} (rides decode steps) | – | {len(r['phases']['mixed_steps'])} steps | "
+                             f"{real:,} | 1.00 | " + (f"{t:.1f} | {1e6 * t / real:.0f} |" if t else "– | – |"))
             elif "phases" in r:
                 ph = r["phases"]
                 if "prefill_forwards" in ph:

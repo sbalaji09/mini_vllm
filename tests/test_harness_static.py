@@ -8,7 +8,7 @@ PROMPTS = [ab.LEGACY_WORKLOAD[i] for i in (0, 12, 1, 13, 2, 14, 3, 15, 4, 9)]   
 def _run(static, arrivals, min_admit=1):
     from paged_kernel_engine import PagedKernelEngine
     eng = PagedKernelEngine(max_batch_size=4, num_blocks=512, cuda_graphs=False,
-                            prefill_batch_tokens=8192, min_admit=min_admit)
+                            prefill_batch_tokens=8192, min_admit=min_admit, mixed_budget=None)
     recs, _ = ab.drive_continuous(eng, PROMPTS, arrivals, cap=12, static=static)
     return recs
 

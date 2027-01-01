@@ -266,6 +266,9 @@ class DecodeGraphs:
                      for R in self.buckets}
         self.host.update({(R, C): tuple(t.cpu().pin_memory() for t in self.graphs[R, C][1][3:])
                           for R in self.buckets for C in self.chunk_buckets})
+        # recorded after each call's host-to-device copies; fill() waits on it before overwriting the
+        # pinned buffers those copies read (a step that samples nothing never syncs otherwise)
+        self.inputs_copied = torch.cuda.Event()
 
     def fits(self, tables, chunks=()) -> bool:
         return (len(tables) <= self.buckets[-1]
@@ -275,6 +278,7 @@ class DecodeGraphs:
     def fill(self, last_ids, tables, chunks=()):
         """Fill the pinned host inputs of the graph this step replays and return its key: the batch
         bucket, or (batch bucket, chunk bucket) with prompt chunks riding along."""
+        self.inputs_copied.synchronize()
         R = len(tables)
         Rb = next(b for b in self.buckets if b >= R)
         th, sh, bh = self.host[Rb]
@@ -298,9 +302,8 @@ class DecodeGraphs:
         """Replay the bucket's graph for these rows. last_ids: each row's last token as an int. The
         inputs are filled in pinned host buffers through their NumPy views, one slice per row (a
         Python list of max_blocks ints per row cost 1.7 ms a step at B=128,
-        bench_decode_host_20261228T181250Z.json), then copied over without blocking. The caller
-        must sync the stream before calling again, or this call's fill can overwrite buffers the
-        last call's copies have not read yet; the engine does, through the sampler's .tolist().
+        bench_decode_host_20261228T181250Z.json), then copied over without blocking; the next fill
+        waits for those copies.
         With chunks (see chunk_inputs) the step replays the mixed graph and returns
         [R + len(chunks), vocab]: the rows' logits, then each chunk's last token's."""
         R = len(tables)
@@ -310,12 +313,14 @@ class DecodeGraphs:
         for buf, h in zip((tokens, seq_lens, bt), self.host[Rb]):
             buf.copy_(h, non_blocking=True)
         if not chunks:
+            self.inputs_copied.record()
             self.graphs[Rb][0].replay()
             # A view of the static output: the next replay overwrites it, so consume it first.
             return out[:R]
         graph, bufs, out = self.graphs[key]
         for buf, h in zip(bufs[3:], self.host[key]):
             buf.copy_(h, non_blocking=True)
+        self.inputs_copied.record()
         graph.replay()
         return torch.cat((out[:R], out[Rb:Rb + len(chunks)]))
 

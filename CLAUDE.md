@@ -148,7 +148,7 @@ Flat modules at the repo root (no package, no HTTP API yet):
   (sequence, KV head) loads each K/V tile once for its 6 query heads and scores them with
   tensor-core dots (bf16 probabilities, as FlashAttention; error equals bf16 SDPA's). +9.6%
   (B=32) / +15.6% (B=128) tok/s over K3 in the same round. With min_admit = max(4, B // 16) the
-  default engine is at 75.5% / 85.3% of vLLM shipped, 78% / 83% of vLLM matched (vLLM shipped ran
+  default engine then (separate prefill) was at 75.5% / 85.3% of vLLM shipped, 78% / 83% of vLLM matched (vLLM shipped ran
   2.7% slower at B=128 than on Dec 25, part of the move from 79%)
   (bench_vllm_20261227T062955Z.json). Tried, not shipped:
   CUDA graphs for prefill (+0.2% at B=128 predicted) and fused q/k/v + gate/up GEMMs (measured ~0%).
@@ -182,14 +182,16 @@ Flat modules at the repo root (no package, no HTTP API yet):
   split where the budget ends; chunk attention goes through K6 (paged_attention.paged_prefill_gqa,
   K5 for multi-token causal queries; CPU twin _paged_prefill_torch). +12.1% / +11.0% tok/s at
   B=128 (rule / min_admit=1), +8.8% / +12.0% at B=32, closed-loop P99 TPOT -21.5% at B=128;
-  open-loop P99 TPOT -43 to -52% at B=128; costs +1.6 GB peak memory and 15-18 s more graph
-  capture at startup at B=128
+  open-loop P99 TPOT -43 to -52% at B=128 (measured with min_admit=1); costs +1.6 GB peak memory,
+  startup graph capture ~16 s instead of 3 s at B=128, and a prefill-only pass 35-38% longer (13.0
+  vs 9.4 s for 1000 prompts x 1 token; bench_vllm_20261230T201758Z.json)
   (bench_split_20261229T233634Z.json). min_admit=1 is best at B=32 only, so the rule stays. Stage 3a
   (whole prompts only, bench_mixed_20261229T020640Z.json) was replaced by it. vLLM ratio
   of the default: matches vLLM 0.35's throughput at B=128 (101%, within vLLM's 1.1% run-to-run spread)
   and reaches 85% at B=32, on Qwen2.5-1.5B, one L4, greedy, 128-token cap, the same 1000 Dolly prompts
   (bench_vllm_20261230T201758Z.json; the old path 90% / 77%). Never word it as beating vLLM, and
-  never state the ratio without those conditions. The vLLM job writes each side as it finishes; launch it with
+  never state the ratio without those conditions. The vLLM job writes each side as it finishes, so a run cut short keeps
+  the sides that finished (the in-flight side is lost if the local client dies); launch it with
   `modal run --detach`.
 - Headline (bench_p99, B=32, Poisson, same kernel engine; `paged_kernel_static` = admit only into
   an empty engine): about 1.25x static's throughput at the pre-registered P99 budget (3x unloaded,

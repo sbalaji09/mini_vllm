@@ -158,8 +158,9 @@ def test_paged_decode_torch_matches_dense_attention():
         assert torch.allclose(got[r], ref, atol=1e-5), (r, (got[r] - ref).abs().max())
 
 
-@pytest.mark.parametrize("kw", [{}, {"prefill_batch_tokens": 8192, "min_admit": 4, "packed_prefill": False}],
-                         ids=["default_packed", "padded_min4"])
+@pytest.mark.parametrize("kw", [{}, {"mixed_budget": None},
+                                {"prefill_batch_tokens": 8192, "min_admit": 4, "packed_prefill": False, "mixed_budget": None}],
+                         ids=["default_mixed", "packed", "padded_min4"])
 @pytest.mark.parametrize("p", [47, 48])
 def test_admission_reserves_each_sequences_whole_answer(p, kw):
     """Two groups of 4 samples, cap 16. A 47- or 48-token prompt has 2 or 3 full blocks shared
@@ -183,14 +184,15 @@ def test_admission_reserves_each_sequences_whole_answer(p, kw):
     assert run(2 * one_group - 1) == run(64)
 
 
+@pytest.mark.parametrize("kw", [{}, {"mixed_budget": None}], ids=["default_mixed", "separate_prefill"])
 @pytest.mark.parametrize("px", [46, 47])
-def test_admission_keeps_blocks_running_rows_may_still_grow_into(px):
+def test_admission_keeps_blocks_running_rows_may_still_grow_into(px, kw):
     """X (cap 16) is running when Y (32 tokens, cap 16: 3 blocks) arrives. X can still grow into
     a 4th block. With 6 blocks, admitting Y would leave X short later; Y must wait for X."""
     from paged_kernel_engine import PagedKernelEngine
 
     def run(num_blocks):
-        eng = PagedKernelEngine(max_batch_size=2, num_blocks=num_blocks)
+        eng = PagedKernelEngine(max_batch_size=2, num_blocks=num_blocks, **kw)
         x = eng.submit("x", max_new_tokens=16)
         x.prompt_ids = list(range(1000, 1000 + px))
         eng.step()
@@ -203,9 +205,10 @@ def test_admission_keeps_blocks_running_rows_may_still_grow_into(px):
     assert run(6) == run(64)
 
 
-def test_request_that_can_never_fit_raises_and_is_dropped():
+@pytest.mark.parametrize("kw", [{}, {"mixed_budget": None}], ids=["default_mixed", "separate_prefill"])
+def test_request_that_can_never_fit_raises_and_is_dropped(kw):
     from paged_kernel_engine import PagedKernelEngine
-    eng = PagedKernelEngine(max_batch_size=2, num_blocks=4)
+    eng = PagedKernelEngine(max_batch_size=2, num_blocks=4, **kw)
     eng.submit("x", max_new_tokens=64)
     with pytest.raises(RuntimeError, match="can never fit"):
         eng.run()
@@ -214,12 +217,13 @@ def test_request_that_can_never_fit_raises_and_is_dropped():
     assert len(ok.output_ids) == 2
 
 
+@pytest.mark.parametrize("kw", [{}, {"mixed_budget": None}], ids=["default_mixed", "separate_prefill"])
 @pytest.mark.parametrize("p", [32, 31])
-def test_max_new_tokens_one_on_a_block_boundary(p):
+def test_max_new_tokens_one_on_a_block_boundary(p, kw):
     """One new token needs no decode step, so no block beyond the prompt's (round-2 review: the
     extra decode step that max_new_tokens=1 used to run crashed on a full last block)."""
     from paged_kernel_engine import PagedKernelEngine
-    eng = PagedKernelEngine(max_batch_size=2, num_blocks=2)
+    eng = PagedKernelEngine(max_batch_size=2, num_blocks=2, **kw)
     r = eng.submit("x", max_new_tokens=1)
     r.prompt_ids = list(range(1000, 1000 + p))
     eng.run()
@@ -263,7 +267,7 @@ def test_mixed_steps_match_separate_prefill(measure):
     block), steps holding several chunks, non-final chunks (which must not emit a token), chunks
     sharing steps with decode rows, a group (submit_group), a sampled request (seeded) and one that
     finishes on its first token."""
-    ref, _ = _mixed_run()
+    ref, _ = _mixed_run(mixed_budget=None)
     got, eng = _mixed_run(mixed_budget=40)
     lens = [len(r.prompt_ids) for r in got]
     assert lens[4] > 80, lens

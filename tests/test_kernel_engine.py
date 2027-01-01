@@ -205,7 +205,8 @@ def test_mixed_engine_vs_unmixed(measure):
     only at bf16 ties; every KV block must come back."""
     from paged_kernel_engine import PagedKernelEngine
     prompts = _dolly(T2B_PROMPTS)
-    plain = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, min_admit=1), prompts)
+    plain = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, min_admit=1, mixed_budget=None),
+                    prompts)
     eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, min_admit=1, mixed_budget=256)
     free0 = eng.kv.allocator.num_free()
     mixed = _greedy(eng, prompts)
@@ -282,6 +283,25 @@ def test_cuda_graph_padding_rows_after_shrink():
         graphs(last[:6], tables[:6]).sum().item()
     for (k0, v0), k, v in zip(before, pool.k_pool, pool.v_pool):
         assert torch.equal(k[retired], k0) and torch.equal(v[retired], v0)
+
+
+def test_long_prompt_alone_through_mixed_graphs(measure):
+    """One ~900-token prompt on an idle graphed engine: its first three steps carry only non-final
+    chunks, so nothing is sampled and no .tolist() syncs the stream. Each step's graph inputs must
+    still be copied before the next step refills their pinned host buffers, or a chunk runs with the
+    next chunk's tokens. Against the separate-prefill path, divergence only at bf16 ties."""
+    from paged_kernel_engine import PagedKernelEngine
+    from engine import tok
+    prompt = tok.decode(tok(" ".join(_dolly(40)))["input_ids"][:880])   # ~900 tokens with the chat template
+    out = {}
+    for name, kw in (("plain", {"mixed_budget": None}), ("mixed", {})):
+        eng = PagedKernelEngine(max_batch_size=4, num_blocks=512, **kw)
+        r = eng.submit(prompt, max_new_tokens=32)
+        eng.run()
+        out[name] = r.output_ids
+        if name == "mixed":
+            assert [c for _, _, c, f in eng.mixed_log[:3]] == [1, 1, 1] and not any(f for *_, f in eng.mixed_log[:3])
+    _summarize_divergence(measure, _divergence_report([prompt], [out["plain"]], [out["mixed"]]))
 
 
 @pytest.mark.parametrize("rows", [0, 5])
