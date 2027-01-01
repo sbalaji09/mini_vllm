@@ -1,0 +1,47 @@
+{
+ "name": "tests_cpu_mixed_seeded_bugs",
+ "written_utc": "20261229T010816Z",
+ "git": {
+  "sha": "4149c48f6207b991b5fd3a06d102774fd4e23e7e",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "test": "tests/test_cpu_equivalence.py::test_mixed_steps_match_separate_prefill",
+ "runs": {
+  "none (clean)": {
+   "pytest_exit": 0,
+   "summary": "1 passed in 23.46s",
+   "failed": []
+  },
+  "mask crosses prompts in the chunk": {
+   "pytest_exit": 1,
+   "summary": "1 failed in 21.38s",
+   "failed": [
+    [
+     "test_mixed_steps_match_separate_prefill",
+     "assert [[9707, 0, 25...75, ...], ...] == [[9707, 0, 25...75, ...], ...]"
+    ]
+   ]
+  },
+  "positions don't restart per prompt": {
+   "pytest_exit": 1,
+   "summary": "1 failed in 21.77s",
+   "failed": [
+    [
+     "test_mixed_steps_match_separate_prefill",
+     "assert [[9707, 0, 25...75, ...], ...] == [[9707, 0, 25...75, ...], ...]"
+    ]
+   ]
+  },
+  "logits read one token early": {
+   "pytest_exit": 1,
+   "summary": "1 failed in 21.92s",
+   "failed": [
+    [
+     "test_mixed_steps_match_separate_prefill",
+     "assert [[21927, 0, 2...75, ...], ...] == [[9707, 0, 25...75, ...], ...]"
+    ]
+   ]
+  }
+ }
+}

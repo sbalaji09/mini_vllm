@@ -41,3 +41,17 @@ def test_queue_at_least_min_admit_waits_for_min_admit_free_slots():
     eng.running = eng.running[:-3]          # 8 slots free now
     eng._admit()
     assert len(eng.prefilled) == 8 and len(eng.waiting) == 2
+
+
+def test_request_waits_behind_pending_riders_instead_of_being_dropped():
+    """A prompt waiting to ride on a decode step holds KV blocks but is neither running nor in this
+    admission's prefill batch. A request that doesn't fit beside it must wait for it, not be dropped
+    as one that can never fit the pool."""
+    from paged_kernel_engine import PagedKernelEngine
+    eng = PagedKernelEngine(max_batch_size=4, num_blocks=5, cuda_graphs=False, min_admit=1, mixed_budget=64)
+    eng._prefill = lambda group: None
+    rider = eng.submit(list(range(1, 11)), max_new_tokens=4)      # 1 block
+    big = eng.submit(list(range(1, 11)), max_new_tokens=60)       # 5 blocks: fits once the rider is gone
+    eng._admit()
+    assert [r for r, _ in eng.pending] == [rider]
+    assert eng.waiting == [big]

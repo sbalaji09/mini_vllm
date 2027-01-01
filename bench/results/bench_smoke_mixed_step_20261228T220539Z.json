@@ -1,0 +1,76 @@
+{
+ "name": "bench_smoke_mixed_step",
+ "written_utc": "20261228T220539Z",
+ "git": {
+  "sha": "eee03c03761522c2170296f801d997a06c02c1d8",
+  "dirty": false,
+  "dirty_files": []
+ },
+ "job": "smoke_mixed_step",
+ "env": {
+  "python": "3.11.12",
+  "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+  "torch": "2.12.0+cu130",
+  "cuda": "13.0",
+  "gpu": "NVIDIA L4",
+  "cpu": "unknown",
+  "cpu_count": 17,
+  "triton": "3.7.0",
+  "transformers": "5.10.2",
+  "tokenizers": "0.22.2",
+  "numpy": "2.4.6",
+  "vllm": null
+ },
+ "container_s": 20.865055561065674,
+ "mixed_step": {
+  "config": {
+   "variant": "paged_kernel_graphs_packed_gqa_rule",
+   "batch_sizes": [
+    32
+   ],
+   "chunks": [
+    0,
+    64
+   ],
+   "warm_steps": 40,
+   "iters": 5
+  },
+  "mixed_step_cost": {
+   "B32": {
+    "rows": 32,
+    "mean_context_tokens": 144.2,
+    "engine_decode_replay": {
+     "median_ms": 17.417,
+     "min_ms": 17.159,
+     "max_ms": 17.515,
+     "iters": 5
+    },
+    "by_chunk_tokens": {
+     "0": {
+      "no_chunk_attention": {
+       "median_ms": 17.165,
+       "min_ms": 17.092,
+       "max_ms": 19.411,
+       "iters": 5
+      }
+     },
+     "64": {
+      "no_chunk_attention": {
+       "median_ms": 19.194,
+       "min_ms": 18.718,
+       "max_ms": 20.637,
+       "iters": 5
+      },
+      "dense_sdpa": {
+       "median_ms": 19.429,
+       "min_ms": 19.014,
+       "max_ms": 21.431,
+       "iters": 5
+      }
+     }
+    }
+   }
+  }
+ },
+ "local_wall_s": 28.796823263168335
+}

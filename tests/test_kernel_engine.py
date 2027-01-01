@@ -198,6 +198,24 @@ def test_cuda_graph_engine_vs_eager(measure):
                           n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP)
 
 
+def test_mixed_engine_vs_unmixed(measure):
+    """The default engine with and without mixed steps (mixed_budget=256), both on CUDA graphs:
+    riders go through the padded mixed graphs, siblings excepted, so a padding or row-indexing bug
+    in the graphed path shows up here. Batch shapes differ between the two, so tokens may diverge
+    only at bf16 ties; every KV block must come back."""
+    from paged_kernel_engine import PagedKernelEngine
+    prompts = _dolly(T2B_PROMPTS)
+    plain = _greedy(PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, min_admit=1), prompts)
+    eng = PagedKernelEngine(max_batch_size=T2B_BATCH, num_blocks=2048, min_admit=1, mixed_budget=256)
+    free0 = eng.kv.allocator.num_free()
+    mixed = _greedy(eng, prompts)
+    assert eng.kv.allocator.num_free() == free0, "KV blocks leaked"
+    assert eng.mixed_log and eng.mixed_log[0][0] == 0, eng.mixed_log[:3]   # riders on an empty batch first
+    assert max(n for _, _, n in eng.mixed_log) >= 2 and any(rows for rows, _, _ in eng.mixed_log)
+    _summarize_divergence(measure, _divergence_report(prompts, plain, mixed),
+                          n_prompts=T2B_PROMPTS, batch=T2B_BATCH, cap=T2B_CAP, mixed_steps=len(eng.mixed_log))
+
+
 @pytest.mark.parametrize("kernel", ["k3", "k5"])
 @pytest.mark.parametrize("rows", [8, 6])   # 8 fills the 8-row bucket exactly; 6 is padded to it
 def test_cuda_graph_logits_vs_eager(rows, kernel, measure):
@@ -263,6 +281,47 @@ def test_cuda_graph_padding_rows_after_shrink():
         graphs(last[:6], tables[:6]).sum().item()
     for (k0, v0), k, v in zip(before, pool.k_pool, pool.v_pool):
         assert torch.equal(k[retired], k0) and torch.equal(v[retired], v0)
+
+
+@pytest.mark.parametrize("rows", [0, 5])
+def test_mixed_graph_vs_eager(rows):
+    """One mixed step (decode rows plus two whole prompts riding) replayed from its graph and run
+    eager on the same padded inputs, on two identically filled pools: same kernels at the same
+    shapes, so logits and every K/V the step writes must be bit-identical. rows=0: prompts ride
+    with no decode rows (a one-row bucket of padding)."""
+    import paged_kernel_engine as pke
+    pools = [pke._new_pool(num_blocks=512) for _ in range(2)]
+    graphs = pke.DecodeGraphs(pools[1], max_batch=8, max_seq_len=2048, attn=pke.paged_decode_gqa,
+                              chunk_buckets=(64, 128))
+    pools[0].allocator.allocate()          # mirror the scratch block so block ids line up
+    prompts = _dolly(rows + 8)
+    riders = [_ids(p)[0].tolist() for p in prompts[rows:]]
+    riders = [r for r in riders if len(r) <= 60][:2]
+    assert len(riders) == 2 and sum(map(len, riders)) > 64, [len(r) for r in riders]   # the 128 bucket, padded
+    tables, p_tables, last = [[], []], [[], []], []
+    with torch.no_grad():
+        for p in prompts[:rows]:
+            out = pke.model(input_ids=_ids(p), use_cache=True)
+            for side in (0, 1):
+                tables[side].append(pke.scatter_prompt(pools[side], out.past_key_values))
+            last.append(out.logits[0, -1].argmax().item())
+        for side in (0, 1):
+            for t in tables[side]:
+                assert t.append_token()
+            for r in riders:
+                p_tables[side].append(pools[side].new_table())
+                assert p_tables[side][-1].reserve(len(r))
+        key = graphs.fill(last, tables[0], riders, p_tables[0])
+        Rb = key[0]
+        dev = [h.cuda() for h in (*graphs.host[Rb], *graphs.host[key])]
+        e = pke._mixed_forward(pools[0], *dev, pke.paged_decode_gqa)
+        e = torch.cat((e[:rows], e[Rb:Rb + 2]))
+        g = graphs(last, tables[1], riders, p_tables[1])
+        assert torch.equal(e, g)
+        written = torch.tensor([b for t in tables[0] + p_tables[0] for b in t.block_ids], device="cuda")
+        for side_k, side_v in zip(zip(pools[0].k_pool, pools[1].k_pool), zip(pools[0].v_pool, pools[1].v_pool)):
+            assert torch.equal(side_k[0][written], side_k[1][written])
+            assert torch.equal(side_v[0][written], side_v[1][written])
 
 
 # bench/results/bench_tests_20261218T054115Z.json measured 0.0 (bit-identical) for 6 rows padded

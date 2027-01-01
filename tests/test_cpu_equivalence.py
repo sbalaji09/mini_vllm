@@ -227,3 +227,45 @@ def test_zero_new_tokens_is_rejected():
     for submit in (lambda: eng.submit("x", max_new_tokens=0), lambda: eng.submit_group("x", 2, max_new_tokens=0)):
         with pytest.raises(ValueError):
             submit()
+
+
+HAMLET = ("Summarize the plot of Hamlet in one paragraph, covering every act, the main characters, and "
+          "the ending, and explain why the play is still performed today.")
+MIXED_PROMPTS = ["Hi.", "Name three primary colors.", "What is 2+2?", TARGET, HAMLET + " " + HAMLET,
+                 HAMLET, OTHERS[2]]
+
+
+def _mixed_run(**kw):
+    from paged_kernel_engine import PagedKernelEngine
+    eng = PagedKernelEngine(max_batch_size=4, num_blocks=512, min_admit=1, **kw)
+    reqs = [eng.submit(p, max_new_tokens=CAP) for p in MIXED_PROMPTS]
+    reqs += eng.submit_group("Name three primary colors.", 2, max_new_tokens=CAP)
+    reqs.append(eng.submit("What is 2+2?", max_new_tokens=CAP, temperature=1.0, seed=7))
+    reqs.append(eng.submit("Hi.", max_new_tokens=1))
+    done = {r.id: r for r in eng.run()}
+    return [done[r.id] for r in reqs], eng
+
+
+def test_mixed_steps_match_separate_prefill(measure):
+    """Prompts of at most mixed_budget tokens ride whole on decode steps, packed under a
+    block-diagonal mask; the rest are prefilled as before. In fp32 every request's tokens must equal
+    the engine without mixed steps, and its logprobs must agree to fp32 noise. The schedule is
+    checked too, so the comparison covers what it claims: two prompts sharing one chunk (a mask
+    that crosses prompts, or positions that don't restart, would change the second), riders on a
+    step that also has decode rows, a group (submit_group) riding, and a long prompt through the
+    old prefill path; also a sampled request (seeded) and one that finishes on its first token."""
+    ref, _ = _mixed_run()
+    got, eng = _mixed_run(mixed_budget=72)
+    lens = [len(r.prompt_ids) for r in got]
+    assert lens[0] + lens[1] <= 72 < lens[4], lens
+    assert max(n for _, _, n in eng.mixed_log) >= 2, eng.mixed_log
+    assert any(rows for rows, _, _ in eng.mixed_log), eng.mixed_log
+    assert len(eng.mixed_log) >= 4 and eng.prefill_log, (eng.mixed_log, eng.prefill_log)
+    assert len(got[-1].output_ids) == 1
+    worst = max(abs(a - b) for x, y in zip(ref, got) for a, b in zip(x.logprobs, y.logprobs))
+    # Measured on these 11 sequences: 3.2e-5 max abs (fp32). Seeded bugs (a mask crossing
+    # prompts, positions running on across prompts, logits read one token early) change tokens.
+    measure.update(mixed_steps=eng.mixed_log, max_abs_logprob_diff=worst)
+    assert [r.output_ids for r in got] == [r.output_ids for r in ref]
+    assert worst < 1e-4, worst
+    assert eng.kv.allocator.num_free() == 512, "KV blocks leaked"
